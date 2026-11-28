@@ -7,6 +7,9 @@ class SourceIO_NT_ModelTree(NodeTree):
     bl_icon = 'NODETREE'
 
     def update(self):
+        if not self.use_fake_user:
+            # Export graphs are often in no editor; keep them from being dropped on save
+            self.use_fake_user = True
         from .flex_graph import (
             migrate_flex_geometry, repair_flex_groups,
             sync_connected_flex_groups, sync_flex_tree)
@@ -20,6 +23,8 @@ class SourceIO_NT_ModelTree(NodeTree):
             if node.bl_idname == 'SourceIOModelEntryNode':
                 if not node.inputs.get('Flex Rules'):
                     node.inputs.new('SourceIOFlexRulesSocket', 'Flex Rules')
+                if not node.inputs.get('Eyeballs'):
+                    node.inputs.new('SourceIOEyeballSocket', 'Eyeballs', use_multi_input=True)
                 dedupe_inputs(node)
             elif node.bl_idname == 'SourceIOPropModelNode':
                 if not node.inputs.get('Flex Rules'):

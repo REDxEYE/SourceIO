@@ -19,9 +19,9 @@ Selecting a Geometry source fills **Rig** if it has exactly one Armature
 modifier with a target. Explicit VMT paths and rig picks are preserved.
 Muted shape keys are omitted from export and flex rule generation. Existing
 rule connections are kept so unmuting a key can restore its behavior.
-Direct export checks the bundled StudioMDL's 128-slot flex controller limit
+Direct export checks the bundled StudioMDL's 512-slot flex controller limit
 before submitting the model. Stereo, N-way, and eyelid controls can use more
-than one slot.
+than one slot. SFM's HLMV still crashes on models with more than 128 controllers.
 
 After compiling from the **Source 1 model output**, click **Package** and
 choose a folder. It copies the compiled model and sidecars, plus referenced

@@ -5,7 +5,7 @@ from bpy.types import Node
 
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
     ExternalTextureSourceRecipe, ImageSourceRecipe, KVPair, MaterialParameters,
-    VTFRecipe, parse_kv_entries, render_material, render_vtf)
+    VTFRecipe, clamped_vtf, parse_kv_entries, render_material, render_vtf)
 from .base_node import SourceIOModelTreeNode
 
 
@@ -404,7 +404,7 @@ class _VMTNodeMixin:
                 if not isinstance(texture, VTFRecipe):
                     raise ValueError(
                         f'{label} must resolve to a VTF Output recipe')
-                textures.append((key, texture))
+                textures.append((key, clamped_vtf(texture) if key == '$iris' else texture))
         raw = (parse_kv_entries(self.raw_parameters.as_string(),
                                 'VMT parameters')
                if self.raw_parameters else ())

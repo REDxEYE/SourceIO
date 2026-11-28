@@ -33,6 +33,7 @@ node_categories = [
     SourceIONodeCategory('Geometry', "Geometry", items=[
         NodeItem("SourceIOPropGeometryNode"),
         NodeItem("SourceIOModelEntryNode"),
+        NodeItem("SourceIOEyeballNode"),
         NodeItem("SourceIOPropBlankNode"),
         NodeItem("SourceIOPropBodygroupNode"),
         NodeItem("SourceIOPropLodNode"),

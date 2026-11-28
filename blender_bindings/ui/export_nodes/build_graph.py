@@ -42,6 +42,8 @@ from SourceIO.blender_bindings.source1.model_export.smd_builder import (
     write_smd)
 from SourceIO.blender_bindings.utils.bpy_utils import is_blender_5
 from SourceIO.library.source1.model_package import package_model
+from SourceIO.library.models.mdl.structs.header import MdlHeaderV44
+from SourceIO.library.utils.file_utils import FileBuffer
 from .export_cache import (ExportCache, cache_path, geometry_fingerprint,
                            node_fingerprint)
 from .nodes.base_node import SourceIOTextureTreeNode
@@ -675,6 +677,19 @@ def model_cache(output: SourceIOPropModelNode) -> ExportCache | None:
     return ExportCache(cache_path(qc_path))
 
 
+def _eyeball_vmts(model: ModelRecipe, material_names) -> ModelRecipe:
+    """The model with each eyeball's Blender material name replaced by the VMT name its mesh slots export with."""
+    def entry(item):
+        eyes = []
+        for eye in item.eyeballs:
+            if eye.material not in material_names:
+                raise GraphBuildError(f'Eyeball {eye.name!r} of {item.name!r}: material {eye.material!r} has no '
+                                      'linked VMT node')
+            eyes.append(replace(eye, material=material_names[eye.material]))
+        return replace(item, eyeballs=tuple(eyes))
+    return replace(model, models=tuple(map(entry, model.models)))
+
+
 def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
                encode_textures: bool = True,
                cache: ExportCache | None = None) -> BuildPlan:
@@ -735,6 +750,7 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
             if (name not in material_names
                     or stem.casefold() == name.casefold()):
                 material_names[name] = stem
+        model = _eyeball_vmts(model, material_names)
         geometries = model.geometries()
         for geometry in geometries:
             if geometry.auto_merge and not isinstance(geometry.source,
@@ -818,7 +834,8 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
                                       'auto-merge require DMX geometry')
         render = bpy.context.scene.render
         qc_text = render_qc(model, tuple(explicit), paths,
-                            vertex_animation_fps=render.fps / render.fps_base)
+                            vertex_animation_fps=render.fps / render.fps_base,
+                            up_axis=output.dmx_up_axis)
         assets = _artifacts(materials, game_root)
         if model.sfm_rig is not None:
             assets += (_sfm_rig_script(model, rigs, game_root),)
@@ -1106,7 +1123,8 @@ def build_direct(plan: BuildPlan):
                               dict(model.bone_names), model.scale)
     try:
         return build_model(studiomdl, model, captures, material_dirs=plan.material_dirs, helpers=helpers,
-                           advanced=advanced, entries=entries, fit_weight_poses=plan.fit_weight_poses)
+                           advanced=advanced, entries=entries, fit_weight_poses=plan.fit_weight_poses,
+                           up_axis=plan.up_axis)
     except (ValueError, KeyError, studiomdl.StudioMdlError) as exc:
         raise GraphBuildError(f'Direct export: {exc}') from exc
 
@@ -1211,6 +1229,20 @@ def compile_plan(plan: BuildPlan, cache: ExportCache | None = None) -> str:
         raise CompilationError(f'Compiler returned without updating '
                                f'{model_file}{detail}')
     return output
+
+
+# MAXSTUDIOFLEXCTRL in HLMV's build; the compilers and games may allow more
+HLMV_FLEX_CONTROLLER_LIMIT = 128
+
+
+def hlmv_flex_warning(model_file: Path) -> str:
+    """A warning when the compiled model has more flex controllers than HLMV handles, else ''."""
+    with FileBuffer(model_file) as buffer:
+        count = MdlHeaderV44.from_buffer(buffer).flex_controller_count
+    if count <= HLMV_FLEX_CONTROLLER_LIMIT:
+        return ''
+    return (f'{model_file.name} has {count} flex controllers (over {HLMV_FLEX_CONTROLLER_LIMIT}): HLMV will crash '
+            'on this model, but the target game may still load it without any problems')
 
 
 class _GraphAction(bpy.types.Operator):
@@ -1323,8 +1355,12 @@ class _GraphAction(bpy.types.Operator):
                 except CompilationError as exc:
                     write_compile_log(plan.model.model_path, getattr(exc, 'log', None) or str(exc))
                     raise
-                log = write_compile_log(plan.model.model_path, output_text)
+                warning = hlmv_flex_warning(plan.model_file)
+                log = write_compile_log(plan.model.model_path,
+                                        f'{output_text}\n{warning}' if warning else output_text)
                 self.report({'INFO'}, f'Compiled {plan.model.model_path}; log in Blender text {log.name!r}')
+                if warning:
+                    self.report({'WARNING'}, warning)
         except (GraphBuildError, CompilationError, OSError,
                 RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))

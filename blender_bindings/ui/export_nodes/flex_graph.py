@@ -1482,17 +1482,38 @@ def _covered(rule):
     return (rule.shape_name,)
 
 
-def _feeds(rule, collector):
+class _LinkIndex:
+    """``NodeSocket.links`` scans every link of the tree; a sync asks thousands of times, so index them once and
+    rebuild only after the sync edits links (``changed``)."""
+
+    def __init__(self, tree):
+        self.tree = tree
+        self._index = None
+
+    def of(self, socket):
+        if self._index is None:
+            self._index = {}
+            for link in self.tree.links:
+                self._index.setdefault(link.from_socket.as_pointer(), []).append(link)
+                self._index.setdefault(link.to_socket.as_pointer(), []).append(link)
+        return self._index.get(socket.as_pointer(), ())
+
+    def changed(self):
+        self._index = None
+
+
+def _feeds(rule, collector, links):
     """Whether the rule node's Rule output is linked to ``collector``."""
     return any(link.to_node == collector
-               for link in rule.outputs['Rule'].links)
+               for link in links.of(rule.outputs['Rule']))
 
 
-def _detach(tree, rule, collector):
+def _detach(tree, rule, collector, links):
     """Remove the links from the rule node's Rule output to ``collector``."""
-    for link in tuple(rule.outputs['Rule'].links):
+    for link in tuple(links.of(rule.outputs['Rule'])):
         if link.to_node == collector:
             tree.links.remove(link)
+    links.changed()
 
 
 def _controller_key(rule):
@@ -1629,6 +1650,7 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                                _consumer_geometries(group), create)
             return
     _syncing.add(key)
+    links = _LinkIndex(tree)
     try:
         for collector in tuple(tree.nodes):
             if (collector.bl_idname != 'SourceIOFlexRulesNode'
@@ -1636,7 +1658,7 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                 continue
             collector_geometries = (geometries if geometries is not None
                                     else _consumer_geometries(collector))
-            for link in collector.inputs['Rules'].links:
+            for link in links.of(collector.inputs['Rules']):
                 if link.from_node.bl_idname in _RULE_TYPES:
                     link.from_node.group_id = collector.group_id
             rules = [node for node in tree.nodes
@@ -1656,15 +1678,15 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
             for rule in rules:
                 if rule.bl_idname == 'SourceIOFlexSequenceRuleNode':
                     continue
-                links = (rule.inputs['Value'].links
-                         if rule.inputs.get('Value') else ())
-                if links and (links[0].from_node.bl_idname
-                              == 'SourceIOFlexControllerNode'):
+                value_links = (links.of(rule.inputs['Value'])
+                               if rule.inputs.get('Value') else ())
+                if value_links and (value_links[0].from_node.bl_idname
+                                    == 'SourceIOFlexControllerNode'):
                     shape_controllers.setdefault(_controller_key(rule),
-                                                 links[0].from_node)
+                                                 value_links[0].from_node)
             for rule in rules:
                 if rule.obj is None:
-                    _detach(tree, rule, collector)
+                    _detach(tree, rule, collector, links)
                     rule.orphaned = True
             current_by_obj = dict(shapes)
             for rule in rules:
@@ -1673,11 +1695,11 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
             for rule in rules:
                 if (rule.obj in shapes
                         and set(_covered(rule)) <= shapes[rule.obj]
-                        and _feeds(rule, collector)):
+                        and _feeds(rule, collector, links)):
                     rule.orphaned = False
                     rule.needs_review = False
             active = {obj: {shape: rule for rule in rules
-                            if rule.obj == obj and _feeds(rule, collector)
+                            if rule.obj == obj and _feeds(rule, collector, links)
                             for shape in _covered(rule)}
                       for obj in current_by_obj}
             warnings = []
@@ -1705,18 +1727,19 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                     former, replacement = next(iter(removed)), next(iter(new))
                     rule = old[former]
                     _retarget(rule, former, replacement)
+                    links.changed()
                     rule.orphaned = False
                     removed.clear()
                 if removed and new:
                     ambiguous = True
                 for former in removed:
                     rule = old[former]
-                    _detach(tree, rule, collector)
+                    _detach(tree, rule, collector, links)
                     rule.orphaned = True
                     rule.needs_review = ambiguous
                 ruled = {shape for rule in rules
                          if rule.obj == obj and not rule.orphaned
-                         and _feeds(rule, collector)
+                         and _feeds(rule, collector, links)
                          for shape in _covered(rule)}
                 missing = current - ruled
                 # An orphan whose shapes are back (and unruled) retains its
@@ -1726,6 +1749,7 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                     if set(_covered(orphan)) <= missing:
                         tree.links.new(orphan.outputs['Rule'],
                                        collector.inputs['Rules'])
+                        links.changed()
                         orphan.orphaned = False
                         orphan.needs_review = False
                         missing.difference_update(_covered(orphan))
@@ -1735,6 +1759,7 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                     rules.extend(_create_rules(tree, collector, obj, missing,
                                                shape_controllers, used,
                                                len(rules), enabled))
+                    links.changed()
                     missing = set()
                 missing_total.extend(f'{obj.name}:{shape}'
                                      for shape in sorted(missing))
@@ -1745,7 +1770,7 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                     known_now[obj.name] = sorted(current)
             collector.known_shapes = json.dumps(known_now, sort_keys=True)
             collector.missing_shapes = '\n'.join(missing_total)
-            for link in collector.inputs['Controllers'].links:
+            for link in links.of(collector.inputs['Controllers']):
                 if link.from_node.bl_idname == 'SourceIOFlexControllerNode':
                     link.from_node.group_id = collector.group_id
             # A controller whose directly driven shape rules are all orphaned
@@ -1755,19 +1780,21 @@ def sync_flex_tree(tree, changed_keys=None, geometries=None, create=False):
                 if (node.bl_idname != 'SourceIOFlexControllerNode'
                         or node.group_id != collector.group_id):
                     continue
-                sinks = [link.to_node for link in node.outputs['Value'].links
+                sinks = [link.to_node for link in links.of(node.outputs['Value'])
                          if link.to_node.bl_idname in _RULE_TYPES]
                 if not sinks:
                     continue
-                live = any(_feeds(rule, collector) for rule in sinks)
-                links = tuple(link for link in node.outputs['Controller'].links
-                              if link.to_node == collector)
-                if live and not links:
+                live = any(_feeds(rule, collector, links) for rule in sinks)
+                controller_links = tuple(link for link in links.of(node.outputs['Controller'])
+                                         if link.to_node == collector)
+                if live and not controller_links:
                     tree.links.new(node.outputs['Controller'],
                                    collector.inputs['Controllers'])
+                    links.changed()
                 elif not live:
-                    for link in links:
+                    for link in controller_links:
                         tree.links.remove(link)
+                    links.changed()
             collector.sync_warning = '; '.join(dict.fromkeys(warnings))
     finally:
         _syncing.remove(key)
@@ -2022,12 +2049,31 @@ class NODE_PT_sourceio_flex_group_navigation(Panel):
                              icon='BACK').action = 'BACK'
 
 
+# Shape key layout (names, mute) or collection members per ID last seen by _shape_key_update
+_shape_signatures = {}
+
+
+def _shape_signature(id_data):
+    if isinstance(id_data, bpy.types.Collection):
+        return frozenset(obj.name for obj in id_data.all_objects)
+    keys = id_data.shape_keys if isinstance(id_data, bpy.types.Mesh) else id_data
+    return keys and tuple((block.name, block.mute) for block in keys.key_blocks)
+
+
 @persistent
 def _shape_key_update(scene, depsgraph):
-    keys = {getattr(update.id, 'original', update.id)
-            for update in depsgraph.updates
-            if isinstance(update.id, (bpy.types.Key, bpy.types.Mesh,
-                                      bpy.types.Collection))}
+    # Mesh edits (edit mode, sculpting, key values) arrive here many times a second: sync only when what the
+    # collectors read changed
+    keys = set()
+    for update in depsgraph.updates:
+        id_data = getattr(update.id, 'original', update.id)
+        if not isinstance(id_data, (bpy.types.Key, bpy.types.Mesh, bpy.types.Collection)):
+            continue
+        signature = _shape_signature(id_data)
+        pointer = id_data.as_pointer()
+        if _shape_signatures.get(pointer, ...) != signature:
+            _shape_signatures[pointer] = signature
+            keys.add(id_data)
     if not keys:
         return
     for tree in bpy.data.node_groups:
@@ -2037,8 +2083,11 @@ def _shape_key_update(scene, depsgraph):
 
 @persistent
 def _restore_extra_range_sockets(_=None):
+    _shape_signatures.clear()
     for tree in bpy.data.node_groups:
         if tree.bl_idname == 'sourceio.model_definition':
+            # Export graphs are often in no editor; keep them from being dropped on save
+            tree.use_fake_user = True
             for node in tree.nodes:
                 if isinstance(node, (SourceIOFlexShapeRuleNode, SourceIOFlexStereoRuleNode,
                                      SourceIOFlexSequenceRuleNode)):

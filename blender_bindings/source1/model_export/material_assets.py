@@ -222,6 +222,16 @@ def _encode_vtf(pixels: np.ndarray, fmt: ImageFormat, mip_filter: MipFilter,
     return vtf.to_bytes()
 
 
+def clamped_vtf(recipe: VTFRecipe) -> VTFRecipe:
+    """The VTF with CLAMPS | CLAMPT set: studiorender projects an iris over the whole eyeball, so a wrapping texture
+    repeats the iris around it (Valve's iris VTFs are clamped)."""
+    data = bytearray(recipe.artifact.data)
+    # VTF header: signature, version[2], header size, width, height, then the uint32 flags
+    flags = int.from_bytes(data[20:24], 'little') | TextureFlags.CLAMPS | TextureFlags.CLAMPT
+    data[20:24] = int(flags).to_bytes(4, 'little')
+    return VTFRecipe(BinaryArtifact(recipe.artifact.path, bytes(data)))
+
+
 def render_vtf(source: (ImageSourceRecipe | ExternalTextureSourceRecipe
                         | bpy.types.Image | np.ndarray),
                name: str, image_format: str = 'DXT5',

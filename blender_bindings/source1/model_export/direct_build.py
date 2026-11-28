@@ -19,7 +19,8 @@ from .dmx_builder import _IDENTITY, _matrix, _rigid
 from .dmx_flex import _stereo_balance, _validate_expression
 from .dmx_types import Capture, material_codes
 from .procedural_bones import HelperRow, _quaternion
-from .prop_qc import BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe
+from .prop_qc import (BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe, eye_flex_controllers,
+                      eyeball_origin)
 
 # Influences per vertex the builder accepts; studiomdl keeps the 3 largest of them
 MAX_WEIGHTS = 16
@@ -509,7 +510,7 @@ def _check_flex_controller_limit(geometries, setups):
     # AddCombination reuses exact names for expression rules; AddFlexControllers appends every remap.
     names = set()
     count = 0
-    limit = 128  # MAXSTUDIOFLEXCTRL in the bundled SFM compiler.
+    limit = 512  # MAXSTUDIOFLEXCTRL in the bundled SFM compiler.
     first_excess = None
     for geometry in geometries:
         setup = setups.get(geometry.key)
@@ -539,14 +540,14 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
                 material_dirs: Sequence[str] = (), helpers: Sequence[HelperRow] = (),
                 advanced: Mapping[str, AdvancedFlex] | None = None,
                 entries: Mapping[str, ModelEntryRecipe] | None = None,
-                fit_weight_poses: int = 0):
+                fit_weight_poses: int = 0, up_axis: str = "Z"):
     """The ``studiomdl.Model`` of a recipe; ``captures`` maps every geometry key to its prepared capture.
 
     ``material_dirs`` are the $cdmaterials paths and ``helpers`` the procedural bones (``procedural_bones.helper_rows``)
     the QC route would write. ``advanced``: geometry key -> the parsed advanced flex Text of its entry. ``entries``:
     geometry key -> the $model or flex-only entry whose flex settings apply (default: the recipe's; pass the ones
     retargeted to auto-merged meshes). Shapes of the $model/$body and bodygroup meshes become flexes like the DMX
-    route's delta states; LOD replacements and collision take no shapes.
+    route's delta states; LOD replacements and collision take no shapes. ``up_axis``: the captures' (for eyeballs).
     """
     check_joint_collision(model)
     from SourceIO.library.utils.pylib import studiomdl as StudioMdl
@@ -582,6 +583,11 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
         result.mostly_opaque = True
     if model.ambientboost:
         result.ambient_boost = True
+    if model.eye_position is not None:
+        # Same input space as the QC's $eyeposition: studiomdl turns it like the meshes
+        result.eye_position = eyeball_origin(model.eye_position, model.scale, up_axis)
+    if model.max_eye_deflection is not None:
+        result.max_eye_deflection = model.max_eye_deflection
     for directory in material_dirs:
         result.add_material_path(directory)
 
@@ -636,9 +642,20 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
         if setup is not None:
             _apply_combination(mesh, setup)
         meshes_by_key.setdefault(geometry.key, []).append(mesh)
+        return mesh
 
+    names = dict(model.bone_names)
+
+    eye_entry, eye_controllers = eye_flex_controllers(model)
     for entry in model.models:
-        add_mesh(result.add_body_group(entry.name).create_mesh, entry.geometry)
+        mesh = add_mesh(result.add_body_group(entry.name).create_mesh, entry.geometry)
+        for name in eye_controllers if entry is eye_entry else ():
+            mesh.add_flex_controller(name, "eyes", -45.0, 45.0)
+        for eye in entry.eyeballs:
+            mesh.add_eyeball(eye.name, names.get(eye.bone, eye.bone),
+                             eyeball_origin(eye.position, model.scale, up_axis), eye.material,
+                             eye.diameter * model.scale, z_angle=eye.z_angle,
+                             pupil_scale=eye.iris_width * model.scale)
     for bodygroup in model.bodygroups:
         group = result.add_body_group(bodygroup.name)
         for item in bodygroup.entries:
@@ -669,8 +686,6 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
             physics.jointed = True
         elif collision.concave:
             physics.concave()
-
-    names = dict(model.bone_names)
 
     def scaled(vector):
         return tuple(value * model.scale for value in vector)

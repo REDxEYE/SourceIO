@@ -263,6 +263,68 @@ class FlexRuleSetRecipe:
             raise ValueError("Flex rule targets must be unique per object and shape")
 
 
+# studiomdl's limit per $model
+MAX_EYEBALLS = 4
+# Iris texture width over eyeball diameter when the node doesn't say; it depends on the texture (TF2's heavy: 0.33)
+IRIS_RATIO = 0.63
+
+
+@dataclass(frozen=True)
+class EyeballRecipe:
+    """An ``eyeball`` of a $model. ``position``: the eyeball center in Blender world space, before model scale and up
+    axis (see ``eyeball_origin``); ``diameter`` in Blender units; ``material``: the eye's Blender material name in node
+    recipes, its VMT name once the export plan resolved it. ``iris_size``: width the iris texture covers, in Blender
+    units (the QC's "pupil scale", a length: studiorender projects the iris over that many units); None:
+    ``IRIS_RATIO`` of the diameter."""
+    name: str
+    bone: str
+    position: tuple[float, float, float]
+    material: str
+    diameter: float
+    z_angle: float = 0.0
+    iris_size: float | None = None
+
+    def __post_init__(self):
+        _text(self.name, "eyeball name")
+        _text(self.bone, "eyeball bone")
+        _vector(self.position, "eyeball position")
+        _text(self.material, "eyeball material")
+        _number(self.diameter, "eyeball diameter", minimum=0)
+        if self.diameter == 0:
+            raise ValueError("Eyeball diameter must be greater than zero")
+        _number(self.z_angle, "eyeball iris angle")
+        if self.iris_size is not None:
+            _number(self.iris_size, "eyeball iris size", minimum=0)
+            if self.iris_size == 0:
+                raise ValueError("Eyeball iris size must be greater than zero")
+
+    @property
+    def iris_width(self) -> float:
+        return self.diameter * IRIS_RATIO if self.iris_size is None else self.iris_size
+
+
+def eye_flex_controllers(recipe: "ModelRecipe") -> tuple["ModelEntryRecipe | None", tuple[str, ...]]:
+    """The eye controllers the engine reads (C_BaseFlex) that the model must declare, and the $model entry whose block
+    declares them: the first one, as eyelid controls bind eyes_updown at the end of their $model (DMX eyeballs get
+    them from studiomdl's LoadEyeballs, QC eyeballs don't). None, () without eyeballs."""
+    entry = next((item for item in recipe.models if item.directive == "MODEL"), None)
+    if entry is None or not any(item.eyeballs for item in recipe.models):
+        return None, ()
+    defined = {control.name.casefold() for item in (*recipe.models, *recipe.flex_entries)
+               for control in item.flex_controllers}
+    return entry, tuple(name for name in EYE_FLEX_CONTROLLERS if name not in defined)
+
+
+def eyeball_origin(position: tuple[float, float, float], scale: float, up_axis: str) -> tuple[float, float, float]:
+    """Model-space eyeball center as the exported meshes see it: scaled, and turned like ``dmx_axis.orient_capture``."""
+    x, y, z = (value * scale for value in position)
+    return (x, y, z) if up_axis == "Z" else (x, z, -y)
+
+
+# Flex controllers the engine turns the eyes with (C_BaseFlex::SetViewTarget), degrees
+EYE_FLEX_CONTROLLERS = ("eyes_updown", "eyes_rightleft")
+
+
 @dataclass(frozen=True)
 class ModelEntryRecipe:
     name: str
@@ -271,6 +333,7 @@ class ModelEntryRecipe:
     flex_controller_source: str | None = None
     flex_controllers: tuple[FlexControllerRecipe | VirtualControllerRecipe, ...] = ()
     flex_rule_set: FlexRuleSetRecipe | None = None
+    eyeballs: tuple[EyeballRecipe, ...] = ()
 
     def __post_init__(self):
         _text(self.name, "model entry name")
@@ -293,6 +356,17 @@ class ModelEntryRecipe:
         names = [control.name for control in self.flex_controllers]
         if len(set(names)) != len(names):
             raise ValueError("Flex controller names must be unique")
+        if not isinstance(self.eyeballs, tuple) or any(not isinstance(eye, EyeballRecipe) for eye in self.eyeballs):
+            raise ValueError("Eyeballs must be an immutable tuple")
+        if self.eyeballs and self.directive != "MODEL":
+            raise ValueError(f"Eyeballs of {self.name!r} need a $model entry, not $body")
+        if len(self.eyeballs) > MAX_EYEBALLS:
+            raise ValueError(f"{self.name!r} has {len(self.eyeballs)} eyeballs; studiomdl allows {MAX_EYEBALLS}")
+        if len({eye.name.casefold() for eye in self.eyeballs}) != len(self.eyeballs):
+            raise ValueError(f"Eyeball names of {self.name!r} must be unique")
+        if len({eye.material.casefold() for eye in self.eyeballs}) != len(self.eyeballs):
+            # studiomdl tags the material's mesh with one eyeball: a second eye on it takes the first's iris
+            raise ValueError(f"Eyeballs of {self.name!r} need a material each (eyeball_l / eyeball_r)")
 
 
 @dataclass(frozen=True)
@@ -447,12 +521,22 @@ class ModelRecipe:
     sfm_rig: Any = None
     # Quaternion helper bones; written to a VRD next to the QC.
     procedural_bones: tuple[HelperBoneRecipe, ...] = ()
+    # $eyeposition: Blender world space like EyeballRecipe.position (None: studiomdl's default)
+    eye_position: tuple[float, float, float] | None = None
+    # $maxeyedeflection in degrees (None: studiomdl's default)
+    max_eye_deflection: float | None = None
 
     def __post_init__(self):
         _number(self.scale, "model scale")
         if self.scale <= 0:
             raise ValueError("Model scale must be greater than zero")
         validate_bone_names(self.bone_names)
+        if self.eye_position is not None:
+            _vector(self.eye_position, "eye position")
+        if self.max_eye_deflection is not None:
+            _number(self.max_eye_deflection, "max eye deflection", minimum=0)
+            if self.max_eye_deflection > 180:
+                raise ValueError("Max eye deflection must be at most 180 degrees")
         path = _path(self.model_path, "model path")
         if not path.startswith("models/") or not path.endswith(".mdl"):
             raise ValueError("Model path must be game-relative models/.../*.mdl")
@@ -523,7 +607,8 @@ def vrd_name(model_path: str) -> str:
 
 
 def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
-              geometry_paths: Mapping[str, str], *, vertex_animation_fps: float | None = None) -> str:
+              geometry_paths: Mapping[str, str], *, vertex_animation_fps: float | None = None,
+              up_axis: str = "Z") -> str:
     """Render QC without touching Blender or disk.
 
     ``geometry_paths`` keys are GeometryRecipe.key; values are exporter's
@@ -573,8 +658,32 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
         lines.append("$ambientboost")
     for directory in material_dirs:
         lines.append(f'$cdmaterials {_quote(_path(directory, "material directory"), "material directory")}')
+    if recipe.eye_position is not None:
+        lines.append(f'$eyeposition '
+                     f'{_vector(eyeball_origin(recipe.eye_position, recipe.scale, up_axis), "eye position")}')
+    if recipe.max_eye_deflection is not None:
+        lines.append(f'$maxeyedeflection {_number(recipe.max_eye_deflection, "max eye deflection")}')
+    bones = dict(recipe.bone_names)
+    eye_entry, eye_controllers = eye_flex_controllers(recipe)
     for entry in recipe.models:
-        lines.append(f'${entry.directive.lower()} {_quote(entry.name, "model entry name")} {mesh(entry.geometry)}')
+        line = f'${entry.directive.lower()} {_quote(entry.name, "model entry name")} {mesh(entry.geometry)}'
+        block_controllers = eye_controllers if entry is eye_entry else ()
+        if not entry.eyeballs and not block_controllers:
+            lines.append(line)
+            continue
+        lines.append(line + " {")
+        for name in block_controllers:
+            lines.append(f'    flexcontroller eyes range -45 45 {name}')
+        for eye in entry.eyeballs:
+            # The iris material token is read and ignored by studiomdl
+            lines.append(f'    eyeball {_quote(eye.name, "eyeball name")} '
+                         f'{_quote(bones.get(eye.bone, eye.bone), "eyeball bone")} '
+                         f'{_vector(eyeball_origin(eye.position, recipe.scale, up_axis), "eyeball position")} '
+                         f'{_quote(eye.material, "eyeball material")} '
+                         f'{_number(eye.diameter * recipe.scale, "eyeball diameter")} '
+                         f'{_number(eye.z_angle, "eyeball iris angle")} "iris_unused" '
+                         f'{_number(eye.iris_width * recipe.scale, "eyeball iris size")}')
+        lines.append("}")
     for bodygroup in recipe.bodygroups:
         lines.append(f'$bodygroup {_quote(bodygroup.name, "bodygroup name")} {{')
         for entry in bodygroup.entries:
@@ -607,7 +716,6 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
         if collision.mode == "JOINTS":
             lines.extend(f"    {line.strip()}" for line in collision.joint_qc.splitlines() if line.strip())
         lines.append("}")
-    bones = dict(recipe.bone_names)
 
     def scaled(vector):
         return tuple(value * recipe.scale for value in vector)

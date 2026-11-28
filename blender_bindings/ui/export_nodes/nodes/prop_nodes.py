@@ -6,14 +6,14 @@ node.recipe(resolve), with reroutes/cycles handled by the graph evaluator.
 Multi-input link order is QC order. No legacy node output is interpreted
 implicitly.
 """
-from math import degrees
+from math import degrees, radians
 from pathlib import PurePosixPath
 import re
 import textwrap
 
 import bpy
 from bpy.types import Node, NodeSocket, Operator, PropertyGroup
-from mathutils import Euler, Matrix
+from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
 from SourceIO.blender_bindings.source1.model_export.dmx_types import (
@@ -24,8 +24,8 @@ from SourceIO.blender_bindings.source1.model_export.material_assets import (
     MaterialRecipe)
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import HelperBoneRecipe
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe,
-    FlexControllerRecipe, FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe,
+    BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe, EyeballRecipe,
+    FlexControllerRecipe, FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe, IRIS_RATIO,
     IdleRecipe, LODRecipe, ModelEntryRecipe, ModelRecipe, RawQcRecipe,
     SkinFamilyRecipe, BoneRenameRecipe, parse_bone_table,
 )
@@ -178,6 +178,11 @@ class SourceIOPropIdleSocket(_PropSocket):
 class SourceIOPropRawQcSocket(_PropSocket):
     bl_idname = "SourceIOPropRawQcSocket"
     bl_label = "Raw QC"
+
+
+class SourceIOEyeballSocket(_PropSocket):
+    bl_idname = "SourceIOEyeballSocket"
+    bl_label = "Eyeball"
 
 
 class SourceIOPropGeometryNode(_PropNode, Node):
@@ -376,6 +381,7 @@ class SourceIOModelEntryNode(_PropNode, Node):
         self.width = 200
         self.inputs.new("SourceIOObjectSocket", "Geometry")
         self.inputs.new("SourceIOFlexRulesSocket", "Flex Rules")
+        self.inputs.new("SourceIOEyeballSocket", "Eyeballs", use_multi_input=True)
         dedupe_inputs(self)
         self.outputs.new("SourceIOModelEntrySocket", "Model")
 
@@ -393,13 +399,15 @@ class SourceIOModelEntryNode(_PropNode, Node):
         if flex_rules is None:
             controls = tuple(self._controller(item)
                              for item in self.flex_controllers)
+        eyeballs = (_many(self, "Eyeballs", resolve, EyeballRecipe)
+                    if self.inputs.get("Eyeballs") else ())
         return ModelEntryRecipe(
             self.entry_name.strip(),
             _one(self, "Geometry", resolve, GeometryRecipe, required=True),
             self.directive,
             (self.flex_controller_text.name
              if self.flex_controller_text else None),
-            controls, flex_rules)
+            controls, flex_rules, eyeballs)
 
     @staticmethod
     def _controller(item):
@@ -411,6 +419,78 @@ class SourceIOModelEntryNode(_PropNode, Node):
         return FlexControllerRecipe(
             item.name.strip(), raw_names, item.stereo, item.eyelid,
             item.minimum, item.maximum, wrinkle_scales)
+
+
+class SourceIOEyeballNode(_PropNode, Node):
+    bl_idname = "SourceIOEyeballNode"
+    bl_label = "Eyeball"
+
+    eyeball_name: bpy.props.StringProperty(name="Name", default="righteye")
+    armature: bpy.props.PointerProperty(
+        name="Armature", type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == "ARMATURE",
+        description="Used to pick the bone")
+    bone: bpy.props.StringProperty(name="Bone", description="Bone the eyeball turns with, usually the head")
+    empty: bpy.props.PointerProperty(
+        name="Center", type=bpy.types.Object,
+        description="Object at the eyeball center; its rest pose world location replaces Position")
+    position: bpy.props.FloatVectorProperty(
+        name="Position", size=3, subtype="TRANSLATION",
+        description="Eyeball center in world space")
+    material: bpy.props.PointerProperty(
+        name="Material", type=bpy.types.Material,
+        description="Material of the eyeball surface (an Eyes / EyeRefract VMT); must be on the entry's mesh")
+    diameter: bpy.props.FloatProperty(name="Diameter", default=1.0, min=0.0, precision=4,
+                                      description="Eyeball diameter in Blender units (model scale applies)")
+    diameter_from_empty: bpy.props.BoolProperty(
+        name="Diameter from center", default=False,
+        description="Diameter = twice the center Empty's display size, times its largest world scale "
+                    "(a Sphere empty drawn over the eye)")
+    z_angle: bpy.props.FloatProperty(
+        name="Iris angle", default=0.0, soft_min=-10.0, soft_max=10.0,
+        description="Degrees the iris is turned toward the model's right (the engine doubles it): outward is "
+                    "positive on the right eye, negative on the left")
+    iris_size: bpy.props.FloatProperty(
+        name="Iris size", default=IRIS_RATIO, min=0.0, soft_max=2.0,
+        description="Width the iris texture covers, as a fraction of the diameter (the QC's pupil scale over the "
+                    "diameter; it depends on the iris texture: TF2's heavy uses 0.33)")
+
+    def init(self, context):
+        self.width = 220
+        self.outputs.new("SourceIOEyeballSocket", "Eyeball")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "eyeball_name")
+        layout.prop(self, "armature")
+        if self.armature is not None:
+            layout.prop_search(self, "bone", self.armature.data, "bones")
+        else:
+            layout.prop(self, "bone")
+        layout.prop(self, "empty")
+        if self.empty is None:
+            layout.prop(self, "position")
+            layout.operator("sourceio.spawn_eyeball_empty", icon='SPHERE').node_name = self.name
+        layout.prop(self, "material")
+        if self.empty is not None:
+            layout.prop(self, "diameter_from_empty")
+        if self.empty is None or not self.diameter_from_empty:
+            layout.prop(self, "diameter")
+        layout.prop(self, "z_angle")
+        layout.prop(self, "iris_size")
+
+    def recipe(self, resolve=None):
+        if self.material is None:
+            raise ValueError(f"{self.name}: Material is required")
+        position, diameter = tuple(self.position), self.diameter
+        if self.empty is not None:
+            world = rest_world_matrix(self.empty)
+            position = tuple(world.translation)
+            if self.diameter_from_empty:
+                if self.empty.type != "EMPTY":
+                    raise ValueError(f"{self.name}: Diameter from center needs an Empty as the center")
+                diameter = 2 * self.empty.empty_display_size * max(world.to_scale())
+        return EyeballRecipe(self.eyeball_name.strip(), self.bone.strip(), position, self.material.name,
+                             diameter, self.z_angle, self.iris_size * diameter)
 
 
 class SourceIOPropBlankNode(_PropNode, Node):
@@ -547,6 +627,44 @@ class SourceIOPropCollisionNode(_PropNode, Node):
             _text_or_string(self.joint_qc_text, self.joint_qc))
 
 
+def _bone_space(armature, bone_name, world, label):
+    """Position and QC angles (pitch, yaw, roll) of a world matrix in the rest space of the bone."""
+    if armature is not None:
+        bone = armature.data.bones.get(bone_name)
+        if bone is None:
+            raise ValueError(f"{label}: bone {bone_name!r} is not in armature {armature.name!r}")
+        world = (armature.matrix_world @ bone.matrix_local).inverted() @ world
+    location, rotation, _ = world.decompose()
+    # QC angles are pitch, yaw, roll: turns around Y, Z and X.
+    angles = rotation.to_euler('XYZ')
+    return tuple(location), tuple(degrees(angle) for angle in (angles.y, angles.z, angles.x))
+
+
+def _eyes_attachment(models, eye_position):
+    """The ``eyes`` attachment the engine aims the eyes from (C_BaseAnimating looks it up by name): at the eye
+    position, else between the eyeballs, on the bone shared by the eyeballs' bones (the head, not an eye bone that
+    may turn), +X along the model's forward (Blender -Y, which studiomdl's default 90 degree yaw turns to +X, the
+    eyeballs' forward too)."""
+    eyes = [(entry, eye) for entry in models for eye in entry.eyeballs]
+    if not eyes:
+        return None
+    entry, first = eyes[0]
+    center = (Vector(eye_position) if eye_position is not None
+              else sum((Vector(eye.position) for _, eye in eyes), Vector()) / len(eyes))
+    rig = resolve_geometry_rig(entry.geometry.source, entry.geometry.rig)
+    bone = first.bone
+    if rig is not None and all(eye.bone in rig.data.bones for _, eye in eyes):
+        shared = [rig.data.bones[first.bone], *rig.data.bones[first.bone].parent_recursive]
+        for _, eye in eyes[1:]:
+            chain = {item.name for item in (rig.data.bones[eye.bone], *rig.data.bones[eye.bone].parent_recursive)}
+            shared = [item for item in shared if item.name in chain]
+        if shared:
+            bone = shared[0].name
+    world = Matrix.Translation(center) @ Matrix.Rotation(radians(-90), 4, 'Z')
+    position, rotation = _bone_space(rig, bone, world, f"Eyeball {first.name!r}")
+    return AttachmentRecipe("eyes", bone, position, rotation)
+
+
 class SourceIOPropAttachmentNode(_PropNode, Node):
     bl_idname = "SourceIOPropAttachmentNode"
     bl_label = "Attachment"
@@ -600,20 +718,7 @@ class SourceIOPropAttachmentNode(_PropNode, Node):
             armature = parent
         if armature is None:
             armature = _connected_armature(self.id_data, self)
-        world = rest_world_matrix(self.empty)
-        if armature is not None:
-            bone = armature.data.bones.get(self.bone.strip())
-            if bone is None:
-                raise ValueError(
-                    f"{self.name}: bone {self.bone.strip()!r} is not in "
-                    f"armature {armature.name!r}")
-            world = (armature.matrix_world
-                     @ bone.matrix_local).inverted() @ world
-        location, rotation, _ = world.decompose()
-        # QC angles are pitch, yaw, roll: turns around Y, Z and X.
-        angles = rotation.to_euler('XYZ')
-        return tuple(location), tuple(
-            degrees(angle) for angle in (angles.y, angles.z, angles.x))
+        return _bone_space(armature, self.bone.strip(), rest_world_matrix(self.empty), self.name)
 
     def recipe(self, resolve=None):
         if self.empty is not None:
@@ -671,16 +776,19 @@ class SourceIO_OP_SpawnAttachmentEmpty(Operator):
                     space.edit_tree and
                     space.edit_tree.bl_idname == 'sourceio.model_definition')
 
+    _node_type = SourceIOPropAttachmentNode
+    _node_label = 'an Attachment'
+
     def execute(self, context):
         tree = context.space_data.edit_tree
         node = tree.nodes.get(self.node_name) or context.active_node
-        if not isinstance(node, SourceIOPropAttachmentNode):
-            self.report({'ERROR'}, 'Select an Attachment node')
+        if not isinstance(node, self._node_type):
+            self.report({'ERROR'}, f'Select {self._node_label} node')
             return {'CANCELLED'}
         if node.empty is not None:
             self.report({'ERROR'}, f'{node.name} already uses an empty')
             return {'CANCELLED'}
-        empty = spawn_attachment_empty(tree, node, context.scene)
+        empty = self.spawn(tree, node, context.scene)
         if empty.parent is not None:
             self.report({'INFO'}, f'Created {empty.name} on bone '
                                   f'{empty.parent_bone}')
@@ -689,6 +797,49 @@ class SourceIO_OP_SpawnAttachmentEmpty(Operator):
                         f'Created {empty.name} unparented: no armature '
                         f'with bone {node.bone.strip()!r}')
         return {'FINISHED'}
+
+    @staticmethod
+    def spawn(tree, node, scene):
+        return spawn_attachment_empty(tree, node, scene)
+
+
+def spawn_eyeball_empty(tree, node, scene):
+    """Create a sphere empty the size of an Eyeball node's eye at its Position, parented to its bone when the armature
+    has it; the node then takes its center and diameter from the empty.
+    """
+    armature = node.armature or _connected_armature(tree, node)
+    bone = None
+    if armature is not None:
+        node.armature = armature
+        bone = armature.data.bones.get(node.bone.strip())
+    empty = bpy.data.objects.new(node.eyeball_name.strip() or "eyeball", None)
+    empty.empty_display_type = 'SPHERE'
+    empty.empty_display_size = max(node.diameter / 2, 1e-3)
+    for collection in (armature.users_collection if armature else ()) or (scene.collection,):
+        collection.objects.link(empty)
+    rest = Matrix.Translation(node.position)
+    if bone is not None:
+        _attach_to_bone(empty, armature, bone.name, rest)
+    else:
+        empty.matrix_basis = rest
+    node.empty = empty
+    node.diameter_from_empty = True
+    return empty
+
+
+class SourceIO_OP_SpawnEyeballEmpty(SourceIO_OP_SpawnAttachmentEmpty):
+    bl_idname = "sourceio.spawn_eyeball_empty"
+    bl_label = "Create empty"
+    bl_description = (
+        "Create a sphere empty at the eyeball's Position, sized by its Diameter, and use it for both. It is "
+        "parented to the bone when the armature (the node's, or the rig of the connected model output) has that "
+        "bone")
+    _node_type = SourceIOEyeballNode
+    _node_label = 'an Eyeball'
+
+    @staticmethod
+    def spawn(tree, node, scene):
+        return spawn_eyeball_empty(tree, node, scene)
 
 
 class SourceIOPropHitboxNode(_PropNode, Node):
@@ -870,6 +1021,21 @@ class SourceIOPropModelNode(_PropNode, Node):
         description="Multiplies every exported position, bone offset, shape "
                     "delta, attachment and hitbox (Blender units to Source "
                     "units, e.g. 39.37 for metres to inches). Not QC $scale")
+    use_eye_position: bpy.props.BoolProperty(
+        name="$eyeposition", default=False,
+        description="Set the point the model looks from (default: the model origin)")
+    eye_position_empty: bpy.props.PointerProperty(
+        name="Eye position object", type=bpy.types.Object,
+        description="Object at the eye position; its rest pose world location replaces Eye position")
+    eye_position: bpy.props.FloatVectorProperty(
+        name="Eye position", size=3, subtype="TRANSLATION",
+        description="Eye position in world space (model scale applies)")
+    use_max_eye_deflection: bpy.props.BoolProperty(
+        name="$maxeyedeflection", default=False,
+        description="Limit how far the eyeballs turn to look at a target")
+    max_eye_deflection: bpy.props.FloatProperty(
+        name="Max eye deflection", default=30.0, min=0.0, max=180.0,
+        description="Degrees the eyes may turn from straight ahead")
 
     def init(self, context):
         self.width = 290
@@ -902,6 +1068,14 @@ class SourceIOPropModelNode(_PropNode, Node):
             layout.prop(self, prop)
         if self.material_dirs_text is None:
             layout.prop(self, "material_dirs")
+        layout.prop(self, "use_eye_position")
+        if self.use_eye_position:
+            layout.prop(self, "eye_position_empty")
+            if self.eye_position_empty is None:
+                layout.prop(self, "eye_position")
+        layout.prop(self, "use_max_eye_deflection")
+        if self.use_max_eye_deflection:
+            layout.prop(self, "max_eye_deflection")
         for prop in ("auto_idle", "content_root", "game_root",
                      "geometry_format", "use_export_cache",
                      "compiler_backend"):
@@ -1001,6 +1175,14 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
     idle = _one(output_node, "Idle", resolve, IdleRecipe)
     if idle is None and output_node.auto_idle:
         idle = IdleRecipe()
+    eye_position = None
+    if output_node.use_eye_position:
+        eye_position = (tuple(rest_world_matrix(output_node.eye_position_empty).translation)
+                        if output_node.eye_position_empty is not None else tuple(output_node.eye_position))
+    attachments = _many(output_node, "Attachments", resolve, AttachmentRecipe)
+    if not any(item.name.casefold() == "eyes" for item in attachments):
+        eyes = _eyes_attachment(models, eye_position)
+        attachments += (eyes,) if eyes else ()
     result = ModelRecipe(
         model_path=output_node.model_path.strip().replace('\\', '/'), models=models,
         mostlyopaque=output_node.mostlyopaque,
@@ -1013,12 +1195,12 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
                            SkinFamilyRecipe),
         lods=_many(output_node, "LODs", resolve, LODRecipe),
         collision=_one(output_node, "Collision", resolve, CollisionRecipe),
-        attachments=_many(output_node, "Attachments", resolve,
-                          AttachmentRecipe),
+        attachments=attachments,
         hitboxes=_many(output_node, "Hitboxes", resolve, HitboxRecipe),
         idle=idle,
         raw_snippets=_many(output_node, "Raw QC", resolve, RawQcRecipe),
-        sfm_rig=sfm_rig, procedural_bones=procedural_bones,
+        sfm_rig=sfm_rig, procedural_bones=procedural_bones, eye_position=eye_position,
+        max_eye_deflection=(output_node.max_eye_deflection if output_node.use_max_eye_deflection else None),
     )
     result.geometries()
     return result
@@ -1031,10 +1213,11 @@ classes = (
     SourceIOModelEntrySocket, SourceIOPropLodSocket,
     SourceIOPropCollisionSocket, SourceIOPropAttachmentSocket,
     SourceIOPropHitboxSocket, SourceIOPropIdleSocket, SourceIOPropRawQcSocket,
-    SourceIOPropGeometryNode, SourceIOModelEntryNode, SourceIOPropBlankNode,
+    SourceIOEyeballSocket,
+    SourceIOPropGeometryNode, SourceIOModelEntryNode, SourceIOEyeballNode, SourceIOPropBlankNode,
     SourceIOPropBodygroupNode, SourceIOPropSkinFamilyNode,
     SourceIOPropLodNode, SourceIOPropCollisionNode,
-    SourceIOPropAttachmentNode, SourceIO_OP_SpawnAttachmentEmpty,
+    SourceIOPropAttachmentNode, SourceIO_OP_SpawnAttachmentEmpty, SourceIO_OP_SpawnEyeballEmpty,
     SourceIOPropHitboxNode, SourceIOPropIdleNode,
     SourceIOPropRawQcNode, SourceIOBoneNamesSocket, SourceIOBoneRenameNode,
     SourceIOPropModelNode,

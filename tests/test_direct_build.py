@@ -17,9 +17,9 @@ from SourceIO.blender_bindings.source1.model_export.dmx_types import (
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     HelperBoneRecipe, HelperTriggerRecipe, helper_rows)
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe, FlexControllerRecipe, FlexRuleRecipe,
+    BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe, EyeballRecipe, FlexControllerRecipe, FlexRuleRecipe,
     FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe, IdleRecipe, LODRecipe, ModelEntryRecipe, ModelRecipe,
-    RawQcRecipe, SkinFamilyRecipe, VirtualControllerRecipe)
+    RawQcRecipe, SkinFamilyRecipe, VirtualControllerRecipe, render_qc)
 
 IDENTITY = ((1., 0., 0., 0.), (0., 1., 0., 0.), (0., 0., 1., 0.), (0., 0., 0., 1.))
 UP = ((0., 0., 1.),) * 3
@@ -329,7 +329,7 @@ class BuildModelTests(unittest.TestCase):
             return Capture(key, (shaped_mesh(key, tuple((name, {0: (0., 0., .1)})
                                                        for name in names)),), None)
 
-        names = tuple(f'flex_{i}' for i in range(62))
+        names = tuple(f'flex_{i}' for i in range(254))
         raw = ('lower_lid', 'upper_lid')
         captures = {'body': capture('body', names), 'detail': capture('detail', names),
                     'eye': capture('eye', raw)}
@@ -340,7 +340,7 @@ class BuildModelTests(unittest.TestCase):
 
         captures['detail'] = capture('detail', (*names, 'extra'))
         native.reset_mock()
-        with self.assertRaisesRegex(ValueError, r'need 129 slots; StudioMDL allows 128.*lid.*eye'):
+        with self.assertRaisesRegex(ValueError, r'need 513 slots; StudioMDL allows 512.*lid.*eye'):
             build_model(SimpleNamespace(Model=native), recipe, captures, advanced={'eye': advanced})
         native.assert_not_called()
 
@@ -434,6 +434,61 @@ class BuildModelTests(unittest.TestCase):
         self.assertEqual(controllers, [('smile', 0.0, 1.0), ('jaw', 0.0, 2.0)])
         self.assertEqual(sorted(mdl.flex_names), sorted(['smile', 'blink.L', 'blink.R', 'open', 'smile_blink.L']))
         self.assertEqual(len(mdl.flex_rules), 5)
+
+    def test_eyeballs_reach_the_compiled_model_and_the_qc(self):
+        from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
+        from SourceIO.library.utils import MemoryBuffer
+
+        body = geometry('body')
+        weights = ((('hand', 1.),),) * 3
+        eyes = (EyeballRecipe('righteye', 'hand', (12., 1., 21.), 'eye_r', 1.5, 4.0, .6),
+                EyeballRecipe('lefteye', 'hand', (8., 1., 21.), 'eye_l', 1.5, 4.0, .6))
+        base = ((0., 0., 0.), (10., 0., 0.), (0., 10., 0.))
+        face = Mesh('face', IDENTITY, None, None, None, base, *face_array([((0, 1, 2), UP, UVS, 'skin')]), weights,
+                    (shape('blink.L', base, {0: (0., 0., 1.)}), shape('blink.R', base, {2: (0., 0., 1.)})))
+        capture = Capture('body', (face, triangle_mesh('eye_r', weights, material='eye_r'),
+                                   triangle_mesh('eye_l', weights, material='eye_l')), RIG)
+        lids = (FlexControllerRecipe('blink', ('blink.L', 'blink.R'), eyelid=True, wrinkle_scales=(0., 0.)),)
+        recipe = ModelRecipe('models/props/eyes.mdl', (ModelEntryRecipe('studio', body, flex_controllers=lids,
+                                                                        eyeballs=eyes),),
+                             idle=IdleRecipe(), eye_position=(1., 2., 3.), max_eye_deflection=30.0)
+        result = build_model(studiomdl(), recipe, {'body': capture})
+        mdl = MdlV49.from_buffer(MemoryBuffer(result.compile().files['models/props/eyes.mdl']))
+        names = [bone.name for bone in mdl.bones]
+        compiled = mdl.body_parts[0].models[0].eyeballs
+        # studiomdl doesn't store eyeball names (Valve's models have none either)
+        self.assertEqual([names[eye.bone_index] for eye in compiled], ['hand', 'hand'])
+        # Model space centers become relative to the bone, which rests at (10, 0, 10)
+        np.testing.assert_allclose([eye.org for eye in compiled], [(2, 1, 11), (-2, 1, 11)], atol=1e-4)
+        # studiomdl stores the reciprocal of the QC pupil scale
+        np.testing.assert_allclose([(eye.radius, eye.iris_scale) for eye in compiled], [(.75, 1 / .6)] * 2, rtol=1e-5)
+        # studiomdl turns $eyeposition by its default 90 degree yaw, like the meshes; the deflection is stored as cos
+        np.testing.assert_allclose(mdl.header.eye_position, (-2, 1, 3), atol=1e-5)
+        self.assertAlmostEqual(mdl.header.max_eye_deflection, np.cos(np.radians(30)), places=5)
+        # The engine's eye controllers, and the eyelid control's lid rules reading eyes_updown (not -1)
+        controllers = [(item.group, item.name, item.min, item.max) for item in mdl.flex_controllers]
+        self.assertIn(('eyes', 'eyes_updown', -45., 45.), controllers)
+        self.assertIn(('eyes', 'eyes_rightleft', -45., 45.), controllers)
+        updown = [item[1] for item in controllers].index('eyes_updown')
+        lid_rules = [rule.flex_ops for rule in mdl.flex_rules
+                     if rule.flex_ops[-1].op.name in ('DME_LOWER_EYELID', 'DME_UPPER_EYELID')]
+        self.assertTrue(lid_rules)
+        self.assertTrue(all(int(ops[-4].value) == updown for ops in lid_rules))
+
+        scaled = ModelRecipe('models/props/eyes.mdl', (ModelEntryRecipe('studio', body, eyeballs=eyes[:1]),),
+                             scale=2.0, bone_names=(('hand', 'ValveBiped.Bip01_Head1'),),
+                             eye_position=(1., 2., 3.), max_eye_deflection=30.0)
+        qc = render_qc(scaled, (), {'body': 'body.dmx'}, up_axis='Y')
+        self.assertIn('$eyeposition 2 6 -4\n$maxeyedeflection 30\n$model "studio" "body.dmx" {\n'
+                      '    flexcontroller eyes range -45 45 eyes_updown\n'
+                      '    flexcontroller eyes range -45 45 eyes_rightleft\n'
+                      '    eyeball "righteye" "ValveBiped.Bip01_Head1" 24 42 -2 "eye_r" 3 4 "iris_unused" 1.2\n}\n',
+                      qc)
+        with self.assertRaisesRegex(ValueError, r'need a \$model entry'):
+            ModelEntryRecipe('studio', body, directive='BODY', eyeballs=eyes)
+        with self.assertRaisesRegex(ValueError, 'need a material each'):
+            ModelEntryRecipe('studio', body, eyeballs=(
+                eyes[0], EyeballRecipe('lefteye', 'hand', (8., 1., 21.), 'EYE_R', 1.5)))
 
 
 if __name__ == '__main__':

@@ -1267,6 +1267,12 @@ class Mesh:
         """
         ...
 
+    def add_flex_controller(self, name: str, group: str = 'default', min: float = 0.0, max: float = 1.0) -> FlexController:
+        """
+        `flexcontroller <group> range <min> <max> <name>` in this mesh's `$model` block: a controller of the model like Model.add_flex_controller (names shared with it), made with the mesh, before its combination controls bind theirs: an eyelid control finds eyes_updown only if it exists by then.
+        """
+        ...
+
     def add_eyelid(self, name: str, kind: EyelidKind) -> Eyelid:
         """
         `eyelid`: kind is an EyelidKind. Set the three states with Eyelid.set_state. Returns the Eyelid.
