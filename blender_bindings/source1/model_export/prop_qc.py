@@ -10,7 +10,7 @@ from math import isfinite
 from itertools import groupby
 from pathlib import PurePosixPath
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from .dmx_types import VertexAnimationRange
 from .procedural_bones import HelperBoneRecipe
 
@@ -321,6 +321,30 @@ def eyeball_origin(position: tuple[float, float, float], scale: float, up_axis: 
     return (x, y, z) if up_axis == "Z" else (x, z, -y)
 
 
+def studiomdl_eye_position(position: tuple[float, float, float], scale: float,
+                           up_axis: str) -> tuple[float, float, float]:
+    """$eyeposition values that land on ``position`` in the compiled model. studiomdl (and pylib, which follows it)
+    stores (-y, x, z) of what it reads, as if it had turned the model by its default 90 degree yaw, but the meshes,
+    bones, eyeballs and attachments keep the frame they are given in; writing (y, -x, z) cancels the swap."""
+    x, y, z = eyeball_origin(position, scale, up_axis)
+    return y, -x + 0.0, z  # + 0.0: no "-0" in the QC
+
+
+def eyes_attachment_aim(eyeballs: Sequence["EyeballRecipe"],
+                        eye_position: tuple[float, float, float] | None) -> tuple[float, float, float] | None:
+    """Unit direction from between ``eyeballs`` toward ``eye_position`` that the eyes attachment faces, in Blender
+    world space; None to face the model's forward (Blender -Y) instead: no eye position, one within a hundredth of
+    an eye's diameter of the eyes' midpoint (no direction), or one not in front of the eyes."""
+    if eye_position is None or not eyeballs:
+        return None
+    between = [sum(eye.position[axis] for eye in eyeballs) / len(eyeballs) for axis in range(3)]
+    offset = [eye_position[axis] - between[axis] for axis in range(3)]
+    length = sum(value * value for value in offset) ** 0.5
+    if length < 0.01 * eyeballs[0].diameter or offset[1] >= 0:
+        return None
+    return tuple(value / length for value in offset)
+
+
 # Flex controllers the engine turns the eyes with (C_BaseFlex::SetViewTarget), degrees
 EYE_FLEX_CONTROLLERS = ("eyes_updown", "eyes_rightleft")
 
@@ -525,6 +549,8 @@ class ModelRecipe:
     eye_position: tuple[float, float, float] | None = None
     # $maxeyedeflection in degrees (None: studiomdl's default)
     max_eye_deflection: float | None = None
+    # Range of the eyes_updown / eyes_rightleft controllers, +- degrees
+    eye_range: float = 45.0
 
     def __post_init__(self):
         _number(self.scale, "model scale")
@@ -537,6 +563,9 @@ class ModelRecipe:
             _number(self.max_eye_deflection, "max eye deflection", minimum=0)
             if self.max_eye_deflection > 180:
                 raise ValueError("Max eye deflection must be at most 180 degrees")
+        _number(self.eye_range, "eye range")
+        if not 0 < self.eye_range <= 180:
+            raise ValueError("Eye range must be more than 0 and at most 180 degrees")
         path = _path(self.model_path, "model path")
         if not path.startswith("models/") or not path.endswith(".mdl"):
             raise ValueError("Model path must be game-relative models/.../*.mdl")
@@ -660,7 +689,7 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
         lines.append(f'$cdmaterials {_quote(_path(directory, "material directory"), "material directory")}')
     if recipe.eye_position is not None:
         lines.append(f'$eyeposition '
-                     f'{_vector(eyeball_origin(recipe.eye_position, recipe.scale, up_axis), "eye position")}')
+                     f'{_vector(studiomdl_eye_position(recipe.eye_position, recipe.scale, up_axis), "eye position")}')
     if recipe.max_eye_deflection is not None:
         lines.append(f'$maxeyedeflection {_number(recipe.max_eye_deflection, "max eye deflection")}')
     bones = dict(recipe.bone_names)
@@ -673,7 +702,8 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
             continue
         lines.append(line + " {")
         for name in block_controllers:
-            lines.append(f'    flexcontroller eyes range -45 45 {name}')
+            lines.append(f'    flexcontroller eyes range {_number(-recipe.eye_range, "eye range")} '
+                         f'{_number(recipe.eye_range, "eye range")} {name}')
         for eye in entry.eyeballs:
             # The iris material token is read and ignored by studiomdl
             lines.append(f'    eyeball {_quote(eye.name, "eyeball name")} '

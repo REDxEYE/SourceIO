@@ -451,7 +451,7 @@ class BuildModelTests(unittest.TestCase):
         lids = (FlexControllerRecipe('blink', ('blink.L', 'blink.R'), eyelid=True, wrinkle_scales=(0., 0.)),)
         recipe = ModelRecipe('models/props/eyes.mdl', (ModelEntryRecipe('studio', body, flex_controllers=lids,
                                                                         eyeballs=eyes),),
-                             idle=IdleRecipe(), eye_position=(1., 2., 3.), max_eye_deflection=30.0)
+                             idle=IdleRecipe(), eye_position=(1., 2., 3.), max_eye_deflection=30.0, eye_range=90.0)
         result = build_model(studiomdl(), recipe, {'body': capture})
         mdl = MdlV49.from_buffer(MemoryBuffer(result.compile().files['models/props/eyes.mdl']))
         names = [bone.name for bone in mdl.bones]
@@ -462,13 +462,14 @@ class BuildModelTests(unittest.TestCase):
         np.testing.assert_allclose([eye.org for eye in compiled], [(2, 1, 11), (-2, 1, 11)], atol=1e-4)
         # studiomdl stores the reciprocal of the QC pupil scale
         np.testing.assert_allclose([(eye.radius, eye.iris_scale) for eye in compiled], [(.75, 1 / .6)] * 2, rtol=1e-5)
-        # studiomdl turns $eyeposition by its default 90 degree yaw, like the meshes; the deflection is stored as cos
-        np.testing.assert_allclose(mdl.header.eye_position, (-2, 1, 3), atol=1e-5)
+        # studiomdl swaps $eyeposition's axes as if it turned the model, but the meshes stay as they are: the stored
+        # eye position is the point itself, in the meshes' frame. The deflection is stored as cos
+        np.testing.assert_allclose(mdl.header.eye_position, (1, 2, 3), atol=1e-5)
         self.assertAlmostEqual(mdl.header.max_eye_deflection, np.cos(np.radians(30)), places=5)
         # The engine's eye controllers, and the eyelid control's lid rules reading eyes_updown (not -1)
         controllers = [(item.group, item.name, item.min, item.max) for item in mdl.flex_controllers]
-        self.assertIn(('eyes', 'eyes_updown', -45., 45.), controllers)
-        self.assertIn(('eyes', 'eyes_rightleft', -45., 45.), controllers)
+        self.assertIn(('eyes', 'eyes_updown', -90., 90.), controllers)
+        self.assertIn(('eyes', 'eyes_rightleft', -90., 90.), controllers)
         updown = [item[1] for item in controllers].index('eyes_updown')
         lid_rules = [rule.flex_ops for rule in mdl.flex_rules
                      if rule.flex_ops[-1].op.name in ('DME_LOWER_EYELID', 'DME_UPPER_EYELID')]
@@ -479,7 +480,8 @@ class BuildModelTests(unittest.TestCase):
                              scale=2.0, bone_names=(('hand', 'ValveBiped.Bip01_Head1'),),
                              eye_position=(1., 2., 3.), max_eye_deflection=30.0)
         qc = render_qc(scaled, (), {'body': 'body.dmx'}, up_axis='Y')
-        self.assertIn('$eyeposition 2 6 -4\n$maxeyedeflection 30\n$model "studio" "body.dmx" {\n'
+        # Written so that studiomdl's swap lands on the point: (y, -x, z) of the scaled, turned position
+        self.assertIn('$eyeposition 6 -2 -4\n$maxeyedeflection 30\n$model "studio" "body.dmx" {\n'
                       '    flexcontroller eyes range -45 45 eyes_updown\n'
                       '    flexcontroller eyes range -45 45 eyes_rightleft\n'
                       '    eyeball "righteye" "ValveBiped.Bip01_Head1" 24 42 -2 "eye_r" 3 4 "iris_unused" 1.2\n}\n',
@@ -489,6 +491,9 @@ class BuildModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'need a material each'):
             ModelEntryRecipe('studio', body, eyeballs=(
                 eyes[0], EyeballRecipe('lefteye', 'hand', (8., 1., 21.), 'EYE_R', 1.5)))
+        for bad in (0.0, 181.0):
+            with self.assertRaisesRegex(ValueError, 'Eye range'):
+                ModelRecipe('models/props/eyes.mdl', (ModelEntryRecipe('studio', body),), eye_range=bad)
 
 
 if __name__ == '__main__':

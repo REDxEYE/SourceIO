@@ -34,7 +34,7 @@ from SourceIO.blender_bindings.source1.model_export.material_assets import (
     MaterialRecipe, VTFRecipe, material_asset_path, texture_pixels)
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import helper_rows, render_vrd
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    FlexControllerRecipe, GeometryRecipe, ModelRecipe, parse_bone_table,
+    FlexControllerRecipe, GeometryRecipe, ModelRecipe, eyes_attachment_aim, parse_bone_table,
     render_qc)
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import (
     SCRIPT_DIRECTORY, render_sfm_rig, script_name)
@@ -183,6 +183,13 @@ class BuildPlan:
                      f'Geometry format: {self.geometry_format}']
         if self.model.scale != 1.0:
             lines.append(f'Model scale: {self.model.scale:g}')
+        eyeballs = [eye for entry in self.model.models for eye in entry.eyeballs]
+        if eyeballs and self.model.eye_position is None:
+            lines.append('Warning: no eye position: unless an Attachment node named eyes sets it, the eyes attachment '
+                         'sits between the eyeballs facing forward ("Place eye position" on the model output)')
+        elif eyeballs and eyes_attachment_aim(eyeballs, self.model.eye_position) is None:
+            lines.append('Warning: the eye position is not in front of the eyes: unless an Attachment node named '
+                         'eyes sets it, the eyes attachment there faces forward')
         lines.extend(f'Bone rename: {source} -> {target}'
                      for source, target in self.model.bone_names
                      if source != target)

@@ -9,10 +9,11 @@ from unittest.mock import MagicMock, patch
 
 import bpy
 import numpy as np
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.source1.model_export import procedural_bones
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import detect_biped
+from SourceIO.blender_bindings.ui.export_nodes import model_tree_nodes
 from SourceIO.blender_bindings.ui.export_nodes.nodes import (procedural_bone_nodes, prop_nodes, sfm_rig_nodes)
 from SourceIO.blender_bindings.ui.export_nodes import register_nodes, unregister_nodes
 from SourceIO.blender_bindings.source1.model_export.bst_bridge import SourceToolsError
@@ -658,6 +659,170 @@ class ExportGraphTests(unittest.TestCase):
         self.assertEqual(len(angles), 3)
         for actual, expected in zip(angles, (90, 0, -45)):
             self.assertAlmostEqual(actual, expected, places=3)
+
+    def _eyes_model(self, rig=None):
+        """A model entry with two eyeballs on bone Head, at (-1, 0, 10) and (1, 0, 10)."""
+        materials = [bpy.data.materials.new(f'eyes_test_{side}') for side in ('r', 'l')]
+        self.materials.extend(materials)
+        geometry = self.mesh_node('face', materials[0])
+        geometry.obj.data.materials.append(materials[1])
+        geometry.rig = rig
+        entry = self.model_entry(geometry)
+        for (name, x), material in zip((('righteye', -1.0), ('lefteye', 1.0)), materials):
+            vmt = self.tree.nodes.new('SourceIOEyesVMTNode')
+            vmt.mat, vmt.vmt_path = material, f'models/props/{material.name}.vmt'
+            self.tree.links.new(vmt.outputs['Material'], self.output.inputs['Materials'])
+            eye = self.tree.nodes.new('SourceIOEyeballNode')
+            eye.eyeball_name, eye.bone, eye.material = name, 'Head', material
+            eye.position, eye.diameter = (x, 0.0, 10.0), 1.0
+            self.tree.links.new(eye.outputs['Eyeball'], entry.inputs['Eyeballs'])
+        return entry
+
+    def _eyes_attachment_line(self, plan):
+        line = next(line for line in plan.qc_text.splitlines() if line.startswith('$attachment "eyes" "Head" '))
+        numbers = [float(value) for value in line.split('"Head" ', 1)[1].replace(' rotate', '').split()]
+        pitch, yaw, roll = (radians(value) for value in numbers[3:])
+        return Vector(numbers[:3]), Euler((roll, pitch, yaw), 'XYZ').to_matrix()
+
+    def test_eyes_attachment_sits_at_the_eye_position_facing_it_from_between_the_eyes(self):
+        self._eyes_model()
+        self.output.use_eye_position = True
+        self.output.eye_position = (0.0, -2.0, 12.0)  # bridge of the nose: ahead of and above the eyes
+        plan = plan_model(self.output)
+        position, rotation = self._eyes_attachment_line(plan)
+        np.testing.assert_allclose(position, (0, -2, 12), atol=1e-4)
+        # +X along the eyes' midpoint (0, 0, 10) toward the eye position; +Z as near the model's up as it can be
+        np.testing.assert_allclose(rotation.col[0], Vector((0, -1, 1)).normalized(), atol=1e-4)
+        np.testing.assert_allclose(rotation.col[2], Vector((0, 1, 1)).normalized(), atol=1e-4)
+        # $eyeposition copies it, written so that studiomdl's axis swap lands on it
+        self.assertIn('$eyeposition -2 0 12\n', plan.qc_text)
+        self.assertNotIn('eye position', plan.manifest())
+
+    def test_eyes_attachment_falls_back_to_between_the_eyes_with_a_warning(self):
+        self._eyes_model()
+        plan = plan_model(self.output)
+        position, rotation = self._eyes_attachment_line(plan)
+        np.testing.assert_allclose(position, (0, 0, 10), atol=1e-4)
+        np.testing.assert_allclose(rotation.col[0], (0, -1, 0), atol=1e-4)
+        self.assertIn('Warning: no eye position', plan.manifest())
+
+    def _head_rig(self):
+        """An armature whose bone Head starts at (4, 0, 0) and points up (its Y is world Z), like a character's."""
+        data = bpy.data.armatures.new('eyes_test_rig')
+        rig = bpy.data.objects.new('eyes_test_rig', data)
+        bpy.context.scene.collection.objects.link(rig)
+        self.addCleanup(lambda: (bpy.data.objects.remove(rig, do_unlink=True), bpy.data.armatures.remove(data)))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        bone = data.edit_bones.new('Head')
+        bone.head, bone.tail = (4, 0, 0), (4, 0, 1)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        return rig
+
+    def test_eye_attachments_for_both_eyes_and_each_eye_in_qc_angles(self):
+        self._eyes_model(self._head_rig())
+        self.output.use_eye_position = True
+        self.output.eye_position = (0.0, -2.0, 10.0)  # level with the eyes, ahead of them
+        # Head's frame: X = world X, Y = world Z, Z = world -Y. Facing -Y with +Z up, written the way QC authors do
+        # ("rotate -90 -90 0"), not as its other angles (-90 90 180)
+        self.assert_attachment('eyes', 'Head', (-4, 10, 2, -90, -90, 0))
+        # Each eye: its own side and height, the same offset ahead as eyes, the same rotation
+        self.assert_attachment('lefteye', 'Head', (-3, 10, 2, -90, -90, 0))
+        self.assert_attachment('righteye', 'Head', (-5, 10, 2, -90, -90, 0))
+        own = self.tree.nodes.new('SourceIOPropAttachmentNode')  # an attachment of the same name wins
+        own.attachment_name, own.bone, own.position = 'lefteye', 'Head', (7.0, 8.0, 9.0)
+        self.tree.links.new(own.outputs['Attachment'], self.output.inputs['Attachments'])
+        self.assert_attachment('lefteye', 'Head', (7, 8, 9, 0, 0, 0))
+        self.assertEqual(plan_model(self.output).qc_text.count('$attachment "lefteye"'), 1)
+
+    def test_attachment_angles_on_an_upright_bone_survive_float_noise(self):
+        # Float32 matrices put an upright bone a hair off straight up (cos(pitch) ~ 3e-4), where Euler angles split
+        # the turn between yaw and roll at random (here -90 0 -90): still written as QC authors do
+        noisy = Euler((radians(-90), radians(-90) + 3e-4, 0.0), 'XYZ').to_matrix().to_4x4()
+        _, angles = prop_nodes._bone_space(None, 'Head', noisy, 'test')
+        for value, wanted in zip(angles, (-90, -90, 0)):
+            self.assertAlmostEqual(value, wanted, places=1)
+
+    def test_paused_updates_run_the_tree_update_once_at_the_end(self):
+        material = bpy.data.materials.new('paused_test')
+        self.materials.append(material)
+        self.tree.use_fake_user = False  # set again by the tree's update, which every edit runs
+        with model_tree_nodes.paused_updates(self.tree):
+            with model_tree_nodes.paused_updates(self.tree):  # nested: only the outer block's end runs it
+                self.model_entry(self.mesh_node('paused', material))
+            self.assertFalse(self.tree.use_fake_user)
+        self.assertTrue(self.tree.use_fake_user)
+        self.tree.use_fake_user = False
+        self.mesh_node('unpaused', material)  # edits after the block update as before
+        self.assertTrue(self.tree.use_fake_user)
+
+    def test_eye_position_between_or_behind_the_eyes_keeps_the_attachment_facing_forward(self):
+        self._eyes_model()
+        self.output.use_eye_position = True
+        # Typed at the eyes' midpoint, rounded by the UI: not a direction
+        self.output.eye_position = (0.0, 0.0, 10.00005)
+        position, rotation = self._eyes_attachment_line(plan_model(self.output))
+        np.testing.assert_allclose(rotation.col[0], (0, -1, 0), atol=1e-4)
+        # Behind the eyes (e.g. a head-centre $eyeposition from before): facing forward as before, with a warning
+        self.output.eye_position = (0.0, 2.0, 10.0)
+        plan = plan_model(self.output)
+        position, rotation = self._eyes_attachment_line(plan)
+        np.testing.assert_allclose(position, (0, 2, 10), atol=1e-4)
+        np.testing.assert_allclose(rotation.col[0], (0, -1, 0), atol=1e-4)
+        self.assertIn('Warning: the eye position is not in front of the eyes', plan.manifest())
+
+    def test_eye_range_sets_the_eye_controllers(self):
+        self._eyes_model()
+        self.output.eye_range = 90.0
+        qc = plan_model(self.output).qc_text
+        for name in ('eyes_updown', 'eyes_rightleft'):
+            self.assertIn(f'flexcontroller eyes range -90 90 {name}\n', qc)
+
+    def test_place_then_bake_eye_position(self):
+        self._eyes_model()
+        empty = prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)
+        name = empty.name
+        self.objects.append(name)
+        bpy.context.view_layer.update()
+        np.testing.assert_allclose(empty.matrix_world.translation, (0, 0, 10), atol=1e-5)  # between the eyes
+        self.assertIs(self.output.eye_position_empty, empty)
+        self.assertFalse(self.output.use_eye_position)  # only once stored: deleting the empty leaves none set
+        empty.location = (0.0, -2.0, 12.0)  # the user moves it
+        bpy.context.view_layer.update()
+        self.assertIsNone(prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene))
+        self.assertNotIn(name, bpy.data.objects)  # baked: the empty is gone
+        self.assertIsNone(self.output.eye_position_empty)
+        self.assertTrue(self.output.use_eye_position)
+        np.testing.assert_allclose(self.output.eye_position, (0, -2, 12), atol=1e-5)
+
+    def test_place_never_deletes_an_object_the_user_assigned(self):
+        self._eyes_model()
+        own = bpy.data.objects.new('head tracker', None)
+        bpy.context.scene.collection.objects.link(own)
+        self.objects.append(own.name)
+        own.location = (0.0, -2.0, 12.0)
+        bpy.context.view_layer.update()
+        self.output.use_eye_position, self.output.eye_position_empty = True, own
+        empty = prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)  # places, from its position
+        self.objects.append(empty.name)
+        self.assertIn(own.name, bpy.data.objects)
+        bpy.context.view_layer.update()
+        np.testing.assert_allclose(empty.matrix_world.translation, (0, -2, 12), atol=1e-5)
+        self.assertIs(self.output.eye_position_empty, empty)
+
+    def test_place_uses_only_this_outputs_eyeballs(self):
+        self._eyes_model()
+        other = self.tree.nodes.new('SourceIOPropModelNode')
+        material = bpy.data.materials.new('eyes_test_other')
+        self.materials.append(material)
+        entry = self.model_entry(self.mesh_node('other', material), output=other)
+        eye = self.tree.nodes.new('SourceIOEyeballNode')
+        eye.eyeball_name, eye.bone, eye.material, eye.position = 'righteye', 'Head', material, (50.0, 0.0, 10.0)
+        self.tree.links.new(eye.outputs['Eyeball'], entry.inputs['Eyeballs'])
+        empty = prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)
+        self.objects.append(empty.name)
+        bpy.context.view_layer.update()
+        np.testing.assert_allclose(empty.matrix_world.translation, (0, 0, 10), atol=1e-5)
 
     def test_qc_names_preserve_backslashes_and_reject_quotes(self):
         self.model_entry(self.mesh_node('reference'))

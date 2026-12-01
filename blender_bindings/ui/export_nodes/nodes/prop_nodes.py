@@ -6,7 +6,7 @@ node.recipe(resolve), with reroutes/cycles handled by the graph evaluator.
 Multi-input link order is QC order. No legacy node output is interpreted
 implicitly.
 """
-from math import degrees, radians
+from math import atan2, cos, degrees, pi, radians
 from pathlib import PurePosixPath
 import re
 import textwrap
@@ -27,7 +27,7 @@ from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe, EyeballRecipe,
     FlexControllerRecipe, FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe, IRIS_RATIO,
     IdleRecipe, LODRecipe, ModelEntryRecipe, ModelRecipe, RawQcRecipe,
-    SkinFamilyRecipe, BoneRenameRecipe, parse_bone_table,
+    SkinFamilyRecipe, BoneRenameRecipe, eyes_attachment_aim, parse_bone_table,
 )
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import (
     IKRigRecipe)
@@ -636,21 +636,36 @@ def _bone_space(armature, bone_name, world, label):
         world = (armature.matrix_world @ bone.matrix_local).inverted() @ world
     location, rotation, _ = world.decompose()
     # QC angles are pitch, yaw, roll: turns around Y, Z and X.
+    matrix = rotation.to_matrix()
     angles = rotation.to_euler('XYZ')
-    return tuple(location), tuple(degrees(angle) for angle in (angles.y, angles.z, angles.x))
+    roll, pitch, yaw = angles.x, angles.y, angles.z
+    if abs(cos(pitch)) < 1e-3:
+        # Pitched straight up or down (within float32 noise, ~0.06 degrees), any yaw and roll adding up to the same
+        # turn are equal: keep it all in yaw, as QC authors write it (an upright head bone facing forward: -90 -90 0,
+        # not -90 0 -90)
+        roll, yaw = 0.0, atan2(-matrix[0][1], matrix[1][1])
+    else:
+        # The same rotation is also (roll + 180, 180 - pitch, yaw + 180); write the smaller (-90.5 -90 0, not
+        # -89.5 90 180)
+        other = [(angle + pi) % (2 * pi) - pi for angle in (roll + pi, pi - pitch, yaw + pi)]
+        if sum(map(abs, other)) < sum(map(abs, (roll, pitch, yaw))) - 1e-6:
+            roll, pitch, yaw = other
+    return tuple(location), tuple(degrees(angle) + 0.0 for angle in (pitch, yaw, roll))
 
 
-def _eyes_attachment(models, eye_position):
-    """The ``eyes`` attachment the engine aims the eyes from (C_BaseAnimating looks it up by name): at the eye
-    position, else between the eyeballs, on the bone shared by the eyeballs' bones (the head, not an eye bone that
-    may turn), +X along the model's forward (Blender -Y, which studiomdl's default 90 degree yaw turns to +X, the
-    eyeballs' forward too)."""
+def _eye_attachments(models, eye_position):
+    """Attachments for the eyes: ``eyes``, the one the engine aims the eyes from (C_BaseAnimating looks it up by
+    name), and one per eyeball named after it (``lefteye`` / ``righteye``), on the bone shared by the eyeballs' bones
+    (the head, not an eye bone that may turn). ``eyes`` sits at the eye position (usually the bridge of the nose),
+    +X from between the eyeballs toward it; without one, between the eyeballs, +X along the model's forward
+    (Blender -Y, the eyeballs' forward). +Z stays as near the model's up as +X allows. Each eye's attachment has the
+    same rotation and the same offset from its eyeball as ``eyes`` from between them."""
     eyes = [(entry, eye) for entry in models for eye in entry.eyeballs]
     if not eyes:
-        return None
+        return ()
     entry, first = eyes[0]
-    center = (Vector(eye_position) if eye_position is not None
-              else sum((Vector(eye.position) for _, eye in eyes), Vector()) / len(eyes))
+    between = sum((Vector(eye.position) for _, eye in eyes), Vector()) / len(eyes)
+    center = Vector(eye_position) if eye_position is not None else between
     rig = resolve_geometry_rig(entry.geometry.source, entry.geometry.rig)
     bone = first.bone
     if rig is not None and all(eye.bone in rig.data.bones for _, eye in eyes):
@@ -660,9 +675,20 @@ def _eyes_attachment(models, eye_position):
             shared = [item for item in shared if item.name in chain]
         if shared:
             bone = shared[0].name
-    world = Matrix.Translation(center) @ Matrix.Rotation(radians(-90), 4, 'Z')
-    position, rotation = _bone_space(rig, bone, world, f"Eyeball {first.name!r}")
-    return AttachmentRecipe("eyes", bone, position, rotation)
+    aim = eyes_attachment_aim([eye for _, eye in eyes], eye_position)
+    forward = Vector(aim if aim is not None else (0.0, -1.0, 0.0))
+    up = Vector((0.0, 0.0, 1.0))
+    up -= forward * up.dot(forward)
+    if up.length < 1e-6:  # aimed straight up or down: +Z toward the model's back or front
+        up = Vector((0.0, 1.0, 0.0)) - forward * forward.y
+    up.normalize()
+    frame = Matrix((forward, up.cross(forward), up)).transposed().to_4x4()
+    offset = center - between
+    result = []
+    for name, point in (("eyes", center), *((eye.name, Vector(eye.position) + offset) for _, eye in eyes)):
+        position, rotation = _bone_space(rig, bone, Matrix.Translation(point) @ frame, f"Eyeball {first.name!r}")
+        result.append(AttachmentRecipe(name, bone, position, rotation))
+    return tuple(result)
 
 
 class SourceIOPropAttachmentNode(_PropNode, Node):
@@ -840,6 +866,84 @@ class SourceIO_OP_SpawnEyeballEmpty(SourceIO_OP_SpawnAttachmentEmpty):
     @staticmethod
     def spawn(tree, node, scene):
         return spawn_eyeball_empty(tree, node, scene)
+
+
+# Custom property marking the empty "Place eye position" created; only that one is deleted when storing.
+EYE_POSITION_TAG = "sourceio_eye_position"
+
+
+def toggle_eye_position_empty(tree, output, scene):
+    """Place, then store a model output's eye position (the eyes attachment and $eyeposition).
+
+    Placing creates an empty between the output's eyeballs (at the Eye position object, or Eye position, when set),
+    parented to the first eyeball's bone when its armature has that bone, and uses it. Storing (the Eye position
+    object is that empty) keeps its rest position in Eye position, turns $eyeposition on and deletes the empty.
+    Returns the created empty, or None after storing.
+    """
+    empty = output.eye_position_empty
+    if empty is not None and empty.get(EYE_POSITION_TAG):
+        output.eye_position = rest_world_matrix(empty).translation
+        output.eye_position_empty = None
+        bpy.data.objects.remove(empty, do_unlink=True)
+        output.use_eye_position = True
+        return None
+    from ..build_graph import _upstream_nodes
+    upstream = set(_upstream_nodes(output))
+    eyes = [node for node in tree.nodes if isinstance(node, SourceIOEyeballNode) and node in upstream]
+    centers = [rest_world_matrix(node.empty).translation if node.empty else Vector(node.position) for node in eyes]
+    if empty is not None:  # an object the user picked: start from it, never delete it
+        point = rest_world_matrix(empty).translation
+    elif output.use_eye_position or not centers:
+        point = Vector(output.eye_position)
+    else:
+        point = sum(centers, Vector()) / len(centers)
+    armature = bone = None
+    if eyes:
+        armature = eyes[0].armature or _connected_armature(tree, eyes[0])
+        bone = armature.data.bones.get(eyes[0].bone.strip()) if armature is not None else None
+    empty = bpy.data.objects.new("eye position", None)
+    empty[EYE_POSITION_TAG] = True
+    empty.empty_display_type = 'PLAIN_AXES'
+    empty.empty_display_size = max((eyes[0].diameter if eyes else 0.0) / 2, 1e-3)
+    empty.show_in_front = True
+    for collection in (armature.users_collection if armature else ()) or (scene.collection,):
+        collection.objects.link(empty)
+    if bone is not None:
+        _attach_to_bone(empty, armature, bone.name, Matrix.Translation(point))
+    else:
+        empty.matrix_basis = Matrix.Translation(point)
+    output.eye_position_empty = empty
+    return empty
+
+
+class SourceIO_OP_PlaceEyePosition(Operator):
+    bl_idname = "sourceio.place_eye_position"
+    bl_label = "Place eye position"
+    bl_description = (
+        "Create an empty between the eyeballs to place the eye position in the viewport (usually on the bridge of "
+        "the nose): the eyes attachment sits there, facing it from between the eyes, and $eyeposition copies it. "
+        "Press again to store its position and delete the empty")
+    bl_options = {'REGISTER', 'UNDO'}
+    node_name: bpy.props.StringProperty()
+
+    @classmethod
+    def poll(cls, context):
+        space = context.space_data
+        return bool(space and space.type == 'NODE_EDITOR' and space.edit_tree and
+                    space.edit_tree.bl_idname == 'sourceio.model_definition')
+
+    def execute(self, context):
+        tree = context.space_data.edit_tree
+        node = tree.nodes.get(self.node_name) or context.active_node
+        if not isinstance(node, SourceIOPropModelNode):
+            self.report({'ERROR'}, 'Select a model output node')
+            return {'CANCELLED'}
+        empty = toggle_eye_position_empty(tree, node, context.scene)
+        if empty is None:
+            self.report({'INFO'}, 'Eye position stored: ({:.4g}, {:.4g}, {:.4g})'.format(*node.eye_position))
+        else:
+            self.report({'INFO'}, f'Move {empty.name} to the eye position, then press again')
+        return {'FINISHED'}
 
 
 class SourceIOPropHitboxNode(_PropNode, Node):
@@ -1023,7 +1127,8 @@ class SourceIOPropModelNode(_PropNode, Node):
                     "units, e.g. 39.37 for metres to inches). Not QC $scale")
     use_eye_position: bpy.props.BoolProperty(
         name="$eyeposition", default=False,
-        description="Set the point the model looks from (default: the model origin)")
+        description="Set the point the model looks from (default: the model origin). With eyeballs, the eyes "
+                    "attachment sits there too, facing it from between the eyes")
     eye_position_empty: bpy.props.PointerProperty(
         name="Eye position object", type=bpy.types.Object,
         description="Object at the eye position; its rest pose world location replaces Eye position")
@@ -1036,6 +1141,9 @@ class SourceIOPropModelNode(_PropNode, Node):
     max_eye_deflection: bpy.props.FloatProperty(
         name="Max eye deflection", default=30.0, min=0.0, max=180.0,
         description="Degrees the eyes may turn from straight ahead")
+    eye_range: bpy.props.FloatProperty(
+        name="Eye range", default=45.0, min=1.0, max=180.0,
+        description="How far eyes_updown and eyes_rightleft turn the eyes, +- degrees")
 
     def init(self, context):
         self.width = 290
@@ -1073,6 +1181,15 @@ class SourceIOPropModelNode(_PropNode, Node):
             layout.prop(self, "eye_position_empty")
             if self.eye_position_empty is None:
                 layout.prop(self, "eye_position")
+        if any(isinstance(node, SourceIOEyeballNode) for node in self.id_data.nodes):
+            placing = self.eye_position_empty is not None and bool(self.eye_position_empty.get(EYE_POSITION_TAG))
+            layout.operator("sourceio.place_eye_position", icon='CHECKMARK' if placing else 'EMPTY_AXIS',
+                            text="Store eye position" if placing else "Place eye position").node_name = self.name
+            own_eyes = any(isinstance(node, SourceIOPropAttachmentNode)
+                           and node.attachment_name.strip().casefold() == "eyes" for node in self.id_data.nodes)
+            if not self.use_eye_position and not own_eyes:
+                layout.label(text="No eye position: eyes attachment between the eyes", icon='ERROR')
+            layout.prop(self, "eye_range")
         layout.prop(self, "use_max_eye_deflection")
         if self.use_max_eye_deflection:
             layout.prop(self, "max_eye_deflection")
@@ -1180,9 +1297,11 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
         eye_position = (tuple(rest_world_matrix(output_node.eye_position_empty).translation)
                         if output_node.eye_position_empty is not None else tuple(output_node.eye_position))
     attachments = _many(output_node, "Attachments", resolve, AttachmentRecipe)
-    if not any(item.name.casefold() == "eyes" for item in attachments):
-        eyes = _eyes_attachment(models, eye_position)
-        attachments += (eyes,) if eyes else ()
+    taken = {item.name.casefold() for item in attachments}  # an Attachment node of the same name wins
+    for item in _eye_attachments(models, eye_position):
+        if item.name.casefold() not in taken:
+            taken.add(item.name.casefold())
+            attachments += (item,)
     result = ModelRecipe(
         model_path=output_node.model_path.strip().replace('\\', '/'), models=models,
         mostlyopaque=output_node.mostlyopaque,
@@ -1201,6 +1320,7 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
         raw_snippets=_many(output_node, "Raw QC", resolve, RawQcRecipe),
         sfm_rig=sfm_rig, procedural_bones=procedural_bones, eye_position=eye_position,
         max_eye_deflection=(output_node.max_eye_deflection if output_node.use_max_eye_deflection else None),
+        eye_range=output_node.eye_range,
     )
     result.geometries()
     return result
@@ -1218,6 +1338,7 @@ classes = (
     SourceIOPropBodygroupNode, SourceIOPropSkinFamilyNode,
     SourceIOPropLodNode, SourceIOPropCollisionNode,
     SourceIOPropAttachmentNode, SourceIO_OP_SpawnAttachmentEmpty, SourceIO_OP_SpawnEyeballEmpty,
+    SourceIO_OP_PlaceEyePosition,
     SourceIOPropHitboxNode, SourceIOPropIdleNode,
     SourceIOPropRawQcNode, SourceIOBoneNamesSocket, SourceIOBoneRenameNode,
     SourceIOPropModelNode,

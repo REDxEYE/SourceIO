@@ -20,7 +20,7 @@ from .dmx_flex import _stereo_balance, _validate_expression
 from .dmx_types import Capture, material_codes
 from .procedural_bones import HelperRow, _quaternion
 from .prop_qc import (BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe, eye_flex_controllers,
-                      eyeball_origin)
+                      eyeball_origin, studiomdl_eye_position)
 
 # Influences per vertex the builder accepts; studiomdl keeps the 3 largest of them
 MAX_WEIGHTS = 16
@@ -584,8 +584,8 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
     if model.ambientboost:
         result.ambient_boost = True
     if model.eye_position is not None:
-        # Same input space as the QC's $eyeposition: studiomdl turns it like the meshes
-        result.eye_position = eyeball_origin(model.eye_position, model.scale, up_axis)
+        # pylib reads it like the QC's $eyeposition, axes swapped
+        result.eye_position = studiomdl_eye_position(model.eye_position, model.scale, up_axis)
     if model.max_eye_deflection is not None:
         result.max_eye_deflection = model.max_eye_deflection
     for directory in material_dirs:
@@ -650,7 +650,7 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
     for entry in model.models:
         mesh = add_mesh(result.add_body_group(entry.name).create_mesh, entry.geometry)
         for name in eye_controllers if entry is eye_entry else ():
-            mesh.add_flex_controller(name, "eyes", -45.0, 45.0)
+            mesh.add_flex_controller(name, "eyes", -model.eye_range, model.eye_range)
         for eye in entry.eyeballs:
             mesh.add_eyeball(eye.name, names.get(eye.bone, eye.bone),
                              eyeball_origin(eye.position, model.scale, up_axis), eye.material,
