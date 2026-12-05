@@ -12,7 +12,8 @@ from typing import Mapping
 import numpy as np
 
 from SourceIO.library.utils import datamodel_v2 as dm
-from .prop_qc import FlexControllerRecipe, ModelEntryRecipe
+from .prop_qc import (FLEX_REFERENCE, FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, ModelEntryRecipe,
+                      corrective_parts, flex_reference)
 
 
 def _element(document, name, kind, path):
@@ -85,8 +86,19 @@ _EXPRESSION_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Add,
 def _validate_expression(expression, names, label):
     if not isinstance(expression, str) or not expression.strip():
         raise ValueError(f'{label} has no expression')
+
+    def quoted(match):
+        name = match[1]
+        if name is None:
+            return match[0]
+        if name not in names:
+            raise ValueError(f'{label} references unknown controller {name!r}')
+        return ' 0 '
+
+    # StudioMDL reads double-quoted controller names as single tokens.
+    syntax = FLEX_REFERENCE.sub(quoted, expression).strip()
     try:
-        tree = ast.parse(expression, mode='eval')
+        tree = ast.parse(syntax, mode='eval')
     except SyntaxError as exc:
         raise ValueError(
             f'{label} has invalid expression {expression!r}') from exc
@@ -103,6 +115,8 @@ def _validate_expression(expression, names, label):
         if not isinstance(node, _EXPRESSION_NODES):
             raise ValueError(f'{label} uses an unsupported expression '
                              'operator')
+        if isinstance(node, ast.Constant) and type(node.value) not in (int, float):
+            raise ValueError(f'{label} uses an unsupported expression constant')
 
 
 def _add_control(document, operator, name, raw, stereo, eyelid, minimum,
@@ -341,6 +355,32 @@ def _is_targeted(operator, mesh_element):
                for item in operator['targets'])
 
 
+def _automatic_underscore_rules(capture, entry):
+    """Use explicit rules where StudioMDL would split names on underscores."""
+    if entry and (entry.flex_rule_set is not None or entry.flex_controllers or entry.flex_controller_source):
+        return None
+    # DMX morph clips need combination targets, which cannot be mixed with expression targets.
+    if getattr(capture, 'vertex_animations', ()) or not any(
+            '_' in shape.name for mesh in capture.meshes for shape in mesh.shapes):
+        return None
+    candidates = {}
+    for mesh in capture.meshes:
+        correctives = corrective_parts(shape.name for shape in mesh.shapes)
+        for shape in mesh.shapes:
+            parts = correctives.get(shape.name)
+            # The compiler shares one rule for a flex name across all meshes.
+            if candidates.setdefault(shape.name, parts) != parts:
+                candidates[shape.name] = None
+    controls = tuple(FlexControllerRecipe(name, (), wrinkle_scales=())
+                     for name, parts in candidates.items() if parts is None)
+    refs = {control.name: flex_reference(control.name) for control in controls}
+    expressions = {name: ' * '.join(refs[part] for part in parts) if parts else refs[name]
+                   for name, parts in candidates.items()}
+    rules = tuple(FlexRuleRecipe(mesh.name, shape.name, expressions[shape.name])
+                  for mesh in capture.meshes for shape in mesh.shapes)
+    return FlexRuleSetRecipe(None, controls, rules)
+
+
 def attach_flex(document: dm.DataModel, capture,
                 mesh_elements: Mapping[str, dm.Element], *,
                 entry: ModelEntryRecipe | None = None,
@@ -398,6 +438,8 @@ def attach_flex(document: dm.DataModel, capture,
     else:
         operator = _new_operator(document)
         rule_set = entry.flex_rule_set if entry else None
+        if rule_set is None:
+            rule_set = _automatic_underscore_rules(capture, entry)
         if rule_set is not None:
             recipes = rule_set.controls
         elif entry and entry.flex_controllers:

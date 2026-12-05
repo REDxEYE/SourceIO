@@ -111,6 +111,7 @@ def import_model(content_manager: ContentManager, mdl: MdlV44, vtx: Vtx, vvd: Vv
         for vtx_model, model in zip(vtx_body_part.models, body_part.models):
 
             if model.vertex_count == 0:
+                bodygroups[body_part.name].append(None)
                 continue
             mesh_name = f'{body_part.name}_{model.name}'
 

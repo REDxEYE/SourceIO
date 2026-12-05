@@ -119,10 +119,13 @@ def create_eyeballs(mdl: Mdl, armature: bpy.types.Object, mesh_obj: bpy.types.Ob
         eyeball_obj.scale = [scale]*3
         eyeball_obj.empty_display_type = 'SPHERE'
 
-        con = eyeball_obj.constraints.new('CHILD_OF')
-        con.target = armature
-        con.subtarget = mdl.bones[eyeball.bone_index].name
-        con.inverse_matrix.identity()
+        if armature is not None:
+            bone = armature.data.bones[mdl.bones[eyeball.bone_index].name]
+            eyeball_obj.parent = armature
+            eyeball_obj.parent_type = 'BONE'
+            eyeball_obj.parent_bone = bone.name
+            # MDL eye transforms are relative to the bone head; Blender parents at the tail.
+            eyeball_obj.matrix_parent_inverse = Matrix.Translation((0, -bone.length, 0))
         eye_material = mdl.materials[mesh.material_index].bpy_material
         eye_material['eye_source'] = eyeball_obj
         eyeball_obj['eye_material'] = eye_material

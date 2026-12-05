@@ -34,6 +34,18 @@ class TextureColorTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
+    def test_external_vtf_clamp_preserves_existing_flags_and_payload(self):
+        original = render_vtf(np.zeros((4, 4, 4)), 'src', 'RGBA8888',
+                              is_normal=True, clamp_s=True).artifact.data
+        path = self.root / 'source.vtf'
+        path.write_bytes(original)
+        source = ExternalTextureSourceRecipe(str(path))
+        self.assertEqual(render_vtf(source, 'out').artifact.data, original)
+        exported = render_vtf(source, 'out', clamp_t=True).artifact.data
+        flags = int.from_bytes(exported[20:24], 'little')
+        self.assertEqual(flags, int.from_bytes(original[20:24], 'little') | TextureFlags.CLAMPT)
+        self.assertEqual((exported[:20], exported[24:]), (original[:20], original[24:]))
+
     def test_external_16bit_png_keeps_stored_values(self):
         path = self.root / 'grey16.png'
         write_png16(path, (32768, 32768, 65535, 65535))

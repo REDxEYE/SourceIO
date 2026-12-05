@@ -329,7 +329,7 @@ class BuildModelTests(unittest.TestCase):
             return Capture(key, (shaped_mesh(key, tuple((name, {0: (0., 0., .1)})
                                                        for name in names)),), None)
 
-        names = tuple(f'flex_{i}' for i in range(254))
+        names = tuple(f'flex{i}' for i in range(254))
         raw = ('lower_lid', 'upper_lid')
         captures = {'body': capture('body', names), 'detail': capture('detail', names),
                     'eye': capture('eye', raw)}

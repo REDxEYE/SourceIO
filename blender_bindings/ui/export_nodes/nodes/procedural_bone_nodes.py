@@ -17,8 +17,8 @@ from bpy_extras.io_utils import ImportHelper
 from mathutils import Euler, Matrix
 
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
-    DEFAULT_TOLERANCE, MAX_TRIGGERS, HelperBoneRecipe, HelperTriggerRecipe, evaluate_helper, helpers_from_vrd,
-    parse_vrd, pose_delta)
+    DEFAULT_TOLERANCE, JIGGLE_BASE_RANGE, JIGGLE_DEFAULTS, MAX_TRIGGERS, HelperBoneRecipe, HelperTriggerRecipe,
+    JiggleBoneRecipe, evaluate_helper, helpers_from_vrd, parse_vrd, pose_delta)
 from SourceIO.blender_bindings.source1.model_export.prop_qc import BoneRenameRecipe
 from .prop_nodes import SourceIOPropModelNode, _connected_armature, _one, _output_armature, _PropNode, _PropSocket
 
@@ -340,22 +340,136 @@ class SourceIO_OP_EditHelperTriggers(_HelperNodeOperator):
         return {'FINISHED'}
 
 
+
+def _jiggle_float(name, description, **options):
+    default = JIGGLE_DEFAULTS[name]
+    return bpy.props.FloatProperty(name=name.replace("_", " ").capitalize(), default=default, description=description,
+                                   **options)
+
+
+def _jiggle_range(name, description, default=JIGGLE_BASE_RANGE):
+    return bpy.props.FloatVectorProperty(name=name.replace("_", " ").capitalize(), size=2, default=default,
+                                         description=description)
+
+
+class SourceIOJiggleBoneNode(_PropNode, Node):
+    """A ``$jigglebone``: the engine springs the bone while the model plays. Source units and degrees, like the QC."""
+    bl_idname = "SourceIOJiggleBoneNode"
+    bl_label = "Jiggle bone"
+
+    armature: bpy.props.PointerProperty(
+        name="Armature", type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE",
+        description="Used to pick the bone; blank uses the rig of the connected model output")
+    bone: bpy.props.StringProperty(name="Bone", description="Bone the engine jiggles")
+    flexible: bpy.props.BoolProperty(name="Flexible", description="is_flexible: the bone swings on springs")
+    rigid: bpy.props.BoolProperty(name="Rigid", description="is_rigid: the bone keeps its length and stays stiff")
+    base_spring: bpy.props.BoolProperty(name="Base spring", description="has_base_spring: the bone base moves on a spring")
+    allow_length_flex: bpy.props.BoolProperty(
+        name="Allow length flex", description="allow_length_flex: the flexible bone may stretch along its length")
+    length: _jiggle_float("length", "Bone length in Source units", min=0.0)
+    tip_mass: _jiggle_float("tip_mass", "Mass at the tip", min=0.0)
+    yaw_friction: _jiggle_float("yaw_friction", "Friction at the yaw limits", min=0.0)
+    yaw_bounce: _jiggle_float("yaw_bounce", "Bounce at the yaw limits", min=0.0)
+    pitch_friction: _jiggle_float("pitch_friction", "Friction at the pitch limits", min=0.0)
+    pitch_bounce: _jiggle_float("pitch_bounce", "Bounce at the pitch limits", min=0.0)
+    use_angle_constraint: bpy.props.BoolProperty(name="Angle constraint")
+    angle_constraint: bpy.props.FloatProperty(
+        name="Angle constraint", default=0.0, min=0.0, description="angle_constraint: largest bend in degrees")
+    use_yaw_constraint: bpy.props.BoolProperty(name="Yaw constraint")
+    yaw_constraint: _jiggle_range("yaw_constraint", "yaw_constraint: minimum and maximum yaw in degrees", (0.0, 0.0))
+    use_pitch_constraint: bpy.props.BoolProperty(name="Pitch constraint")
+    pitch_constraint: _jiggle_range(
+        "pitch_constraint", "pitch_constraint: minimum and maximum pitch in degrees", (0.0, 0.0))
+    yaw_stiffness: _jiggle_float("yaw_stiffness", "Flexible yaw spring stiffness", min=0.0, max=1000.0)
+    yaw_damping: _jiggle_float("yaw_damping", "Flexible yaw damping", min=0.0, max=1000.0)
+    pitch_stiffness: _jiggle_float("pitch_stiffness", "Flexible pitch spring stiffness", min=0.0, max=1000.0)
+    pitch_damping: _jiggle_float("pitch_damping", "Flexible pitch damping", min=0.0, max=1000.0)
+    along_stiffness: _jiggle_float("along_stiffness", "Flexible spring stiffness along the bone", min=0.0, max=1000.0)
+    along_damping: _jiggle_float("along_damping", "Flexible damping along the bone", min=0.0, max=1000.0)
+    base_stiffness: _jiggle_float("base_stiffness", "Base spring stiffness", min=0.0, max=1000.0)
+    base_damping: _jiggle_float("base_damping", "Base spring damping", min=0.0, max=1000.0)
+    base_mass: _jiggle_float("base_mass", "Base mass", min=0.0)
+    base_left_friction: _jiggle_float("base_left_friction", "Friction at the base left limits", min=0.0)
+    base_up_friction: _jiggle_float("base_up_friction", "Friction at the base up limits", min=0.0)
+    base_forward_friction: _jiggle_float("base_forward_friction", "Friction at the base forward limits", min=0.0)
+    base_left_constraint: _jiggle_range("base_left_constraint", "left_constraint: base movement limits in Source units")
+    base_up_constraint: _jiggle_range("base_up_constraint", "up_constraint: base movement limits in Source units")
+    base_forward_constraint: _jiggle_range(
+        "base_forward_constraint", "forward_constraint: base movement limits in Source units")
+
+    def init(self, context):
+        self.width = 260
+        self.outputs.new("SourceIOProceduralBoneSocket", "Jiggle bone")
+
+    def draw_buttons(self, context, layout):
+        armature = _helper_armature(self)
+        layout.prop(self, "armature")
+        if armature is not None:
+            layout.prop_search(self, "bone", armature.data, "bones")
+        else:
+            layout.prop(self, "bone")
+        row = layout.row(align=True)
+        for name in ("flexible", "rigid", "base_spring"):
+            row.prop(self, name, toggle=True)
+        if self.flexible:
+            layout.prop(self, "allow_length_flex")
+        for name in ("length", "tip_mass", "yaw_friction", "yaw_bounce", "pitch_friction", "pitch_bounce"):
+            layout.prop(self, name)
+        for name in ("angle", "yaw", "pitch"):
+            row = layout.row(align=True)
+            row.prop(self, f"use_{name}_constraint", text="")
+            sub = row.row(align=True)
+            sub.enabled = getattr(self, f"use_{name}_constraint")
+            sub.prop(self, f"{name}_constraint", text=f"{name.capitalize()} constraint")
+        if self.flexible:
+            for name in ("yaw_stiffness", "yaw_damping", "pitch_stiffness", "pitch_damping", "along_stiffness",
+                         "along_damping"):
+                layout.prop(self, name)
+        if self.base_spring:
+            for name in ("base_stiffness", "base_damping", "base_mass", "base_left_constraint", "base_left_friction",
+                         "base_up_constraint", "base_up_friction", "base_forward_constraint",
+                         "base_forward_friction"):
+                layout.prop(self, name)
+
+    def recipe(self, resolve=None):
+        settings = {name: getattr(self, name) for name in JIGGLE_DEFAULTS}
+        for name in ("yaw", "pitch"):
+            if getattr(self, f"use_{name}_constraint"):
+                settings[f"{name}_constraint"] = tuple(getattr(self, f"{name}_constraint"))
+        if self.use_angle_constraint:
+            settings["angle_constraint"] = self.angle_constraint
+        # Settings of a disabled section keep their stored values in the node but are not part of the model.
+        for names, enabled in ((("yaw_stiffness", "yaw_damping", "pitch_stiffness", "pitch_damping", "along_stiffness",
+                                 "along_damping"), self.flexible),
+                               (("base_stiffness", "base_damping", "base_mass", "base_left_friction",
+                                 "base_up_friction", "base_forward_friction"), self.base_spring)):
+            if not enabled:
+                for name in names:
+                    settings[name] = JIGGLE_DEFAULTS[name]
+        if self.base_spring:
+            for side in ("left", "up", "forward"):
+                settings[f"base_{side}_constraint"] = tuple(getattr(self, f"base_{side}_constraint"))
+        try:
+            return JiggleBoneRecipe(
+                self.bone.strip(), flexible=self.flexible, rigid=self.rigid, base_spring=self.base_spring,
+                allow_length_flex=self.allow_length_flex and self.flexible, **settings)
+        except ValueError as exc:
+            raise ValueError(f"{self.name}: {exc}") from exc
+
 def _output_bone_names(output):
     from ..build_graph import GraphResolver
     renames = _one(output, "Bone names", GraphResolver(), BoneRenameRecipe)
     return dict(renames.names) if renames else {}
 
 
-def import_vrd(output, text, location=None):
-    """Add a Helper bone node per VRD helper, linked to a model output.
+def _link_procedural(output, nodes):
+    # The newest link of a multi-input socket comes first: link in reverse to keep the creation order.
+    for node in reversed(nodes):
+        output.id_data.links.new(node.outputs[0], output.inputs["Procedural bones"])
 
-    VRD names are matched through the output's bone rename table and values are converted for its rig and model scale.
-    """
-    armature = _output_armature(output)
-    if armature is None:
-        raise ValueError(f"{output.name}: connect rigged geometry first")
-    helpers = helpers_from_vrd(parse_vrd(text), armature_rest_bones(armature), _output_bone_names(output),
-                               output.model_scale)
+
+def add_helper_nodes(output, armature, helpers, location=None):
+    """Add a linked Helper bone node per helper recipe (names are Blender bone names)."""
     tree = output.id_data
     columns = min(len(helpers), 4)
     x, y = location if location is not None else (output.location.x - 60 - columns * 280, output.location.y)
@@ -373,10 +487,48 @@ def import_vrd(output, text, location=None):
             trigger.helper_rotation = item.helper_rotation
             trigger.helper_location = item.helper_location
         created.append(node)
-    # The newest link of a multi-input socket comes first: link in reverse to keep the VRD order.
-    for node in reversed(created):
-        tree.links.new(node.outputs[0], output.inputs["Procedural bones"])
+    _link_procedural(output, created)
     return created
+
+
+def add_jiggle_nodes(output, armature, jiggles, location=None):
+    """Add a linked Jiggle bone node per jiggle recipe (names are Blender bone names)."""
+    tree = output.id_data
+    columns = min(len(jiggles), 4)
+    x, y = location if location is not None else (output.location.x - 60 - columns * 280, output.location.y - 700)
+    created = []
+    for index, jiggle in enumerate(jiggles):
+        node = tree.nodes.new("SourceIOJiggleBoneNode")
+        node.location = (x + (index % columns) * 280, y - (index // columns) * 700)
+        node.armature = armature
+        node.label = node.bone = jiggle.bone
+        node.flexible, node.rigid, node.base_spring = jiggle.flexible, jiggle.rigid, jiggle.base_spring
+        node.allow_length_flex = jiggle.allow_length_flex
+        for name in JIGGLE_DEFAULTS:
+            setattr(node, name, getattr(jiggle, name))
+        for name in ("angle", "yaw", "pitch"):
+            value = getattr(jiggle, f"{name}_constraint")
+            setattr(node, f"use_{name}_constraint", value is not None)
+            if value is not None:
+                setattr(node, f"{name}_constraint", value)
+        for side in ("left", "up", "forward"):
+            setattr(node, f"base_{side}_constraint", getattr(jiggle, f"base_{side}_constraint"))
+        created.append(node)
+    _link_procedural(output, created)
+    return created
+
+
+def import_vrd(output, text, location=None):
+    """Add a Helper bone node per VRD helper, linked to a model output.
+
+    VRD names are matched through the output's bone rename table and values are converted for its rig and model scale.
+    """
+    armature = _output_armature(output)
+    if armature is None:
+        raise ValueError(f"{output.name}: connect rigged geometry first")
+    helpers = helpers_from_vrd(parse_vrd(text), armature_rest_bones(armature), _output_bone_names(output),
+                               output.model_scale)
+    return add_helper_nodes(output, armature, helpers, location)
 
 
 def vrd_target_output(context):
@@ -414,4 +566,5 @@ class SourceIO_OP_ImportVrd(_HelperNodeOperator, ImportHelper):
 
 
 sockets = (SourceIOProceduralBoneSocket,)
-classes = (SourceIO_PG_HelperTrigger, SourceIOHelperBoneNode, SourceIO_OP_EditHelperTriggers, SourceIO_OP_ImportVrd)
+classes = (SourceIO_PG_HelperTrigger, SourceIOHelperBoneNode, SourceIOJiggleBoneNode, SourceIO_OP_EditHelperTriggers,
+           SourceIO_OP_ImportVrd)

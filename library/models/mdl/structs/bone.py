@@ -7,6 +7,7 @@ import numpy.typing as npt
 from SourceIO.library.shared.vector_types import Vector3, Vector4
 from SourceIO.library.utils import Buffer
 from SourceIO.library.utils.math_utilities import quat_to_matrix
+from .aim_at_rule import AimAtRule
 from .axis_interp_rule import AxisInterpRule
 from .jiggle_bone import JiggleRule
 from .quat_interp_bone import QuatInterpRule
@@ -152,7 +153,7 @@ class Bone:
     contents: Contents
     surface_prop: str
 
-    procedural_rule: AxisInterpRule | JiggleRule | QuatInterpRule | None
+    procedural_rule: AimAtRule | AxisInterpRule | JiggleRule | QuatInterpRule | None
 
     @property
     def matrix(self):
@@ -216,8 +217,10 @@ class Bone:
                     procedural_rule = AxisInterpRule.from_buffer(buffer)
                 if procedural_rule_type == ProceduralBoneType.QUATINTERP:
                     procedural_rule = QuatInterpRule.from_buffer(buffer)
+                if procedural_rule_type in (ProceduralBoneType.AIMATBONE, ProceduralBoneType.AIMATATTACH):
+                    procedural_rule = AimAtRule.from_buffer(buffer)
                 if procedural_rule_type == ProceduralBoneType.JIGGLE:
                     procedural_rule = JiggleRule.from_buffer(buffer)
         return cls(name, parent_bone_id, bone_controller_ids, position, rotation, position_scale, rotation_scale,
-                   pose_to_bone, q_alignment, flags, procedural_rule, physics_bone_index, quat, contents, surface_prop,
+                   pose_to_bone, q_alignment, flags, procedural_rule_type, physics_bone_index, quat, contents, surface_prop,
                    procedural_rule)

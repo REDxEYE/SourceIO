@@ -4,8 +4,8 @@ import bpy
 from bpy.types import Node
 
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
-    ExternalTextureSourceRecipe, ImageSourceRecipe, KVPair, MaterialParameters,
-    VTFRecipe, clamped_vtf, parse_kv_entries, render_material, render_vtf)
+    BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe, KVPair, MaterialParameters,
+    VTFRecipe, clamped_vtf, material_asset_path, parse_kv_entries, render_material, render_vtf)
 from .base_node import SourceIOModelTreeNode
 
 
@@ -66,6 +66,25 @@ class SourceIOExternalTextureNode(Node, SourceIOModelTreeNode):
         return ExternalTextureSourceRecipe(self.source_path)
 
 
+class SourceIOExternalVTFNode(Node, SourceIOModelTreeNode):
+    bl_idname = 'SourceIOExternalVTFNode'
+    bl_label = 'External VTF'
+
+    vtf_name: bpy.props.StringProperty(
+        name='VTF path under materials',
+        description='Reference an existing game texture without copying or exporting it')
+
+    def init(self, context):
+        self.outputs.new('SourceIOTextureVtfSocket', 'VTF')
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, 'vtf_name')
+
+    def recipe(self, resolve=None) -> VTFRecipe:
+        path = material_asset_path(self.vtf_name, '.vtf')
+        return VTFRecipe(BinaryArtifact(path, b''), external=True)
+
+
 class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIOVTFOutputNode'
     bl_label = 'VTF Output'
@@ -80,6 +99,10 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
                                        items=_FILTER_ITEMS, default='CATROM')
     is_normal: bpy.props.BoolProperty(name='Normal map (linear)',
                                       default=False)
+    clamp_s: bpy.props.BoolProperty(
+        name='Clamp S (U)', description='Clamp horizontal texture coordinates instead of wrapping')
+    clamp_t: bpy.props.BoolProperty(
+        name='Clamp T (V)', description='Clamp vertical texture coordinates instead of wrapping')
     linear_space: bpy.props.BoolProperty(
         name='Linear space', default=True,
         description='Write the image values unchanged without the SRGB '
@@ -102,6 +125,9 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
         layout.prop(self, 'is_normal')
         if not self.is_normal:
             layout.prop(self, 'linear_space')
+        row = layout.row(align=True)
+        row.prop(self, 'clamp_s')
+        row.prop(self, 'clamp_t')
 
     def recipe(self, resolve) -> VTFRecipe:
         source = _linked_recipe(self.inputs['Texture'], resolve)
@@ -112,7 +138,8 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
         result = render_vtf(source, self.vtf_name, self.img_format,
                             self.mip_filter, self.generate_mipmaps,
                             self.is_normal, self.linear_space,
-                            on_resize=warnings.append)
+                            on_resize=warnings.append,
+                            clamp_s=self.clamp_s, clamp_t=self.clamp_t)
         self.resize_warning = warnings[0] if warnings else ''
         return result
 
@@ -398,12 +425,14 @@ class _VMTNodeMixin:
 
     def recipe(self, resolve):
         textures = []
-        for _, label, key in self._textures:
+        bindings = [(label, key) for _, label, key in self._textures]
+        bindings.extend((socket.name, socket.name) for socket in self.inputs if socket.name.startswith('$'))
+        for label, key in bindings:
             texture = _linked_recipe(self.inputs[label], resolve)
             if texture is not None:
                 if not isinstance(texture, VTFRecipe):
                     raise ValueError(
-                        f'{label} must resolve to a VTF Output recipe')
+                        f'{label} must resolve to a VTF recipe')
                 textures.append((key, clamped_vtf(texture) if key == '$iris' else texture))
         raw = (parse_kv_entries(self.raw_parameters.as_string(),
                                 'VMT parameters')
@@ -636,4 +665,4 @@ for _node_type in VMT_NODE_TYPES:
                                   **_node_type.__annotations__}
 
 classes = (SourceIOImageSourceNode, SourceIOExternalTextureNode,
-           SourceIOVTFOutputNode) + VMT_NODE_TYPES
+           SourceIOExternalVTFNode, SourceIOVTFOutputNode) + VMT_NODE_TYPES

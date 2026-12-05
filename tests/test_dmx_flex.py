@@ -44,18 +44,22 @@ class TypedFlexTests(unittest.TestCase):
                       entry=entry, advanced_text=advanced_text)
             return dm.load(filepath=path)
 
-    def test_underscore_names_are_plain_shapes_not_inferred_correctives(self):
+    def test_underscore_names_only_make_correctives_when_all_parts_exist(self):
         a = shape('a', .2)
         b = shape('b', .3)
         combined = shape('a_b', .7)
-        capture = Capture('face', (mesh(shapes=(a, b, combined)),), None)
+        ordinary = shape('a_0', .4)
+        capture = Capture('face', (mesh(shapes=(a, b, combined, ordinary)),), None)
         for version in VERSIONS:
             with self.subTest(version=version):
                 document = self.write(capture, version=version)
                 operator = document.root['combinationOperator']
-                self.assertEqual([control.name for control in operator['controls']], ['a', 'b', 'a_b'])
+                self.assertEqual([control.name for control in operator['controls']], ['a', 'b', 'a_0'])
                 target = document.root['model']['children'][0]['shape']
-                self.assertIs(operator['targets'][0], target)
+                rules = operator['targets'][0]
+                self.assertIs(rules['target'], target)
+                self.assertEqual({rule.name: rule['expr'] for rule in rules['deltaStates']},
+                                 {'a': 'a', 'b': 'b', 'a_b': 'a * b', 'a_0': 'a_0'})
                 deltas = {delta.name: delta for delta in target['deltaStates']}
                 np.testing.assert_allclose(deltas['a_b']['positions'], ((0, 0, .7),), atol=1e-6)
                 self.assertEqual(list(deltas['a_b']['positionsIndices']), [0])

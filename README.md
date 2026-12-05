@@ -13,12 +13,29 @@ Small WIKI -> [WIKI](https://github.com/REDxEYE/SourceIO/wiki)
 In order to find the import tools you simply need to go to File>Import>Source Engine Assets
 ![](https://cdn.discordapp.com/attachments/786989240529059900/1143975506589515886/image.png)
 
+Enable **Rebuild export graph** when importing a modern Source 1 MDL to
+reconstruct editable flex rules, procedural bones, and materials from the
+imported model and Blender images. Use **Edit flex rules** on the **Flex rule
+group** to open its rules. Set separate content and game output roots before
+exporting. The import log lists omissions.
+Flex controllers keep hyphens and spaces in their names. In raw flex expressions,
+double-quote those names, for example `"Eyes-Sad"`.
+Flex Sequence nodes can blend linearly, crossfade smoothly, or fade through Basis between stops.
+**Cumulative** ramps each key in without fading the previous keys out. A Basis
+stop holds the current blend rather than resetting it.
+
 With a Blender material selected and a VMT node linked to the model output,
 SourceIO fills the default VMT path from the first `$cdmaterials` directory.
+Use **External VTF** to link an existing game texture directly to a VMT node.
+Enter its path under `materials/`. The texture is referenced, not exported.
 Selecting a Geometry source fills **Rig** if it has exactly one Armature
 modifier with a target. Explicit VMT paths and rig picks are preserved.
 Muted shape keys are omitted from export and flex rule generation. Existing
 rule connections are kept so unmuting a key can restore its behavior.
+On automatic flex export, an underscore name gets its own slider unless its
+distinct parts are all exported shape keys on the same mesh. For example,
+`JAW_0` is a slider, while `jaw_smile` is a corrective if `jaw` and `smile`
+exist. Geometry with vertex animation clips keeps the legacy combination setup.
 Direct export checks the bundled StudioMDL's 512-slot flex controller limit
 before submitting the model. Stereo, N-way, and eyelid controls can use more
 than one slot. SFM's HLMV still crashes on models with more than 128 controllers.

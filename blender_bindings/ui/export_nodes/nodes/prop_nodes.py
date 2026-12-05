@@ -22,7 +22,8 @@ from SourceIO.blender_bindings.source1.model_export.geometry_rig import (
     resolve_geometry_rig)
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
     MaterialRecipe)
-from SourceIO.blender_bindings.source1.model_export.procedural_bones import HelperBoneRecipe
+from SourceIO.blender_bindings.source1.model_export.procedural_bones import HelperBoneRecipe, JiggleBoneRecipe
+from SourceIO.blender_bindings.source1.model_export.procedural_constraints import AimRecipe, AxisInterpRecipe
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe, EyeballRecipe,
     FlexControllerRecipe, FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe, IRIS_RATIO,
@@ -193,6 +194,7 @@ class SourceIOPropGeometryNode(_PropNode, Node):
         ("OBJECT", "Object", ""), ("COLLECTION", "Collection", "")),
         update=lambda self, context: self._autofill_rig())
     obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object,
+                                   poll=lambda self, obj: obj.type in {'MESH', 'CURVE'},
                                    update=lambda self, context: self._autofill_rig())
     collection: bpy.props.PointerProperty(name="Mesh collection", type=bpy.types.Collection,
                                           update=lambda self, context: self._autofill_rig())
@@ -1043,6 +1045,11 @@ class SourceIOPropRawQcNode(_PropNode, Node):
         return RawQcRecipe(_text_or_string(self.snippet_text, self.snippet))
 
 
+def _compiled_preview():
+    from .. import compiled_preview
+    return compiled_preview
+
+
 class SourceIOPropModelNode(_PropNode, Node):
     bl_idname = "SourceIOPropModelNode"
     bl_label = "Source 1 model output"
@@ -1051,6 +1058,7 @@ class SourceIOPropModelNode(_PropNode, Node):
         name="Model path", description="Game-relative models/.../*.mdl")
     mostlyopaque: bpy.props.BoolProperty(name="$mostlyopaque", default=True)
     ambientboost: bpy.props.BoolProperty(name="$ambientboost", default=True)
+    static_prop: bpy.props.BoolProperty(name="$staticprop")
     material_dirs: bpy.props.StringProperty(
         name="$cdmaterials paths",
         description="One material-root-relative path per line")
@@ -1144,6 +1152,17 @@ class SourceIOPropModelNode(_PropNode, Node):
     eye_range: bpy.props.FloatProperty(
         name="Eye range", default=45.0, min=1.0, max=180.0,
         description="How far eyes_updown and eyes_rightleft turn the eyes, +- degrees")
+    show_compiled_preview: bpy.props.BoolProperty(
+        name="Show compiled model", default=False,
+        update=lambda self, context: _compiled_preview().preview_toggled(self, context),
+        description="Render the last compiled model with HLMV in the 3D view, posed by the armature and flexed "
+                    "by the controller sliders, in place of the exported meshes (hidden meanwhile); refreshed by "
+                    "Compile. The 3D view sidebar edits its materials")
+    compiled_preview_jiggle: bpy.props.BoolProperty(
+        name="Simulate jiggle bones", default=False,
+        update=lambda self, context: _compiled_preview().jiggle_toggled(self, context),
+        description="Let HLMV spring the jiggle bones on top of the Blender pose in real time")
+    compiled_preview_error: bpy.props.StringProperty()
 
     def init(self, context):
         self.width = 290
@@ -1171,7 +1190,7 @@ class SourceIOPropModelNode(_PropNode, Node):
         dedupe_inputs(self)
 
     def draw_buttons(self, context, layout):
-        for prop in ("model_path", "model_scale", "mostlyopaque",
+        for prop in ("model_path", "model_scale", "static_prop", "mostlyopaque",
                      "ambientboost", "material_dirs_text"):
             layout.prop(self, prop)
         if self.material_dirs_text is None:
@@ -1234,6 +1253,12 @@ class SourceIOPropModelNode(_PropNode, Node):
                          "sourceio.compile_model_graph",
                          "sourceio.package_model"):
             layout.operator(operator).output_node = self.name
+        row = layout.row(align=True)
+        row.prop(self, "show_compiled_preview", toggle=True, icon='HIDE_OFF')
+        row.prop(self, "compiled_preview_jiggle", toggle=True, text="", icon='FORCE_HARMONIC')
+        if self.compiled_preview_error:
+            for index, part in enumerate(textwrap.wrap(self.compiled_preview_error, 48)):
+                layout.label(text=part, icon="ERROR" if index == 0 else "BLANK1")
 
     def recipe(self, resolve=None):
         return collect_model(self, resolve)
@@ -1286,9 +1311,11 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
                if output_node.inputs.get("Bone names") else None)
     sfm_rig = (_one(output_node, "SFM rig", resolve, IKRigRecipe)
                if output_node.inputs.get("SFM rig") else None)
-    procedural_bones = (
-        _many(output_node, "Procedural bones", resolve, HelperBoneRecipe)
+    procedural = (
+        _many(output_node, "Procedural bones", resolve, (HelperBoneRecipe, JiggleBoneRecipe, AxisInterpRecipe, AimRecipe))
         if output_node.inputs.get("Procedural bones") else ())
+    procedural_bones = tuple(item for item in procedural if isinstance(item, HelperBoneRecipe))
+    jiggle_bones = tuple(item for item in procedural if isinstance(item, JiggleBoneRecipe))
     idle = _one(output_node, "Idle", resolve, IdleRecipe)
     if idle is None and output_node.auto_idle:
         idle = IdleRecipe()
@@ -1318,9 +1345,12 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
         hitboxes=_many(output_node, "Hitboxes", resolve, HitboxRecipe),
         idle=idle,
         raw_snippets=_many(output_node, "Raw QC", resolve, RawQcRecipe),
-        sfm_rig=sfm_rig, procedural_bones=procedural_bones, eye_position=eye_position,
+        sfm_rig=sfm_rig, procedural_bones=procedural_bones, jiggle_bones=jiggle_bones, eye_position=eye_position,
         max_eye_deflection=(output_node.max_eye_deflection if output_node.use_max_eye_deflection else None),
         eye_range=output_node.eye_range,
+        static_prop=output_node.static_prop,
+        axis_interps=tuple(item for item in procedural if isinstance(item, AxisInterpRecipe)),
+        aim_constraints=tuple(item for item in procedural if isinstance(item, AimRecipe)),
     )
     result.geometries()
     return result

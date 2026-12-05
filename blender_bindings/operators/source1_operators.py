@@ -35,6 +35,10 @@ class SOURCEIO_OT_MDLImport(ImportOperatorHelper, ModelOptions):
     bl_options = {'UNDO'}
 
     discover_resources: BoolProperty(name="Mount discovered content", default=True)
+    rebuild_graph: BoolProperty(
+        name="Rebuild export graph",
+        description="Create an editable Source 1 model export graph from the imported meshes, flexes, bones, and materials",
+        default=False)
 
     filter_glob: StringProperty(default="*.mdl;*.md3", options={'HIDDEN'})
 
@@ -61,11 +65,20 @@ class SOURCEIO_OT_MDLImport(ImportOperatorHelper, ModelOptions):
 
             put_into_collections(model_container, mdl_path.stem, bodygroup_grouping=self.bodygroup_grouping)
 
-            # if self.write_qc:
-            #     from ... import bl_info
-            #     from ...library.source1.qc.qc import generate_qc
-            #     qc_file = bpy.data.texts.new('{}.qc'.format(TinyPath(file.name).stem))
-            #     generate_qc(model_container.mdl, qc_file, ".".join(map(str, bl_info['version'])))
+            if self.rebuild_graph:
+                from SourceIO.blender_bindings.ui.export_nodes.rebuild_mdl import rebuild_mdl_graph
+
+                try:
+                    tree, warnings = rebuild_mdl_graph(model_container, mdl_path, self.scale, content_manager)
+                except (ValueError, RuntimeError) as exc:
+                    self.report({'WARNING'}, f'{file.name}: {exc}')
+                else:
+                    for warning in warnings:
+                        logger.warn(f'{tree.name}: {warning}')
+                    if warnings:
+                        self.report({'WARNING'}, f'{tree.name}: {len(warnings)} reconstruction warnings; see log')
+                    else:
+                        self.report({'INFO'}, f'Created {tree.name}')
         content_manager.first_import = None
         content_manager.priority_list = None
         content_manager.clean()
@@ -85,7 +98,8 @@ class SOURCEIO_OT_MDLImport(ImportOperatorHelper, ModelOptions):
         col.label(text='Model', icon='ARMATURE_DATA')
         box = col.box()
         box = box.column(align=False)
-        for prop in ['use_bvlg', 'import_physics', 'load_refpose', 'import_textures', 'bodygroup_grouping', 'bodygroup_vis_switches']:
+        for prop in ('use_bvlg', 'import_physics', 'load_refpose', 'import_textures', 'bodygroup_grouping',
+                     'bodygroup_vis_switches', 'rebuild_graph'):
             box.prop(self, prop)
         layout.separator()
 

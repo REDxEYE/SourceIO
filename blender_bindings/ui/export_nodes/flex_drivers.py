@@ -13,12 +13,10 @@ sliders.
 """
 
 import json
-import re
 
 import bpy
 
-from SourceIO.blender_bindings.source1.model_export.prop_qc import FlexRuleSetRecipe
-from .flex_graph import _token
+from SourceIO.blender_bindings.source1.model_export.prop_qc import FLEX_REFERENCE, FlexRuleSetRecipe
 
 # Blender stores driver expressions in a 256 byte buffer
 _MAX_EXPRESSION = 255
@@ -29,12 +27,13 @@ _HOST_ID_TYPES = {'MESH': 'MESH', 'ARMATURE': 'ARMATURE'}
 
 def _variables(expression, controls):
     """(expression with controllers replaced by short variable names, {variable: controller})."""
-    used = [name for name in sorted(controls, key=len, reverse=True) if _token(re.escape(name)).search(expression)]
-    names = {name: f"c{index}" for index, name in enumerate(used)}
-    if not names:
-        return expression, {}
-    pattern = _token("|".join(map(re.escape, names)))
-    return pattern.sub(lambda match: names[match.group(1)], expression), {v: k for k, v in names.items()}
+    variables = {}
+
+    def replace(match):
+        name = match[1] or match[2]
+        return variables.setdefault(name, f'c{len(variables)}') if name in controls else match[0]
+
+    return FLEX_REFERENCE.sub(replace, expression), {alias: name for name, alias in variables.items()}
 
 
 def _shape_targets(rules):

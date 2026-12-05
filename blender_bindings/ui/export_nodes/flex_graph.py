@@ -12,8 +12,8 @@ from bpy.types import Node, NodeCustomGroup, Operator, Panel, PropertyGroup
 
 from SourceIO.blender_bindings.source1.model_export.dmx_capture import export_shape_keys
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe,
-    ModelEntryRecipe, StereoFlexRuleRecipe, VirtualControllerRecipe)
+    FLEX_REFERENCE, FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe,
+    ModelEntryRecipe, StereoFlexRuleRecipe, VirtualControllerRecipe, corrective_parts, flex_reference, flex_references)
 from .nodes.prop_nodes import _PropNode, _PropSocket, _many, _one
 
 _CONTROLLER_TYPES = (FlexControllerRecipe, VirtualControllerRecipe)
@@ -25,11 +25,6 @@ def _identifier(name):
     """Name usable in DMX expressions: spaces/symbols become underscores."""
     name = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
     return "_" + name if name and name[0].isdigit() else name
-
-
-def _token(pattern):
-    """Regex matching ``pattern`` (group 1) as a whole identifier."""
-    return re.compile(rf'(?<![A-Za-z0-9_])({pattern})(?![A-Za-z0-9_])')
 
 
 class SourceIOFlexValueSocket(_PropSocket):
@@ -59,16 +54,12 @@ class SourceIOFlexRulesSocket(_PropSocket):
 def _draw_controller(node, layout):
     for name in ("control_name", "stereo", "eyelid", "minimum", "maximum"):
         layout.prop(node, name)
-    name = _identifier(node.control_name)
-    if name not in {"", node.control_name.strip()}:
-        layout.label(text=f"Exports as {name}")
 
 
 def _controller_name(node):
     """Exported name of a controller node, after validating its wiring."""
-    name = _identifier(node.control_name)
-    if not name:
-        raise ValueError(f"{node.name}: enter a controller name")
+    name = node.control_name.strip()
+    flex_reference(name)
     # GraphResolver calls recipe per output socket. The two output types are
     # deliberately distinct: only the Controller link registers it.
     if (node.outputs["Value"].is_linked
@@ -145,7 +136,7 @@ class SourceIOFlexConstantNode(_PropNode, Node):
 
 def _expression(value):
     if isinstance(value, _CONTROLLER_TYPES):
-        return value.name
+        return flex_reference(value.name)
     if isinstance(value, str) and value.strip():
         return value.strip()
     raise ValueError("Flex Value requires a controller or expression")
@@ -158,10 +149,11 @@ def _input_expression(node, name, resolve):
 
 def _direct_controller(expression):
     """Controller name when ``expression`` is just one name, however parenthesised (a raw expression node), else None."""
-    match = re.fullmatch(r"\s*((?:\(\s*)*)([A-Za-z_][A-Za-z0-9_]*)((?:\s*\))*)\s*", expression)
-    if match and match.group(1).count("(") == match.group(3).count(")"):
-        return match.group(2)
-    return None
+    value = expression.strip()
+    while value.startswith('(') and value.endswith(')'):
+        value = value[1:-1].strip()
+    match = FLEX_REFERENCE.fullmatch(value)
+    return (match[1] or match[2]) if match else None
 
 
 class SourceIOFlexMathNode(_PropNode, Node):
@@ -407,11 +399,17 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
     obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object,
                                    poll=lambda self, obj: obj.type == 'MESH')
     shapes: bpy.props.CollectionProperty(type=SourceIO_PG_FlexSequenceShape)
+    interpolation: bpy.props.EnumProperty(
+        name="Blend", default='SMOOTH', items=(
+            ("LINEAR", "Linear", "Crossfade adjacent stops at a constant rate"),
+            ("SMOOTH", "Smooth crossfade", "Ease into and out of each stop while both shapes overlap"),
+            ("THROUGH_BASIS", "Fade through Basis", "Fade out fully before fading in the next shape"),
+            ("CUMULATIVE", "Cumulative", "Ramp each shape in and keep earlier shapes active")))
     use_shape_range: bpy.props.BoolProperty(
         name="Use shape key range",
         update=lambda self, context: self.sync_extra_range(),
         description="Use each key's slider maximum for its forward pose and add "
-                    "a reversed pose before it if its slider minimum is negative")
+                    "a reversed pose before it if its slider minimum is negative (except in Cumulative mode)")
     group_id: bpy.props.StringProperty(options={'HIDDEN'})
     orphaned: bpy.props.BoolProperty(options={'HIDDEN'})
     needs_review: bpy.props.BoolProperty(options={'HIDDEN'})
@@ -428,8 +426,14 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "obj")
+        layout.prop(self, "interpolation")
         layout.prop(self, "use_shape_range")
-        layout.label(text="First key at 0 → last key at 1")
+        if self.interpolation == 'CUMULATIVE':
+            layout.label(text="None at 0 → all at 1")
+            layout.label(text="Basis holds the current blend")
+        else:
+            layout.label(text="First key at 0 → last key at 1")
+            layout.label(text="Basis can repeat as a neutral stop")
         keys = _shape_keys(self)
         count = len(self.shapes)
         edit = SourceIO_OP_EditFlexSequence.bl_idname
@@ -455,15 +459,19 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
         obj = _mesh_object(self)
         keys = _shape_keys(self)
         names = tuple(item.shape_name for item in self.shapes)
-        if len(names) < 2 or len({name.casefold() for name in names}) != len(names):
-            raise ValueError(f"{self.name}: select at least two distinct shape keys")
+        if len(names) < 2:
+            raise ValueError(f"{self.name}: select at least two stops")
         for name in names:
             if not name or keys is None or name not in keys.key_blocks:
                 raise ValueError(f"{self.name}: select an existing shape key, got {name!r}")
+        shapes = [name.casefold() for name in names if name != keys.reference_key.name]
+        if not shapes or len(set(shapes)) != len(shapes):
+            raise ValueError(f"{self.name}: select at least one non-Basis shape key; only Basis can repeat")
         control = _one(self, "Value", resolve, _CONTROLLER_TYPES, required=True)
         if control.stereo or (control.minimum, control.maximum) != (0.0, 1.0):
             raise ValueError(f"{self.name}: use one non-stereo controller with range 0 to 1")
         factor = _extra_range(self, resolve)
+        cumulative = self.interpolation == 'CUMULATIVE'
         poses = []
         for name in names:
             key = keys.key_blocks[name]
@@ -473,7 +481,7 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
                 poses.append((None, "", 0))
                 continue
             low, high = (key.slider_min, key.slider_max) if self.use_shape_range else (0.0, 1.0)
-            if low < 0:
+            if low < 0 and not cumulative:
                 negative = f"{name}.neg"
                 if negative in keys.key_blocks:
                     raise ValueError(f"{self.name}: generated range shape {negative!r} already exists")
@@ -481,13 +489,18 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
             if high > 0:
                 poses.append((name, name if low < 0 or high != 1 else "", high))
         last = len(poses) - 1
-        p = f"({control.name}*{last})" if last > 1 else control.name
+        p = flex_reference(control.name)
+        steps = len(poses) if cumulative else last
+        if steps > 1:
+            p = f"({p}*{steps})"
         rules = []
         for i, (name, source, scale) in enumerate(poses):
-            # Basis occupies a stop but never exports a flex.
+            # Basis takes up time but contributes no flex.
             if name is None:
                 continue
-            if last == 0:
+            if cumulative:
+                t = _bounded(f"{p}-{i}", "0", "1")
+            elif last == 0:
                 t = '1'
             elif i == 0:
                 t = _bounded(f"1-{p}", "0", "1")
@@ -495,7 +508,13 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
                 t = _bounded(f"{p}-{i - 1}", "0", "1")
             else:
                 t = f"max(min({p}-{i - 1},{i + 1}-{p}),0)"
-            weight = _scale_extra_range(f"({t}*{t}*(3-2*{t}))", scale, factor)
+            if self.interpolation == 'SMOOTH':
+                blend = f"({t}*{t}*(3-2*{t}))"
+            elif self.interpolation == 'THROUGH_BASIS':
+                blend = f"max(2*({t})-1,0)"
+            else:
+                blend = t
+            weight = _scale_extra_range(blend, scale, factor)
             rules.append(FlexRuleRecipe(obj.name, name, weight,
                                         source_shape=source, delta_scale=scale))
         return tuple(rules)
@@ -762,9 +781,9 @@ def _stereo_pairs(shapes):
 
 
 class SourceIOFlexStereoRuleNode(_PropNode, Node):
-    """Drives a .L/.R shape-key pair from one expression.
+    """Drives a left/right shape-key pair from shared or independent values.
 
-    A stereo controller in the expression becomes a stereo slider.
+    In shared mode, controllers used in the expression become stereo sliders.
     """
     bl_idname = "SourceIOFlexStereoRuleNode"
     bl_label = "Stereo flex rule"
@@ -823,10 +842,22 @@ class SourceIOFlexStereoRuleNode(_PropNode, Node):
         obj = _mesh_object(self)
         expression = _input_expression(self, "Value", resolve)
         shapes = (self.left_shape.strip(), self.right_shape.strip())
+        if self.inputs.get("Right Value") is not None:
+            right = _input_expression(self, "Right Value", resolve)
+            weight_range = _shape_range(self, shapes)
+            factor = _extra_range(self, resolve)
+            return tuple(FlexRuleRecipe(obj.name, shape, value, self.wrinkle_scale,
+                                        weight_range, range_factor=factor)
+                         for shape, value in zip(shapes, (expression, right)))
         return StereoFlexRuleRecipe(obj.name, *shapes, expression,
                                     self.wrinkle_scale,
                                     _shape_range(self, shapes),
                                     range_factor=_extra_range(self, resolve))
+
+
+def _rule_references(rules):
+    return flex_references(*(expression for rule in rules
+                             for expression in (rule.expression, rule.range_factor)))
 
 
 def expand_stereo_rules(controls, rules):
@@ -846,15 +877,11 @@ def expand_stereo_rules(controls, rules):
     stereo_rules = [rule for rule in rules
                     if isinstance(rule, StereoFlexRuleRecipe)]
 
-    def used(name, candidates, include_factor=False):
-        token = _token(re.escape(name))
-        return any(token.search(rule.expression)
-                   or (include_factor and token.search(rule.range_factor)) for rule in candidates)
-
+    stereo_refs = flex_references(*(rule.expression for rule in stereo_rules))
+    refs = _rule_references(rules)
     names = {control.name for control in controls}
-    split = [control.name for control in controls
-             if (control.stereo and used(control.name, rules, include_factor=True))
-             or used(control.name, stereo_rules)]
+    split = {control.name for control in controls
+             if control.name in stereo_refs or (control.stereo and control.name in refs)}
     if not split:
         return tuple(controls), tuple(rules)
     for name in split:
@@ -863,11 +890,13 @@ def expand_stereo_rules(controls, rules):
                 raise ValueError(
                     f'Stereo controller {name!r} collides with existing '
                     f'controller {prefix + name!r}')
-    pattern = _token('|'.join(re.escape(name) for name in
-                              sorted(split, key=len, reverse=True)))
 
     def side(expression, prefix):
-        return pattern.sub(lambda match: prefix + match.group(1), expression)
+        def replace_token(match):
+            name = match[1] or match[2]
+            return flex_reference(prefix + name) if name in split else match[0]
+
+        return FLEX_REFERENCE.sub(replace_token, expression)
 
     result_controls = []
     for control in controls:
@@ -894,7 +923,7 @@ def expand_stereo_rules(controls, rules):
                     rule.object_name, shape, side(rule.expression, prefix),
                     rule.wrinkle_scale, rule.weight_range,
                     range_factor=side(rule.range_factor, prefix)))
-        elif pattern.search(rule.expression) or pattern.search(rule.range_factor):
+        elif split.intersection(flex_references(rule.expression, rule.range_factor)):
             for half, prefix in (('L', 'left_'), ('R', 'right_')):
                 name = f'{rule.shape_name}.{half}'
                 if (rule.object_name, name) in targets:
@@ -937,11 +966,10 @@ def _omit_muted_rules(controls, rules):
         dropped.append(rule)
     if not dropped:
         return controls, rules
-    active_text = ' '.join(f'{rule.expression} {rule.range_factor}' for rule in kept)
-    dropped_text = ' '.join(f'{rule.expression} {rule.range_factor}' for rule in dropped)
+    active_refs = _rule_references(kept)
+    dropped_refs = _rule_references(dropped)
     controls = tuple(control for control in controls
-                     if (token := _token(re.escape(control.name))).search(active_text)
-                     or not token.search(dropped_text))
+                     if control.name in active_refs or control.name not in dropped_refs)
     return controls, tuple(kept)
 
 
@@ -1212,11 +1240,11 @@ def bind_flex_rules(models, shared, bodygroups=()):
         matched.update((rule.object_name, rule.shape_name) for rule in rules)
         owners = set().union(*map(_mesh_shapes, meshes))
         owners.update(rule.shape_name for rule in rules if rule.source_shape)
-        text = ' '.join(rule.expression for rule in rules)
+        refs = flex_references(*(rule.expression for rule in rules))
         controls = {}
         for rule_set in shared:
             for control in rule_set.controls:
-                if _token(re.escape(control.name)).search(text) is None:
+                if control.name not in refs:
                     continue
                 if isinstance(control, FlexControllerRecipe):
                     keep = [(raw, scale) for raw, scale
@@ -1537,23 +1565,6 @@ def _retarget(rule, former, replacement):
         rule.shape_name = replacement
 
 
-def corrective_parts(shapes):
-    """``{shape: parts}`` for Blender Source Tools style correctives.
-
-    A shape named ``A_B`` (two or more ``_``-separated parts, all different)
-    whose every part is another shape key in ``shapes`` is driven by the
-    product of its parts' controllers.
-    """
-    names = set(shapes)
-    result = {}
-    for shape in names:
-        parts = tuple(shape.split('_'))
-        if (len(parts) > 1 and len(set(parts)) == len(parts)
-                and all(part in names for part in parts)):
-            result[shape] = parts
-    return result
-
-
 def _make_corrective(tree, collector, obj, shape, controllers, offset):
     rule = tree.nodes.new("SourceIOFlexCorrectiveRuleNode")
     rule.location = (360, -offset * 170)
@@ -1860,10 +1871,7 @@ class SourceIO_OP_GenerateFlexRules(bpy.types.Operator):
                         raise ValueError(
                             f'Invalid or duplicate direct flex shape {raw!r}')
                     seen.add(raw)
-                if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',
-                                    control.name.strip()):
-                    raise ValueError(f'Controller {control.name!r} is not an '
-                                     'expression identifier')
+                flex_reference(control.name.strip())
             if len({control.name.strip() for control in old}) != len(old):
                 raise ValueError('Duplicate direct flex controller names')
         except (ValueError, RuntimeError) as exc:

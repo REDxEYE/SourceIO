@@ -462,3 +462,165 @@ def helpers_from_vrd(parsed, bones: RestBones, bone_names: Mapping[str, str] | N
                 f"VRD <basepos> values are {ratio:.4g}x the rig's bone offsets but Model scale is {scale:g}; set Model "
                 f"scale to {ratio:.4g} and import again")
     return tuple(result)
+
+
+# $jigglebone ---------------------------------------------------------------------------------------------------------
+# Angles are degrees and values are in Source units (studiomdl does not apply $scale to them), like the QC command.
+
+JIGGLE_DEFAULTS = {
+    "length": 10.0, "tip_mass": 0.0, "yaw_friction": 0.0, "yaw_bounce": 0.0, "pitch_friction": 0.0,
+    "pitch_bounce": 0.0, "yaw_stiffness": 100.0, "yaw_damping": 0.0, "pitch_stiffness": 100.0, "pitch_damping": 0.0,
+    "along_stiffness": 100.0, "along_damping": 0.0, "base_stiffness": 100.0, "base_damping": 0.0, "base_mass": 0.0,
+    "base_left_friction": 0.0, "base_up_friction": 0.0, "base_forward_friction": 0.0,
+}
+JIGGLE_BASE_RANGE = (-100.0, 100.0)
+# Settings each section accepts; the common ones are valid in any of the three.
+JIGGLE_COMMON = ("length", "tip_mass", "yaw_friction", "yaw_bounce", "pitch_friction", "pitch_bounce")
+JIGGLE_FLEXIBLE = ("yaw_stiffness", "yaw_damping", "pitch_stiffness", "pitch_damping", "along_stiffness",
+                   "along_damping")
+JIGGLE_BASE = ("base_stiffness", "base_damping", "base_mass", "base_left_friction", "base_up_friction",
+               "base_forward_friction")
+JIGGLE_COMMON_OPTIONAL = ("angle_constraint", "yaw_constraint", "pitch_constraint")
+JIGGLE_BASE_RANGES = ("base_left_constraint", "base_up_constraint", "base_forward_constraint")
+_JIGGLE_LIMITED = JIGGLE_FLEXIBLE + ("base_stiffness", "base_damping")  # studiomdl clamps these to 0..1000
+
+
+@dataclass(frozen=True)
+class JiggleBoneRecipe:
+    """One ``$jigglebone``: the enabled sections and every setting that differs from studiomdl's default."""
+    bone: str
+    flexible: bool = False
+    rigid: bool = False
+    base_spring: bool = False
+    allow_length_flex: bool = False
+    length: float = 10.0
+    tip_mass: float = 0.0
+    yaw_friction: float = 0.0
+    yaw_bounce: float = 0.0
+    pitch_friction: float = 0.0
+    pitch_bounce: float = 0.0
+    angle_constraint: float | None = None
+    yaw_constraint: tuple[float, float] | None = None
+    pitch_constraint: tuple[float, float] | None = None
+    yaw_stiffness: float = 100.0
+    yaw_damping: float = 0.0
+    pitch_stiffness: float = 100.0
+    pitch_damping: float = 0.0
+    along_stiffness: float = 100.0
+    along_damping: float = 0.0
+    base_stiffness: float = 100.0
+    base_damping: float = 0.0
+    base_mass: float = 0.0
+    base_left_friction: float = 0.0
+    base_up_friction: float = 0.0
+    base_forward_friction: float = 0.0
+    base_left_constraint: tuple[float, float] = JIGGLE_BASE_RANGE
+    base_up_constraint: tuple[float, float] = JIGGLE_BASE_RANGE
+    base_forward_constraint: tuple[float, float] = JIGGLE_BASE_RANGE
+
+    def __post_init__(self):
+        if not isinstance(self.bone, str) or not self.bone or '"' in self.bone or any(
+                ord(char) < 32 or ord(char) == 127 for char in self.bone):
+            raise ValueError("Jiggle bone must be a bone name without quotes or control characters")
+        if not any((self.flexible, self.rigid, self.base_spring)):
+            raise ValueError(f"Jiggle bone {self.bone!r} needs at least one of flexible, rigid or base spring")
+        if self.allow_length_flex and not self.flexible:
+            raise ValueError(f"Jiggle bone {self.bone!r}: allow length flex needs the flexible section")
+        for name in (*JIGGLE_DEFAULTS, "angle_constraint"):
+            value = getattr(self, name)
+            if value is None and name == "angle_constraint":
+                continue
+            _finite((value,), f"Jiggle bone {self.bone!r} {name}", 1)
+        for name in (*JIGGLE_COMMON_OPTIONAL[1:], *JIGGLE_BASE_RANGES):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            _finite(value, f"Jiggle bone {self.bone!r} {name}", 2)
+            if value[0] > value[1]:
+                raise ValueError(f"Jiggle bone {self.bone!r}: {name} minimum is above its maximum")
+        for name in _JIGGLE_LIMITED:
+            if not 0 <= getattr(self, name) <= 1000:
+                raise ValueError(f"Jiggle bone {self.bone!r}: {name} must be between 0 and 1000")
+        for name, section, enabled in (
+                ("flexible", JIGGLE_FLEXIBLE, self.flexible),
+                ("base spring", JIGGLE_BASE + JIGGLE_BASE_RANGES, self.base_spring)):
+            for setting in section:
+                default = JIGGLE_BASE_RANGE if setting in JIGGLE_BASE_RANGES else JIGGLE_DEFAULTS[setting]
+                if not enabled and getattr(self, setting) != default:
+                    raise ValueError(f"Jiggle bone {self.bone!r}: {setting} needs the {name} section")
+
+
+def _jiggle_default(name: str):
+    return JIGGLE_BASE_RANGE if name in JIGGLE_BASE_RANGES else JIGGLE_DEFAULTS.get(name)
+
+
+def jiggle_settings(recipe: JiggleBoneRecipe) -> dict[str, object]:
+    """The settings of a recipe that differ from studiomdl's defaults (unset optional constraints are skipped)."""
+    names = (*JIGGLE_COMMON, *JIGGLE_COMMON_OPTIONAL, *JIGGLE_FLEXIBLE, *JIGGLE_BASE, *JIGGLE_BASE_RANGES)
+    return {name: getattr(recipe, name) for name in names
+            if getattr(recipe, name) is not None and getattr(recipe, name) != _jiggle_default(name)}
+
+
+def jiggle_sections(recipe: JiggleBoneRecipe) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """``(section, settings)`` pairs; the common settings sit in the first enabled section."""
+    settings = jiggle_settings(recipe)
+    sections = [(name, [key for key in keys if key in settings]) for name, enabled, keys in (
+        ("is_flexible", recipe.flexible, JIGGLE_FLEXIBLE),
+        ("is_rigid", recipe.rigid, ()),
+        ("has_base_spring", recipe.base_spring, JIGGLE_BASE + JIGGLE_BASE_RANGES)) if enabled]
+    sections[0][1][:0] = [key for key in (*JIGGLE_COMMON, *JIGGLE_COMMON_OPTIONAL) if key in settings]
+    if recipe.allow_length_flex:
+        sections[0][1].append("allow_length_flex")
+    return tuple((name, tuple(keys)) for name, keys in sections)
+
+
+def _jiggle_value(recipe: JiggleBoneRecipe, key: str) -> str:
+    if key == "allow_length_flex":
+        return ""
+    value = getattr(recipe, key)
+    return _numbers(value) if isinstance(value, tuple) else _number(value)
+
+
+def render_jiggle(recipe: JiggleBoneRecipe, bone: str) -> str:
+    """The ``$jigglebone`` QC block of a recipe for the exported bone name ``bone``."""
+    if '"' in bone or not bone.strip():
+        raise ValueError(f"Exported jiggle bone name {bone!r} cannot be quoted in a QC")
+    lines = [f'$jigglebone "{bone}"', "{"]
+    for section, keys in jiggle_sections(recipe):
+        lines += [f"\t{section}", "\t{"]
+        lines += [f"\t\t{key} {_jiggle_value(recipe, key)}".rstrip() for key in keys]
+        lines.append("\t}")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def add_jiggle(model, recipe: JiggleBoneRecipe, bone: str):
+    """Add the recipe to a ``pylib.studiomdl.Model`` as ``bone``; the native API takes the same degrees as the QC."""
+    if not hasattr(model, "add_jiggle_bone"):
+        raise ValueError("The bundled studiomdl library cannot write $jigglebone; update pylib or use the QC compiler")
+    native = model.add_jiggle_bone(bone)
+    for section, enabled in (("flexible", recipe.flexible), ("rigid", recipe.rigid),
+                             ("base_spring", recipe.base_spring)):
+        if enabled:
+            setattr(native, section, True)
+    if recipe.allow_length_flex:
+        native.allow_length_flex = True
+    for key in jiggle_settings(recipe):
+        setattr(native, key, getattr(recipe, key))
+    return native
+
+
+def jiggle_rule_values(recipe: JiggleBoneRecipe) -> dict[str, float]:
+    """What studiomdl compiles a recipe to: ``JiggleRule`` field -> value (angles in radians) plus ``flags``."""
+    flags = (recipe.flexible * 0x01 | recipe.rigid * 0x02 | (recipe.yaw_constraint is not None) * 0x04
+             | (recipe.pitch_constraint is not None) * 0x08 | (recipe.angle_constraint is not None) * 0x10
+             | (recipe.rigid or (recipe.flexible and not recipe.allow_length_flex)) * 0x20
+             | recipe.base_spring * 0x40)
+    result = {"flags": flags, **{name: getattr(recipe, name) for name in JIGGLE_DEFAULTS},
+              "angle_limit": radians(recipe.angle_constraint or 0.0)}
+    for axis in ("yaw", "pitch"):
+        low, high = getattr(recipe, f"{axis}_constraint") or (0.0, 0.0)
+        result[f"min_{axis}"], result[f"max_{axis}"] = radians(low), radians(high)
+    for side in ("left", "up", "forward"):
+        result[f"base_min_{side}"], result[f"base_max_{side}"] = getattr(recipe, f"base_{side}_constraint")
+    return result

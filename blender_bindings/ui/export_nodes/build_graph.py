@@ -32,7 +32,9 @@ from SourceIO.blender_bindings.source1.model_export.geometry_rig import (
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
     BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe,
     MaterialRecipe, VTFRecipe, material_asset_path, texture_pixels)
-from SourceIO.blender_bindings.source1.model_export.procedural_bones import helper_rows, render_vrd
+from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
+    JiggleBoneRecipe, helper_rows, render_vrd)
+from SourceIO.blender_bindings.source1.model_export.procedural_constraints import render_aims, render_axis_interp
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     FlexControllerRecipe, GeometryRecipe, ModelRecipe, eyes_attachment_aim, parse_bone_table,
     render_qc)
@@ -562,9 +564,10 @@ def _flex_sources(model: ModelRecipe,
 
 
 def _model_armature(model: ModelRecipe, rigs, feature: str):
-    """The one armature of the model's $model/$body entries."""
-    armatures = tuple(dict.fromkeys(
-        rigs[item.geometry.key] for item in model.models if rigs[item.geometry.key] is not None))
+    """The one armature used by the output's model entries and bodygroups."""
+    keys = [item.geometry.key for item in model.models]
+    keys.extend(item.key for group in model.bodygroups for item in group.entries if isinstance(item, GeometryRecipe))
+    armatures = tuple(dict.fromkeys(rigs[key] for key in keys if rigs[key] is not None))
     if len(armatures) != 1:
         raise GraphBuildError(f'{feature} needs the model entries to use exactly one armature')
     return armatures[0]
@@ -592,8 +595,12 @@ def _sfm_rig_script(model: ModelRecipe, rigs,
 
 def _procedural_bones_vrd(model: ModelRecipe, rigs, qc_path: Path) -> tuple[Path, bytes]:
     """The $proceduralbones VRD of a model, next to its QC."""
-    armature = _model_armature(model, rigs, 'Procedural bones')
-    text = render_vrd(model.procedural_bones, armature_rest_bones(armature), dict(model.bone_names), model.scale)
+    names = dict(model.bone_names)
+    text = ''
+    if model.procedural_bones:
+        armature = _model_armature(model, rigs, 'Procedural bones')
+        text = render_vrd(model.procedural_bones, armature_rest_bones(armature), names, model.scale)
+    text += render_aims(model.aim_constraints, names, model.scale)
     return qc_path.with_suffix('.vrd'), text.encode('utf-8')
 
 
@@ -785,9 +792,10 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
         if model.collision and model.collision.mode == 'JOINTS':
             collision_rig = rigs[model.collision.geometry.key]
             model_rigs = {rigs[item.geometry.key] for item in model.models}
+            model_rigs.update(rigs[item.key] for group in model.bodygroups for item in group.entries
+                              if isinstance(item, GeometryRecipe))
             if collision_rig not in model_rigs:
-                raise GraphBuildError('$collisionjoints rig must be the rig '
-                                      'used by a $model/$body entry')
+                raise GraphBuildError('$collisionjoints rig must be used by a model entry or bodygroup')
         for geometry in geometries:
             for obj in _geometry_objects(geometry):
                 if obj.type != 'MESH' and not (
@@ -846,8 +854,11 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
         assets = _artifacts(materials, game_root)
         if model.sfm_rig is not None:
             assets += (_sfm_rig_script(model, rigs, game_root),)
-        if model.procedural_bones:
+        if model.procedural_bones or model.aim_constraints:
             assets += (_procedural_bones_vrd(model, rigs, qc_path),)
+        if model.axis_interps:
+            text = render_axis_interp(model.axis_interps, dict(model.bone_names), model.scale)
+            assets += ((qc_path.with_suffix('.prc'), text.encode('utf-8')),)
         _protect_source_textures(assets, nodes)
         flex_sources = _flex_sources(model, geometry_format)
         plan = BuildPlan(model, content_root, game_root, qc_path,
@@ -869,7 +880,7 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
                     continue
                 if (not sibling.model_path.strip()
                         or not sibling.game_root.strip()
-                        or not sibling.inputs['Models'].is_linked):
+                        or not (sibling.inputs['Models'].is_linked or sibling.inputs['Bodygroups'].is_linked)):
                     continue
                 try:
                     if _root(sibling.game_root, 'game root') != game_root:
@@ -1193,6 +1204,31 @@ def sync_vmt(material_node) -> tuple[Path, ...]:
     return tuple(written)
 
 
+def graph_vmts(output: SourceIOPropModelNode) -> dict[str, str]:
+    """VMT text of every material the output's graph links, by lower-case VMT filename stem; textures aren't
+    encoded."""
+    resolver = GraphResolver()
+    _stub_textures(resolver, output)
+    try:
+        materials = [resolver(node.outputs['Material']) for node in _upstream_nodes(output)
+                     if isinstance(node, VMT_NODE_TYPES)]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GraphBuildError(str(exc)) from exc
+    return {PurePosixPath(item.vmt_path).stem.casefold(): item.vmt_text for item in materials
+            if isinstance(item, MaterialRecipe)}
+
+
+def graph_jiggles(output: SourceIOPropModelNode) -> tuple[JiggleBoneRecipe, ...]:
+    """Jiggle bone recipes of the output's graph."""
+    resolver = GraphResolver()
+    try:
+        recipes = [resolver(node.outputs[0]) for node in _upstream_nodes(output)
+                   if node.bl_idname == 'SourceIOJiggleBoneNode' and not node.mute]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GraphBuildError(str(exc)) from exc
+    return tuple(item for item in recipes if isinstance(item, JiggleBoneRecipe))
+
+
 # DMX binary encoding and model format written for the built-in studiomdl (the newest SourceIO writes)
 BUILTIN_DMX_VERSIONS = (5, 18)
 
@@ -1368,6 +1404,11 @@ class _GraphAction(bpy.types.Operator):
                 self.report({'INFO'}, f'Compiled {plan.model.model_path}; log in Blender text {log.name!r}')
                 if warning:
                     self.report({'WARNING'}, warning)
+                if output.show_compiled_preview:
+                    from .compiled_preview import show_compiled_preview
+                    show_compiled_preview(output, plan)
+                    if output.compiled_preview_error:
+                        self.report({'WARNING'}, f'Compiled preview: {output.compiled_preview_error}')
         except (GraphBuildError, CompilationError, OSError,
                 RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))

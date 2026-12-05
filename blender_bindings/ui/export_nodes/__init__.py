@@ -5,6 +5,7 @@ from SourceIO.blender_bindings.utils.bpy_utils import is_blender_4_1
 
 from . import sockets
 from .build_graph import classes as build_classes
+from .compiled_preview import register_compiled_preview, unregister_compiled_preview
 from .flex_graph import (
     classes as flex_classes, register_flex_sync, unregister_flex_sync)
 from .flex_drivers import classes as flex_driver_classes
@@ -13,6 +14,7 @@ from .nodes.material_nodes import classes as material_classes
 from .nodes.prop_nodes import classes as prop_classes
 from .nodes.procedural_bone_nodes import (
     classes as procedural_bone_classes, register_preview, sockets as procedural_bone_sockets, unregister_preview)
+from .nodes.procedural_constraint_nodes import classes as procedural_constraint_classes
 from .nodes.sfm_rig_nodes import (
     classes as sfm_rig_classes, sockets as sfm_rig_sockets)
 from .nodes.textures import texture_ops
@@ -66,6 +68,9 @@ node_categories = [
     ]),
     SourceIONodeCategory('ProceduralBones', "Procedural bones", items=[
         NodeItem("SourceIOHelperBoneNode"),
+        NodeItem("SourceIOJiggleBoneNode"),
+        NodeItem("SourceIOAxisInterpNode"),
+        NodeItem("SourceIOAimConstraintNode"),
     ]),
     SourceIONodeCategory('SfmRig', "SFM rig", items=[
         NodeItem("SourceIOSfmIkRigNode"),
@@ -85,6 +90,7 @@ node_categories = [
         NodeItem("SourceIOSkinVMTNode"),
         NodeItem("SourceIOGenericVMTNode"),
         NodeItem("SourceIOVTFOutputNode"),
+        NodeItem("SourceIOExternalVTFNode"),
     ]),
     SourceIONodeCategory('Textures', "Textures", items=[
         NodeItem("SourceIOImageSourceNode"),
@@ -147,6 +153,7 @@ classes = (
     *prop_classes,
     *sfm_rig_classes[len(sfm_rig_sockets):],
     *procedural_bone_classes,
+    *procedural_constraint_classes,
     *flex_classes,
     *flex_driver_classes,
     *material_classes,
@@ -165,12 +172,14 @@ def register_nodes():
     nodeitems_utils.register_node_categories('SourceIO_Nodes', node_categories)
     register_flex_sync()
     register_preview()
+    register_compiled_preview()
 
 
 def unregister_nodes():
     nodeitems_utils.unregister_node_categories('SourceIO_Nodes')
     unregister_flex_sync()
     unregister_preview()
+    unregister_compiled_preview()
 
     from bpy.utils import unregister_class
     for cls in reversed(classes):

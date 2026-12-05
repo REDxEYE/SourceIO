@@ -735,6 +735,234 @@ class ExportGraphTests(unittest.TestCase):
         self.assert_attachment('lefteye', 'Head', (7, 8, 9, 0, 0, 0))
         self.assertEqual(plan_model(self.output).qc_text.count('$attachment "lefteye"'), 1)
 
+    def test_compiled_preview_pose_matches_the_blender_deformed_mesh(self):
+        from SourceIO.blender_bindings.ui.export_nodes.compiled_preview import _Preview
+        from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
+        from SourceIO.library.models.vvd import Vvd
+        from SourceIO.library.utils import FileBuffer
+        data = bpy.data.armatures.new('preview_rig')
+        rig = bpy.data.objects.new('preview_rig', data)
+        bpy.context.scene.collection.objects.link(rig)
+        self.addCleanup(lambda: (bpy.data.objects.remove(rig, do_unlink=True), bpy.data.armatures.remove(data)))
+        rig.location, rig.rotation_euler = (1, 2, 0), (0, 0, radians(30))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        root = data.edit_bones.new('Root')
+        root.head, root.tail = (0, 0, 0), (0, 0, 1)
+        arm = data.edit_bones.new('Arm')
+        arm.head, arm.tail, arm.parent = (0, 0, 1), (1, 0, 1), root
+        bpy.ops.object.mode_set(mode='OBJECT')
+        geometry = self.mesh_node('preview_arm')
+        obj = geometry.obj
+        obj.data.vertices[0].co.z = 1
+        obj.parent = rig
+        obj.modifiers.new('Armature', 'ARMATURE').object = rig
+        obj.vertex_groups.new(name='Arm').add([0, 1, 2], 1.0, 'REPLACE')
+        self.model_entry(geometry)
+        self.output.compiler_backend = 'DIRECT'
+        self.output.model_scale = 2.0
+        self.output.dmx_up_axis = 'Y'
+        plan = plan_model(self.output, encode_textures=False)
+        try:
+            compile_plan(plan)
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        mdl = MdlV49.from_buffer(FileBuffer(plan.model_file))
+        bind = np.array([np.linalg.inv(np.vstack((bone.pose_to_bone.T, (0, 0, 0, 1)))) for bone in mdl.bones])
+        session = SimpleNamespace(bone_names=[bone.name for bone in mdl.bones],
+                                  bone_parents=[bone.parent_id for bone in mdl.bones], bind_pose=bind[:, :3],
+                                  skinned=True)
+        with patch('SourceIO.blender_bindings.ui.export_nodes.compiled_preview._viewer'):
+            preview = _Preview('tree', 'node', plan, session)
+        vertices = Vvd.from_buffer(FileBuffer(plan.model_file.with_suffix('.vvd'))).lod_data[0]
+        arm_index = session.bone_names.index('Arm')
+        rig.pose.bones['Arm'].rotation_mode = 'XYZ'
+        rig.pose.bones['Arm'].rotation_euler = (radians(40), 0, radians(25))
+        rig.pose.bones['Root'].location = (0.5, 0, 0)
+        rig.location = (-3, 1, 2)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        depsgraph.update()
+        pose, to_world = preview._pose(depsgraph)
+        skin = pose[arm_index] @ np.linalg.inv(bind[arm_index])
+        drawn = [(np.diag((.5, .5, .5, 1)) @ to_world @ skin @ (*vertex, 1))[:3] for vertex in vertices['vertex']]
+        evaluated = obj.evaluated_get(depsgraph)
+        expected = [tuple(evaluated.matrix_world @ vertex.co) for vertex in evaluated.to_mesh().vertices]
+        evaluated.to_mesh_clear()
+        np.testing.assert_allclose(sorted(map(tuple, np.round(drawn, 4))), sorted(map(tuple, np.round(expected, 4))),
+                                   atol=2e-3)
+
+    def test_hlmv_preview_follows_pose_scene_light_and_material_edits(self):
+        from SourceIO.blender_bindings.ui.export_nodes import compiled_preview
+        shaders = Path('/mnt/games/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/shaders/fxc')
+        try:
+            studiomdl = export_compiler.builtin_studiomdl()
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        if not hasattr(studiomdl, 'OffscreenViewer') or not shaders.is_dir():
+            self.skipTest('needs pylib.studiomdl.OffscreenViewer and SFM shaders')
+        (self.root / 'platform' / 'shaders').mkdir(parents=True)
+        (self.root / 'platform' / 'shaders' / 'fxc').symlink_to(shaders)
+        data = bpy.data.armatures.new('hlmv_rig')
+        rig = bpy.data.objects.new('hlmv_rig', data)
+        bpy.context.scene.collection.objects.link(rig)
+        self.addCleanup(lambda: (bpy.data.objects.remove(rig, do_unlink=True), bpy.data.armatures.remove(data)))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        root = data.edit_bones.new('Root')
+        root.head, root.tail = (0, 0, 0), (0, 1, 0)
+        arm = data.edit_bones.new('Arm')
+        arm.head, arm.tail, arm.parent = (0, 1.5, 0), (1, 1.5, 0), root
+        bpy.ops.object.mode_set(mode='OBJECT')
+        geometry = self._flex_object('hlmv_face', {})
+        obj = geometry.obj
+        obj.parent = rig
+        obj.modifiers.new('Armature', 'ARMATURE').object = rig
+        obj.vertex_groups.new(name='Root').add([0, 1, 2, 3, 4, 5], 1.0, 'REPLACE')
+        obj.vertex_groups.new(name='Arm').add([6, 7, 8], 1.0, 'REPLACE')
+        material = bpy.data.materials.new('hlmv_mat')
+        self.addCleanup(bpy.data.materials.remove, material)
+        obj.data.materials.append(material)
+        vmt = self.material_node(material, 'hlmv_mat')
+        self.tree.links.new(vmt.outputs[0], self.output.inputs['Materials'])
+        jiggle = self.tree.nodes.new('SourceIOJiggleBoneNode')
+        jiggle.armature, jiggle.bone, jiggle.flexible, jiggle.length = rig, 'Arm', True, 2.0
+        self.tree.links.new(jiggle.outputs[0], self.output.inputs['Procedural bones'])
+        self.model_entry(geometry)
+        self.output.compiler_backend = 'DIRECT'
+        self.output.model_scale = 2.0
+        compile_plan(plan_model(self.output, encode_textures=False))
+        sun_data = bpy.data.lights.new('hlmv_sun', 'SUN')
+        sun_data.energy = 3.0  # brighter at the model than the factory scene's point light
+        sun = bpy.data.objects.new('hlmv_sun', sun_data)
+        bpy.context.scene.collection.objects.link(sun)
+        self.addCleanup(lambda: (bpy.data.objects.remove(sun), bpy.data.lights.remove(sun_data)))
+        self.output.show_compiled_preview = True
+        self.addCleanup(setattr, self.output, 'show_compiled_preview', False)
+        self.assertEqual(self.output.compiled_preview_error, '')
+        preview = compiled_preview._hlmv_preview()
+        # The sun (pointing down: -Z in Blender and in Source model space here) outshines the factory point light
+        (directional, point), _ = compiled_preview.hlmv_lights(preview.matrix, preview.scale)
+        self.assertEqual(directional[0], 'directional')
+        np.testing.assert_allclose(np.array(directional[1]) / np.linalg.norm(directional[1]), (0, 0, -1), atol=1e-6)
+        np.testing.assert_allclose(directional[2], (3 / np.pi,) * 3, rtol=1e-6)
+        factory = next(obj for obj in bpy.context.view_layer.objects if obj.type == 'LIGHT' and obj != sun)
+        self.assertEqual((point[0], point[3]), ('point', .25))
+        model_position = np.linalg.inv(preview.matrix) @ (*factory.matrix_world.translation, 1)
+        np.testing.assert_allclose(point[1], model_position[:3], atol=1e-4)
+
+        def frame():
+            # Camera 6 units above the grid looking down, 50 degree field of view
+            view = np.array(Matrix.Translation((0, 1, 6)).inverted() @ Matrix(preview.matrix.tolist()), np.float32)
+            near, far, f = .1, 100.0, 1 / np.tan(np.radians(25))
+            projection = np.array(((f, 0, 0, 0), (0, f, 0, 0), (0, 0, (far + near) / (near - far),
+                                                                 2 * far * near / (near - far)), (0, 0, -1, 0)),
+                                  np.float32)
+            return compiled_preview.hlmv_frame(preview, 96, 96, view, projection,
+                                               compiled_preview.hlmv_lights(preview.matrix, preview.scale))
+
+        rgba, depth = frame()
+        covered = depth < 1
+        self.assertGreater(covered.sum(), 500)
+        rig.pose.bones['Arm'].rotation_mode = 'XYZ'
+        rig.pose.bones['Arm'].rotation_euler = (0, radians(90), 0)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        depsgraph.update()
+        self.assertFalse(preview.update(depsgraph))  # the depsgraph handler already sent the pose
+        _, posed_depth = frame()
+        self.assertGreater(((posed_depth < 1) != covered).sum(), 50)
+        wm = bpy.context.window_manager
+        self.assertEqual(wm.sourceio_hlmv_material, '0')
+        before = rgba[covered][:, :3].mean(axis=0)
+        compiled_preview.apply_material_edits(wm, {'$color': '[1 0 0]'})
+        self.assertEqual(compiled_preview._material_state['edits'], {'$color': '[1 0 0]'})
+        self.assertIn('$color', [item.key for item in wm.sourceio_hlmv_params])
+        rgba, depth = frame()
+        after = rgba[depth < 1][:, :3].mean(axis=0)
+        self.assertGreater(after[0], 100)
+        self.assertLess(after[1], before[1] / 4)
+        # Graph edits reach HLMV without recompiling
+        compiled_preview.apply_material_edits(wm, {})
+        vmt.color = (0, 1, 0)
+        compiled_preview.poll_graph()  # the timer, which background Blender doesn't run
+        self.assertIn('$color2', preview.viewer.materials()[0]['vmt_text'])
+        self.assertIn('$color2', [item.key for item in wm.sourceio_hlmv_params])
+        rgba, depth = frame()
+        green = rgba[depth < 1][:, :3].mean(axis=0)
+        self.assertGreater(green[1], 100)
+        self.assertLess(green[0], green[1] / 4)
+        # Jiggle bones spring on top of the Blender pose, stepped by real time
+        self.assertEqual(compiled_preview._jiggle_enum(None, None), [('1', 'Arm', '')])
+        wm.sourceio_hlmv_jiggle_bone = '1'
+        self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'FLEXIBLE', 'LENGTH'})
+        self.output.compiled_preview_jiggle = True
+        self.assertTrue(preview.jiggle)
+        clock = iter(np.arange(0, 100, 1 / 60))
+        rig.pose.bones['Root'].rotation_mode = 'XYZ'
+        rig.pose.bones['Root'].rotation_euler = (0, 0, radians(60))
+        with patch.object(compiled_preview.time, 'monotonic', lambda: next(clock)):
+            bpy.context.evaluated_depsgraph_get().update()
+            for _ in range(3):
+                self.assertIsNotNone(compiled_preview.step_jiggle())
+            _, swinging = frame()
+            for _ in range(600):
+                compiled_preview.step_jiggle()
+            _, settled = frame()
+        self.assertGreater(((swinging < 1) != (settled < 1)).sum(), 20)
+        # Flexible and Rigid exclude each other: the one just turned on wins, in the sidebar and in HLMV
+        wm.sourceio_hlmv_jiggle_flags = {'FLEXIBLE', 'RIGID', 'LENGTH'}
+        self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'RIGID', 'LENGTH'})
+        self.assertEqual(preview.viewer.jiggles()[1]['flags'], 34)
+        wm.sourceio_hlmv_jiggle_flags = {'FLEXIBLE', 'RIGID', 'LENGTH'}
+        self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'FLEXIBLE', 'LENGTH'})
+        self.assertEqual(preview.viewer.jiggles()[1]['flags'], 33)
+        # A value HLMV rejects goes back to the previous one, with the reason in the sidebar
+        mass = next(item for item in wm.sourceio_hlmv_jiggle_params if item.key == 'tipMass')
+        before_mass = mass.value
+        mass.value = float('nan')
+        mass = next(item for item in wm.sourceio_hlmv_jiggle_params if item.key == 'tipMass')
+        self.assertEqual(mass.value, before_mass)
+        self.assertTrue(compiled_preview._jiggle_error)
+        wm.sourceio_hlmv_jiggle_flags = set()
+        self.assertEqual(preview.viewer.jiggles()[1]['flags'], 0)
+        bpy.ops.sourceio.hlmv_jiggle_reset()
+        self.assertEqual(preview.viewer.jiggles()[1]['flags'], 33)
+        self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'FLEXIBLE', 'LENGTH'})
+        # Jiggle node edits reach HLMV without recompiling, angles converted to radians
+        jiggle.tip_mass = 7.0
+        jiggle.use_angle_constraint, jiggle.angle_constraint = True, 30.0
+        compiled_preview.poll_graph()
+        rule = preview.viewer.jiggles()[1]
+        self.assertEqual((rule['tipMass'], rule['flags']), (7.0, 49))
+        self.assertAlmostEqual(rule['angleLimit'], radians(30), places=5)
+        self.assertEqual(next(item.value for item in wm.sourceio_hlmv_jiggle_params if item.key == 'tipMass'), 7.0)
+        self.assertIn('ANGLE', wm.sourceio_hlmv_jiggle_flags)
+        self.output.compiled_preview_jiggle = False
+        self.assertIsNone(compiled_preview.step_jiggle())
+
+    def test_compiled_preview_hides_exported_meshes(self):
+        from SourceIO.blender_bindings.ui.export_nodes import compiled_preview
+        geometry = self.mesh_node('preview_hidden')
+        self.model_entry(geometry)
+        plan = plan_model(self.output, encode_textures=False)
+        preview = SimpleNamespace(meshes=(geometry.obj.name,), update=lambda depsgraph: True, graph_vmts={},
+                                  viewer=SimpleNamespace(materials=lambda: [], jiggles=lambda: {}))
+        with patch.object(compiled_preview, '_Preview', return_value=preview), \
+                patch.object(compiled_preview, 'builtin_studiomdl',
+                             return_value=SimpleNamespace(CompiledPreview=lambda path: None)), \
+                patch.object(type(plan.model_file), 'is_file', return_value=True):
+            compiled_preview.show_compiled_preview(self.output, plan)
+        self.assertEqual(self.output.compiled_preview_error, '')
+        self.assertFalse(geometry.obj.visible_get())
+        compiled_preview.hide_compiled_preview(self.output)
+        self.assertTrue(geometry.obj.visible_get())
+        self.assertNotIn(compiled_preview._HIDDEN, geometry.obj)
+
+    def test_compiled_preview_controllers_read_sliders_then_shape_keys(self):
+        from SourceIO.blender_bindings.ui.export_nodes.compiled_preview import controller_values
+        values = controller_values((('jaw', 0, 1), ('right_smile', -1, 1), ('blink', 0, 1)),
+                                   [{'right_smile': 2.0, 'unused': 1.0}], {'jaw': .25, 'right_smile': .1})
+        np.testing.assert_allclose(values, (.25, 1, 0))
+
     def test_attachment_angles_on_an_upright_bone_survive_float_noise(self):
         # Float32 matrices put an upright bone a hair off straight up (cos(pitch) ~ 3e-4), where Euler angles split
         # the turn between yaw and roll at random (here -90 0 -90): still written as QC authors do
@@ -1107,6 +1335,32 @@ class ExportGraphTests(unittest.TestCase):
         self.assertEqual(self.output.texture_issues, '')
         self.assertEqual(texture.resize_warning, '')
         self.assertEqual(len(reports), 1)
+
+    def test_vtf_output_clamps_each_axis_and_invalidates_cached_export(self):
+        image = bpy.data.images.new('clamp_source', width=4, height=4)
+        self.images.append(image)
+        material = bpy.data.materials.new('clamp_material')
+        self.materials.append(material)
+        source = self.tree.nodes.new('SourceIOImageSourceNode')
+        source.image = image
+        texture = self.tree.nodes.new('SourceIOVTFOutputNode')
+        texture.vtf_name = 'models/props/clamp.vtf'
+        texture.img_format = 'RGBA8888'
+        self.tree.links.new(source.outputs['Texture'], texture.inputs['Texture'])
+        vmt = self.material_node(material, 'clamp_material')
+        self.tree.links.new(texture.outputs['VTF'], vmt.inputs['Base texture'])
+        self.tree.links.new(vmt.outputs['Material'], self.output.inputs['Materials'])
+        path = self.root / 'game/materials/models/props/clamp.vtf'
+        for horizontal, vertical in ((False, False), (True, False), (True, True), (False, True), (False, False)):
+            with self.subTest(horizontal=horizontal, vertical=vertical):
+                texture.clamp_s, texture.clamp_t = horizontal, vertical
+                cache = model_cache(self.output)
+                export_materials(self.output, cache)
+                cache.save()
+                vtf = VTFFile()
+                vtf.load_bytes(path.read_bytes())
+                self.assertEqual(vtf.get_flag(TextureFlags.CLAMPS), horizontal)
+                self.assertEqual(vtf.get_flag(TextureFlags.CLAMPT), vertical)
 
     def test_duplicate_vtf_destinations_survive_cached_material_export(self):
         image = bpy.data.images.new('duplicate_vtf_source', width=4, height=4)
@@ -1880,6 +2134,18 @@ class ExportGraphTests(unittest.TestCase):
         baseline, _, _, _ = load_vtf_texture(data)
         self.assertGreater(changed[0], baseline[0])
 
+    def test_external_vtf_links_to_vmt_without_exporting_texture(self):
+        material = bpy.data.materials.new('external_reference')
+        self.materials.append(material)
+        external = self.tree.nodes.new('SourceIOExternalVTFNode')
+        external.vtf_name = 'materials/models/shared/existing.vtf'
+        vmt = self.material_node(material, 'external_reference')
+        self.tree.links.new(external.outputs['VTF'], vmt.inputs['Base texture'])
+        self.tree.links.new(vmt.outputs['Material'], self.output.inputs['Materials'])
+        vmt_path, = export_materials(self.output)
+        self.assertIn('"$basetexture" "models/shared/existing"', vmt_path.read_text())
+        self.assertFalse((self.root / 'game' / external.vtf_name).exists())
+
     def test_vtf_linear_space_keeps_stored_image_values(self):
         image = bpy.data.images.new('stored_src', width=4, height=4)
         image.pixels[:] = [0.5, 0.25, 0.75, 1.0] * 16
@@ -2400,6 +2666,23 @@ class ExportGraphTests(unittest.TestCase):
                            {'transition': position}) for name in ('open', 'wide', 'closed')]
             self.assertEqual(tuple(actual), expected)
 
+        for mode, samples in (
+                ('LINEAR', ((0, (1, 0, 0)), (.125, (.75, .25, 0)), (.25, (.5, .5, 0)),
+                            (.5, (0, 1, 0)), (.75, (0, .5, .5)), (.875, (0, .25, .75)), (1, (0, 0, 1)))),
+                ('THROUGH_BASIS', ((0, (1, 0, 0)), (.125, (.5, 0, 0)), (.25, (0, 0, 0)),
+                                   (.375, (0, .5, 0)), (.5, (0, 1, 0)), (.75, (0, 0, 0)), (1, (0, 0, 1)))),
+                ('CUMULATIVE', ((-1, (0, 0, 0)), (0, (0, 0, 0)), (.25, (.75, 0, 0)),
+                                (.5, (1, .5, 0)), (.75, (1, 1, .25)), (1, (1, 1, 1)), (2, (1, 1, 1)))),
+        ):
+            sequence.interpolation = mode
+            rules = plan_model(self.output).model.models[0].flex_rule_set.rules
+            for position, expected in samples:
+                namespace = {'__builtins__': {}, 'min': min, 'max': max, 'transition': position}
+                weights = {rule.shape_name: eval(rule.expression, namespace) for rule in rules}
+                self.assertEqual(tuple(weights[name] for name in ('open', 'wide', 'closed')), expected)
+
+        sequence.interpolation = 'SMOOTH'
+
         sequence.use_shape_range = True
         rules = plan_model(self.output).model.models[0].flex_rule_set
         self.assertEqual([(c.name, c.minimum, c.maximum) for c in rules.controls],
@@ -2413,6 +2696,16 @@ class ExportGraphTests(unittest.TestCase):
                 self.assertTrue(0 <= value <= 1)
                 weights[rule.source_shape or rule.shape_name] += value * rule.delta_scale
             np.testing.assert_allclose(tuple(weights.values()), expected)
+
+        sequence.interpolation = 'CUMULATIVE'
+        sequence.shapes.add().shape_name = 'closed'
+        sequence.shapes[2].shape_name = mesh.obj.data.shape_keys.reference_key.name
+        rules = plan_model(self.output).model.models[0].flex_rule_set.rules
+        self.assertEqual({rule.shape_name for rule in rules}, {'open', 'wide', 'closed'})
+        for position, expected in ((.375, (1, 1, 0)), (.5, (1, 2, 0)), (.625, (1, 2, 0)), (1, (1, 2, 1))):
+            namespace = {'__builtins__': {}, 'min': min, 'max': max, 'transition': position}
+            weights = {rule.shape_name: eval(rule.expression, namespace) * rule.delta_scale for rule in rules}
+            self.assertEqual(tuple(weights[name] for name in ('open', 'wide', 'closed')), expected)
 
     def test_flex_sequence_basis_is_a_neutral_stop(self):
         mesh = self._flex_object('sequence', {'open': {0: .2}, 'wide': {1: .2}})
@@ -2434,7 +2727,12 @@ class ExportGraphTests(unittest.TestCase):
         for order, samples in (
                 (('Rest', 'open', 'wide'), ((0, (0, 0)), (.25, (.5, 0)), (.5, (1, 0)), (1, (0, 1)))),
                 (('open', 'Rest', 'wide'), ((0, (1, 0)), (.25, (.5, 0)), (.5, (0, 0)), (.75, (0, .5)))),
+                (('Rest', 'open', 'Rest', 'wide', 'Rest'),
+                 ((0, (0, 0)), (.125, (.5, 0)), (.25, (1, 0)), (.5, (0, 0)),
+                  (.75, (0, 1)), (.875, (0, .5)), (1, (0, 0)))),
         ):
+            while len(sequence.shapes) < len(order):
+                sequence.shapes.add()
             for item, name in zip(sequence.shapes, order):
                 item.shape_name = name
             rule_set = plan_model(self.output).model.models[0].flex_rule_set
@@ -2444,6 +2742,12 @@ class ExportGraphTests(unittest.TestCase):
                 namespace = {'__builtins__': {}, 'min': min, 'max': max, 'transition': position}
                 self.assertEqual(tuple(eval(expressions[name], namespace) for name in ('open', 'wide')),
                                  expected)
+
+        for repeated in ('open', 'Rest'):
+            for item in sequence.shapes:
+                item.shape_name = repeated
+            with self.assertRaisesRegex(GraphBuildError, 'only Basis can repeat'):
+                plan_model(self.output)
 
     def test_extended_range_factor_scales_shape_stereo_and_sequence_weights(self):
         from SourceIO.blender_bindings.ui.export_nodes.flex_drivers import _shape_targets
@@ -3409,10 +3713,10 @@ class ExportGraphTests(unittest.TestCase):
         data = plan.model_file.read_bytes()
         mdl = MdlV49.from_buffer(MemoryBuffer(data))
         names = [bone.name for bone in mdl.bones]
-        rules = [bone.procedural_rule_type for bone in mdl.bones if bone.procedural_rule_type]
+        rules = [bone.procedural_rule for bone in mdl.bones if bone.procedural_rule]
         return {
             'bones': [(bone.name, names[bone.parent_id] if bone.parent_id >= 0 else None,
-                       type(bone.procedural_rule_type).__name__) for bone in mdl.bones],
+                       type(bone.procedural_rule).__name__) for bone in mdl.bones],
             'positions': np.array([tuple(bone.position) for bone in mdl.bones]),
             'controls': [names[rule.control_bone_index] for rule in rules],
             'triggers': np.array([(trigger.inverse_tolerance_angle, *trigger.trigger, *trigger.pos, *trigger.quat)
@@ -3516,6 +3820,20 @@ class ExportGraphTests(unittest.TestCase):
         summary = self._compare_routes()
         self.assertIn('open', summary['flexes'])
         self.assertTrue(summary['flex rules'])
+
+    def test_automatic_underscore_flexes_compile_in_both_routes(self):
+        face = self._flex_object('underscore_face', {'jaw': {0: .2}, 'smile': {1: .2},
+                                                    'jaw_smile': {2: .3}, 'jaw_0': {3: .4},
+                                                    'SHEATH.006': {4: .2}})
+        self.model_entry(face, 'face')
+        summary = self._compare_routes()
+        controls = [name for name, _, _ in summary['flex controllers']]
+        rules = dict(summary['flex rules'])
+        self.assertNotIn('jaw_smile', controls)
+        for name in ('jaw_0', 'SHEATH.006'):
+            self.assertEqual(rules[name], [('FETCH1', controls.index(name))])
+        self.assertEqual(rules['jaw_smile'], [('FETCH1', controls.index('jaw')),
+                                             ('FETCH1', controls.index('smile')), ('MUL', 0)])
 
     def test_direct_flexes_move_separate_vertices_at_one_position_apart(self):
         # Closed lips: the upper and lower lip are separate vertices at the same positions; opening moves them apart

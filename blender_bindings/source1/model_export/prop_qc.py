@@ -12,7 +12,8 @@ from pathlib import PurePosixPath
 import re
 from typing import Any, Mapping, Sequence
 from .dmx_types import VertexAnimationRange
-from .procedural_bones import HelperBoneRecipe
+from .procedural_bones import HelperBoneRecipe, JiggleBoneRecipe, render_jiggle
+from .procedural_constraints import AimRecipe, AxisInterpRecipe
 
 
 def _text(value: str, label: str) -> str:
@@ -34,6 +35,40 @@ def _quote(value: str, label: str) -> str:
     if '"' in value:
         raise ValueError(f'{label} cannot contain double quotes')
     return f'"{value}"'
+
+
+_FLEX_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+FLEX_REFERENCE = re.compile(r'"([^"\\\r\n]+)"|(?<![\w.])(' + _FLEX_IDENTIFIER + r')(?!\w|\s*\()')
+
+
+def flex_reference(name):
+    """Controller token for StudioMDL's expression grammar, not its display name."""
+    _text(name, "flex controller name")
+    if not re.match(r"[A-Za-z_]", name) or any(char in name for char in '"\\'):
+        raise ValueError(f"Flex controller {name!r} cannot be referenced in an expression")
+    return name if re.fullmatch(_FLEX_IDENTIFIER, name) else _quote(name, "flex controller name")
+
+
+def flex_references(*expressions):
+    return {match[1] or match[2] for expression in expressions
+            for match in FLEX_REFERENCE.finditer(expression)}
+
+
+def corrective_parts(shapes):
+    """``{shape: parts}`` for Blender Source Tools style correctives.
+
+    A shape named ``A_B`` (two or more ``_``-separated parts, all different)
+    whose every part is another shape key in ``shapes`` is driven by the
+    product of its parts' controllers.
+    """
+    names = set(shapes)
+    result = {}
+    for shape in names:
+        parts = tuple(shape.split('_'))
+        if (len(parts) > 1 and len(set(parts)) == len(parts)
+                and all(part in names for part in parts)):
+            result[shape] = parts
+    return result
 
 
 def _number(value: float, label: str, *, minimum: float | None = None) -> str:
@@ -256,8 +291,7 @@ class FlexRuleSetRecipe:
         if len(set(names)) != len(names):
             raise ValueError("Flex rule controller names must be unique")
         for name in names:
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                raise ValueError(f"Flex rule controller {name!r} must be an expression identifier")
+            flex_reference(name)
         targets = [(rule.object_name, rule.shape_name) for rule in self.rules]
         if len(set(targets)) != len(targets):
             raise ValueError("Flex rule targets must be unique per object and shape")
@@ -312,6 +346,8 @@ def eye_flex_controllers(recipe: "ModelRecipe") -> tuple["ModelEntryRecipe | Non
         return None, ()
     defined = {control.name.casefold() for item in (*recipe.models, *recipe.flex_entries)
                for control in item.flex_controllers}
+    defined.update(control.name.casefold() for item in (*recipe.models, *recipe.flex_entries)
+                   if item.flex_rule_set is not None for control in item.flex_rule_set.controls)
     return entry, tuple(name for name in EYE_FLEX_CONTROLLERS if name not in defined)
 
 
@@ -545,12 +581,17 @@ class ModelRecipe:
     sfm_rig: Any = None
     # Quaternion helper bones; written to a VRD next to the QC.
     procedural_bones: tuple[HelperBoneRecipe, ...] = ()
+    # $jigglebone blocks, written to the QC.
+    jiggle_bones: tuple[JiggleBoneRecipe, ...] = ()
     # $eyeposition: Blender world space like EyeballRecipe.position (None: studiomdl's default)
     eye_position: tuple[float, float, float] | None = None
     # $maxeyedeflection in degrees (None: studiomdl's default)
     max_eye_deflection: float | None = None
     # Range of the eyes_updown / eyes_rightleft controllers, +- degrees
     eye_range: float = 45.0
+    static_prop: bool = False
+    axis_interps: tuple[AxisInterpRecipe, ...] = ()
+    aim_constraints: tuple[AimRecipe, ...] = ()
 
     def __post_init__(self):
         _number(self.scale, "model scale")
@@ -569,17 +610,31 @@ class ModelRecipe:
         path = _path(self.model_path, "model path")
         if not path.startswith("models/") or not path.endswith(".mdl"):
             raise ValueError("Model path must be game-relative models/.../*.mdl")
-        if not isinstance(self.models, tuple) or not self.models or any(
-                not isinstance(item, ModelEntryRecipe) for item in self.models):
-            raise ValueError("Model output requires at least one $model or $body entry")
+        if not isinstance(self.models, tuple) or any(not isinstance(item, ModelEntryRecipe) for item in self.models):
+            raise ValueError("Model entries must be an immutable tuple")
         for field, cls in (
                 (self.models, ModelEntryRecipe), (self.material_dirs, str), (self.bodygroups, BodygroupRecipe),
                 (self.skinfamilies, SkinFamilyRecipe), (self.lods, LODRecipe),
                 (self.attachments, AttachmentRecipe), (self.hitboxes, HitboxRecipe),
                 (self.raw_snippets, RawQcRecipe), (self.procedural_bones, HelperBoneRecipe),
+                (self.jiggle_bones, JiggleBoneRecipe),
+                (self.axis_interps, AxisInterpRecipe), (self.aim_constraints, AimRecipe),
         ):
             if not isinstance(field, tuple) or any(not isinstance(item, cls) for item in field):
                 raise ValueError("Model recipe collections must be typed immutable tuples")
+        procedural = (*self.procedural_bones, *self.jiggle_bones, *self.axis_interps, *self.aim_constraints)
+        if len({item.bone.casefold() for item in procedural}) != len(procedural):
+            raise ValueError("A bone can have only one procedural rule")
+        if self.aim_constraints:
+            attachment_names = {item.name for item in self.attachments}
+            names = dict(self.bone_names)
+            for rule in self.aim_constraints:
+                target = rule.target if rule.attachment else names.get(rule.target, rule.target)
+                if (target in attachment_names) != rule.attachment:
+                    raise ValueError(f"Aim constraint on {rule.bone!r} has a missing or ambiguous attachment target")
+        if not self.models and not any(isinstance(entry, GeometryRecipe)
+                                       for group in self.bodygroups for entry in group.entries):
+            raise ValueError("Model output requires geometry in Models or Bodygroups")
         if self.collision is not None and not isinstance(self.collision, CollisionRecipe):
             raise ValueError("Model collision must be a collision recipe")
         if self.idle is not None and not isinstance(self.idle, IdleRecipe):
@@ -605,6 +660,12 @@ class ModelRecipe:
             raise ValueError("Each LOD level may replace a source only once")
         if len({item.name for item in self.attachments}) != len(self.attachments):
             raise ValueError("Attachment names must be unique")
+
+    @property
+    def first_geometry(self) -> GeometryRecipe:
+        if self.models:
+            return self.models[0].geometry
+        return next(entry for group in self.bodygroups for entry in group.entries if isinstance(entry, GeometryRecipe))
 
     def geometries(self) -> tuple[GeometryRecipe, ...]:
         """All distinct export jobs in first-use order; conflicting stems are errors."""
@@ -681,6 +742,8 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
     # studiomdl writes $modelname beneath the game's models/ directory.
     qc_model_path = recipe.model_path.split('/', 1)[1]
     lines = [f'$modelname {_quote(qc_model_path, "model path")}']
+    if recipe.static_prop:
+        lines.append("$staticprop")
     if recipe.mostlyopaque:
         lines.append("$mostlyopaque")
     if recipe.ambientboost:
@@ -758,14 +821,18 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
     for item in recipe.hitboxes:
         lines.append(f'$hbox {item.group} {_quote(bones.get(item.bone, item.bone), "hitbox bone")} '
                      f'{_vector(scaled(item.minimum), "hitbox minimum")} {_vector(scaled(item.maximum), "hitbox maximum")}')
-    if recipe.procedural_bones:
+    if recipe.procedural_bones or recipe.aim_constraints:
         lines.append(f'$proceduralbones {_quote(vrd_name(recipe.model_path), "VRD path")}')
+    if recipe.axis_interps:
+        lines.append(f'$proceduralbones {_quote(PurePosixPath(recipe.model_path).with_suffix(".prc").name, "PRC path")}')
+    for item in recipe.jiggle_bones:
+        lines.append(render_jiggle(item, bones.get(item.bone, item.bone)))
     for clip, path in sequences:
         lines.append(f'$bonemerge {_quote(f"vcabone_{clip}", "vertex animation bone")}')
         lines.append(f'$sequence {_quote(clip, "sequence name")} {_quote(path, "vertex animation path")} fps {fps}')
     if recipe.idle:
         lines.append(f'$sequence {_quote(recipe.idle.name, "sequence name")} '
-                     f'{mesh(recipe.idle.geometry or recipe.models[0].geometry)} fps {_number(recipe.idle.fps, "idle fps")}')
+                     f'{mesh(recipe.idle.geometry or recipe.first_geometry)} fps {_number(recipe.idle.fps, "idle fps")}')
     for snippet in recipe.raw_snippets:
         lines.append(snippet.text.rstrip("\n"))
     return "\n".join(lines) + "\n"

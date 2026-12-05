@@ -34,8 +34,9 @@ class ExternalTextureSourceRecipe:
 
 @dataclass(frozen=True)
 class VTFRecipe:
-    """Generated or copied texture with a game-root-relative artifact path."""
+    """Game-root-relative texture, either exported or referenced in place."""
     artifact: BinaryArtifact
+    external: bool = False
 
     @property
     def reference(self) -> str:
@@ -178,7 +179,7 @@ def texture_pixels(
 
 def _encode_vtf(pixels: np.ndarray, fmt: ImageFormat, mip_filter: MipFilter,
                 generate_mipmaps: bool, is_normal: bool,
-                linear_space: bool = True, on_resize=None) -> bytes:
+                linear_space: bool = True, on_resize=None, *, edge_flags: int = 0) -> bytes:
     """Encode bottom-up RGBA floats as a VTF.
 
     Blender exposes 8-bit images as their stored, already gamma-encoded
@@ -219,17 +220,29 @@ def _encode_vtf(pixels: np.ndarray, fmt: ImageFormat, mip_filter: MipFilter,
         on_resize(width, height, vtf.width, vtf.height)
     vtf.set_flag(TextureFlags.NORMAL, is_normal)
     vtf.set_flag(TextureFlags.SRGB, not is_normal and not linear_space)
+    vtf.set_flag(TextureFlags.CLAMPS, bool(edge_flags & TextureFlags.CLAMPS))
+    vtf.set_flag(TextureFlags.CLAMPT, bool(edge_flags & TextureFlags.CLAMPT))
     return vtf.to_bytes()
 
 
 def clamped_vtf(recipe: VTFRecipe) -> VTFRecipe:
     """The VTF with CLAMPS | CLAMPT set: studiorender projects an iris over the whole eyeball, so a wrapping texture
     repeats the iris around it (Valve's iris VTFs are clamped)."""
-    data = bytearray(recipe.artifact.data)
-    # VTF header: signature, version[2], header size, width, height, then the uint32 flags
-    flags = int.from_bytes(data[20:24], 'little') | TextureFlags.CLAMPS | TextureFlags.CLAMPT
-    data[20:24] = int(flags).to_bytes(4, 'little')
-    return VTFRecipe(BinaryArtifact(recipe.artifact.path, bytes(data)))
+    return _vtf_with_flags(recipe, TextureFlags.CLAMPS | TextureFlags.CLAMPT)
+
+
+def _vtf_with_flags(recipe: VTFRecipe, added: int) -> VTFRecipe:
+    data = recipe.artifact.data
+    if not data or not added:
+        return recipe
+    if len(data) < 24:
+        raise ValueError(f'{recipe.artifact.path}: truncated VTF header')
+    # VTF header: signature, version[2], header size, width, height, then the uint32 flags.
+    flags = int.from_bytes(data[20:24], 'little')
+    if flags & added == added:
+        return recipe
+    data = b''.join((memoryview(data)[:20], int(flags | added).to_bytes(4, 'little'), memoryview(data)[24:]))
+    return VTFRecipe(BinaryArtifact(recipe.artifact.path, data))
 
 
 def render_vtf(source: (ImageSourceRecipe | ExternalTextureSourceRecipe
@@ -237,21 +250,23 @@ def render_vtf(source: (ImageSourceRecipe | ExternalTextureSourceRecipe
                name: str, image_format: str = 'DXT5',
                mip_filter: str = 'CATROM', generate_mipmaps: bool = True,
                is_normal: bool = False,
-               linear_space: bool = True, on_resize=None) -> VTFRecipe:
+               linear_space: bool = True, on_resize=None, *,
+               clamp_s: bool = False, clamp_t: bool = False) -> VTFRecipe:
     """Resolve an image or external path into VTF bytes without writing
     artifacts.
 
-    External .vtf files are copied bit-for-bit; other files are decoded with
-    a temporary Blender Image and re-encoded.
+    External .vtf files are copied without re-encoding; requested clamp flags
+    are added to their existing flags. Other files are decoded and re-encoded.
     """
     destination = material_asset_path(name, '.vtf')
+    edge_flags = (TextureFlags.CLAMPS if clamp_s else 0) | (TextureFlags.CLAMPT if clamp_t else 0)
     if isinstance(source, ExternalTextureSourceRecipe):
         path = Path(bpy.path.abspath(source.path))
         if path.suffix.lower() == '.vtf':
             data = path.read_bytes()
             if not data.startswith(b'VTF\x00'):
                 raise ValueError(f'External texture {path} is not a VTF file')
-            return VTFRecipe(BinaryArtifact(destination, data))
+            return _vtf_with_flags(VTFRecipe(BinaryArtifact(destination, data)), edge_flags)
         pixels = texture_pixels(source)
     elif isinstance(source, ImageSourceRecipe):
         pixels = texture_pixels(source)
@@ -270,7 +285,7 @@ def render_vtf(source: (ImageSourceRecipe | ExternalTextureSourceRecipe
         pixels, fmt, filt, generate_mipmaps, is_normal, linear_space,
         (lambda w, h, new_w, new_h: on_resize(
             f'{destination}: auto-resized {w}x{h} to {new_w}x{new_h}'))
-        if on_resize is not None else None)))
+        if on_resize is not None else None, edge_flags=edge_flags)))
 
 
 def render_material(material: bpy.types.Material, path: str, shader: str,
@@ -299,6 +314,8 @@ def render_material(material: bpy.types.Material, path: str, shader: str,
 
     for key, texture in textures:
         append_generated(KVPair(key, texture.reference))
+        if texture.external:
+            continue
         artifact = texture.artifact
         previous = artifacts_by_path.get(artifact.path)
         if previous is not None and previous.data != artifact.data:

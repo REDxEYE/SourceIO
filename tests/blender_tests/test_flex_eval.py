@@ -7,13 +7,13 @@ from types import SimpleNamespace
 import bpy
 
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe)
+    FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe, ModelEntryRecipe)
 from SourceIO.blender_bindings.ui.export_nodes import register_nodes, unregister_nodes
 from SourceIO.blender_bindings.ui.export_nodes.build_graph import GraphResolver
 from SourceIO.blender_bindings.ui.export_nodes.flex_drivers import _shape_targets
 from SourceIO.blender_bindings.ui.export_nodes.flex_graph import (
     _create_rules, apply_range_scaling, apply_rule_ranges, complete_flex_rules, derive_controller_shapes,
-    expand_stereo_rules)
+    bind_flex_rules, expand_stereo_rules)
 
 
 def evaluate(expression, **values):
@@ -119,6 +119,15 @@ class FlexEvalTests(unittest.TestCase):
     def add_keys(self, *names):
         for name in names:
             self.face.shape_key_add(name=name)
+
+    def test_shared_rules_keep_controller_before_parenthesized_expression(self):
+        self.add_keys('blink')
+        controls = tuple(FlexControllerRecipe(name, (), wrinkle_scales=()) for name in ('right_Blink1', 'drive'))
+        rules = (FlexRuleRecipe(self.face.name, 'blink', 'right_Blink1'),
+                 FlexRuleRecipe(self.face.name, 'smile', '(drive * 2)'))
+        entry = ModelEntryRecipe('face', GeometryRecipe(self.face, 'face'))
+        (bound,), _ = bind_flex_rules((entry,), (FlexRuleSetRecipe(None, controls, rules),))
+        self.assertEqual({control.name for control in bound.flex_rule_set.controls}, {'right_Blink1', 'drive'})
 
     def test_bst_correctives_get_corrective_rules_driven_by_their_parts(self):
         self.add_keys('blink', 'blink_smile', 'x_smile', 'smile_smile')

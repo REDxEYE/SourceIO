@@ -16,9 +16,10 @@ from pathlib import PurePosixPath
 import numpy as np
 
 from .dmx_builder import _IDENTITY, _matrix, _rigid
-from .dmx_flex import _stereo_balance, _validate_expression
+from .dmx_flex import _automatic_underscore_rules, _stereo_balance, _validate_expression
 from .dmx_types import Capture, material_codes
-from .procedural_bones import HelperRow, _quaternion
+from .procedural_bones import HelperRow, _quaternion, add_jiggle
+from .procedural_constraints import add_aim, add_axis_interp
 from .prop_qc import (BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe, eye_flex_controllers,
                       eyeball_origin, studiomdl_eye_position)
 
@@ -448,6 +449,8 @@ def flex_setup(capture: Capture, entry: ModelEntryRecipe | None = None,
         return FlexSetup(advanced.controls, advanced.dominators, rules, scales)
 
     rule_set = entry.flex_rule_set if entry is not None else None
+    if rule_set is None:
+        rule_set = _automatic_underscore_rules(capture, entry)
     if rule_set is not None:
         recipes = rule_set.controls
     elif entry is not None and entry.flex_controllers:
@@ -579,6 +582,8 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
     result.perf = True
     if fit_weight_poses:
         result.set_fit_weights(True, fit_weight_poses, fit_weight_poses)
+    if model.static_prop:
+        result.static_prop = True
     if model.mostlyopaque:
         result.mostly_opaque = True
     if model.ambientboost:
@@ -703,9 +708,15 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
         helper.base_position = row.basepos
         for trigger in row.triggers:
             helper.add_trigger(*trigger)
+    for item in model.jiggle_bones:
+        add_jiggle(result, item, names.get(item.bone, item.bone))
+    for item in model.axis_interps:
+        add_axis_interp(result, item, names, model.scale)
+    for item in model.aim_constraints:
+        add_aim(result, item, names, model.scale)
 
     if model.idle is not None:
-        key = (model.idle.geometry or model.models[0].geometry).key
+        key = (model.idle.geometry or model.first_geometry).key
         animation = result.create_animation(f"@{model.idle.name}", model.idle.fps, 1)
         for name, _, local in arrays[key, key == joint_key].skeleton:
             position, rotation = _pose(local)
