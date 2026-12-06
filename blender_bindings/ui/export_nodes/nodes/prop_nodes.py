@@ -1127,6 +1127,10 @@ class SourceIOPropModelNode(_PropNode, Node):
                     "in <model>.sourceio-cache.json next to the QC). Direct "
                     "export writes no meshes: there it only skips encoding "
                     "VTFs that are unchanged on disk")
+    keep_existing_vmts: bpy.props.BoolProperty(
+        name="Keep existing VMTs",
+        description="Leave VMT files already on disk as they are, so hand edits survive an "
+                    "export; textures are still written, and missing VMTs are created")
     model_scale: bpy.props.FloatProperty(
         name="Model scale", default=1.0, min=1e-6, soft_min=0.001,
         soft_max=1000.0, precision=4,
@@ -1213,7 +1217,7 @@ class SourceIOPropModelNode(_PropNode, Node):
         if self.use_max_eye_deflection:
             layout.prop(self, "max_eye_deflection")
         for prop in ("auto_idle", "content_root", "game_root",
-                     "geometry_format", "use_export_cache",
+                     "geometry_format", "use_export_cache", "keep_existing_vmts",
                      "compiler_backend"):
             if prop == "geometry_format" and self.compiler_backend == "DIRECT":
                 continue

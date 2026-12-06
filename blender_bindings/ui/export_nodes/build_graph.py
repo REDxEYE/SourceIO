@@ -168,6 +168,8 @@ class BuildPlan:
     direct_issues: tuple[Issue, ...] = ()
     # -fitweights poses for fitting and testing (0: off)
     fit_weight_poses: int = 0
+    # Existing VMTs on disk are left as they are (hand-edited ones survive an export)
+    keep_vmts: bool = False
 
     @property
     def model_file(self) -> Path:
@@ -676,6 +678,14 @@ def _cached_textures(resolver, root_node, game_root: Path,
     return keys, cached
 
 
+def source_qc_path(content_root: Path, model_path: str) -> Path:
+    """Where the QC goes: ``<content root>/sourcefiles/<model name>/<model name>.qc``, so the
+    sources stay apart from a ``models/`` folder a packaged model puts in the content root.
+    Meshes, the VRD and the export cache sit next to it."""
+    stem = PurePosixPath(model_path.strip().replace('\\', '/')).stem
+    return content_root / 'sourcefiles' / stem / f'{stem}.qc'
+
+
 def model_cache(output: SourceIOPropModelNode) -> ExportCache | None:
     """The output's export cache, if enabled.
 
@@ -684,8 +694,7 @@ def model_cache(output: SourceIOPropModelNode) -> ExportCache | None:
     if not output.use_export_cache:
         return None
     try:
-        qc_path = _root(output.content_root, 'content root') / PurePosixPath(
-            output.model_path.strip().replace('\\', '/')).with_suffix('.qc')
+        qc_path = source_qc_path(_root(output.content_root, 'content root'), output.model_path)
     except (GraphBuildError, ValueError):
         return None
     return ExportCache(cache_path(qc_path))
@@ -734,8 +743,7 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
                                   'enable Native settings reviewed')
         content_root = _root(output.content_root, 'content root')
         game_root = _root(output.game_root, 'game root')
-        qc_path = content_root / PurePosixPath(
-            model.model_path).with_suffix('.qc')
+        qc_path = source_qc_path(content_root, model.model_path)
         nodes = tuple(_upstream_nodes(output))
         materials = []
         for node in nodes:
@@ -871,7 +879,8 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
                          tuple(texture_keys.items()),
                          trim_weights, tuple(explicit),
                          _direct_issues(model) if direct else (),
-                         output.fit_weight_poses if output.compiler_backend in {'BUILTIN', 'DIRECT'} else 0)
+                         output.fit_weight_poses if output.compiler_backend in {'BUILTIN', 'DIRECT'} else 0,
+                         output.keep_existing_vmts)
         if check_shared:
             own_assets = dict(plan.assets)
             for sibling in output.id_data.nodes:
@@ -979,15 +988,17 @@ def _write_if_changed(path: Path, data: bytes) -> bool:
 
 
 def _write_assets(assets, cached=frozenset(), keys=(),
-                  cache: ExportCache | None = None):
+                  cache: ExportCache | None = None, keep_vmts=False):
     """Write material assets.
 
-    VMTs are written only when their text changed, VTFs unless reused from
-    the cache.
+    VMTs are written only when their text changed (never over an existing
+    one with ``keep_vmts``), VTFs unless reused from the cache.
     """
     keys = dict(keys)
     for path, data in assets:
         if path in cached:
+            continue
+        if keep_vmts and path.suffix.lower() == '.vmt' and path.is_file():
             continue
         if path.suffix.lower() == '.vtf' and cache is None:
             _atomic_write(path, data)
@@ -1002,7 +1013,7 @@ def _write_assets(assets, cached=frozenset(), keys=(),
 
 def export_plan(plan: BuildPlan, cache: ExportCache | None = None):
     export_geometry(plan, cache)
-    _write_assets(plan.assets, plan.cached_assets, plan.texture_keys, cache)
+    _write_assets(plan.assets, plan.cached_assets, plan.texture_keys, cache, plan.keep_vmts)
     _write_if_changed(plan.qc_path, plan.qc_text.encode('utf-8'))
     _tick()
 
@@ -1173,7 +1184,7 @@ def export_materials(output: SourceIOPropModelNode,
             'A linked Material node returned an invalid recipe')
     assets = _artifacts(materials, game_root)
     _protect_source_textures(assets, _upstream_nodes(output))
-    _write_assets(assets, frozenset(cached), tuple(keys.items()), cache)
+    _write_assets(assets, frozenset(cached), tuple(keys.items()), cache, output.keep_existing_vmts)
     return tuple(path for path, _ in assets)
 
 
@@ -1252,7 +1263,7 @@ def compile_plan(plan: BuildPlan, cache: ExportCache | None = None) -> str:
             raise error
         model = build_direct(plan)
         # Materials, the SFM rig and the VRD are written as for the QC route; meshes and the QC are not
-        _write_assets(plan.assets, plan.cached_assets, plan.texture_keys, cache)
+        _write_assets(plan.assets, plan.cached_assets, plan.texture_keys, cache, plan.keep_vmts)
         _tick()
     else:
         export_plan(plan, cache)

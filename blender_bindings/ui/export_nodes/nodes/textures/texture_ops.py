@@ -974,6 +974,20 @@ def _channel_like(node, value, normal, label):
                    float(value if value is not None else 0.0), np.float32)
 
 
+def phong_exponent(roughness, mode="PHYSICAL", max_exponent=150.0):
+    """Source Phong exponent (1..150) for a roughness array, as PBR to Phong writes it.
+
+    PHYSICAL: the Blinn-Phong exponent matching GGX (2 / roughness^4 - 2) divided
+    by 4, because Source raises R.L, not N.H, and R.L spans twice the angle.
+    LINEAR: the exponent channel is 1 - roughness.
+    """
+    roughness = np.asarray(roughness, np.float32)
+    if mode == "PHYSICAL":
+        alpha = np.maximum(roughness * roughness, 1e-4)
+        return np.clip((2.0 / (alpha * alpha) - 2.0) / 4.0, 1.0, max_exponent)
+    return 1.0 + 149.0 * (1.0 - roughness)
+
+
 class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
     """Roughness/metalness + normal map -> VertexLitGeneric
     $phongexponenttexture and $bumpmap.
@@ -983,25 +997,49 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
     B = 0, A = rim light mask.
     Normal output: the normal map RGB with the specular mask in alpha (VLG
     reads the phong mask from the bumpmap alpha; $normalmapalphaenvmapmask
-    also uses it as the envmap mask).
+    also uses it as the envmap mask). Mask = specular ×
+    ((1 - roughness) / gloss reference) ^ gloss power, clamped to 0..1.
+    Energy peak: Source's pow(R.L, n) peaks at 1 whatever n is, so sharp
+    highlights lose energy; a conserving Phong lobe is (n + 2) / 2 times
+    brighter. With a peak P > 0 the mask is multiplied by (n + 2) / P; set
+    $phongboost to P times your scale so the largest (mask × (n + 2)) in the
+    material lands on mask 1.
+    Exponent scale: the written exponent is n × scale (at least 1), a wider
+    lobe for a $phongwarptexture that narrows it back; the energy peak still
+    uses n.
     """
     bl_idname = "SourceIOPBRToPhongNode"
     bl_label = "PBR to Phong"
 
     exponent_mode: bpy.props.EnumProperty(name="Exponent", items=(
         ("PHYSICAL", "GGX matched",
-         "Blinn-Phong exponent matching GGX: n = 2 / roughness^4 - 2"),
+         "Phong exponent matching GGX: n = (2 / roughness^4 - 2) / 4 "
+         "(Source raises R.L, not N.H, so the Blinn exponent is divided by 4)"),
         ("LINEAR", "Linear gloss", "Exponent channel = 1 - roughness"),
     ), default="PHYSICAL")
     max_exponent: bpy.props.FloatProperty(
         name="Max exponent", default=150.0, min=1.0, max=150.0,
         description="Exponent written for perfectly smooth texels")
+    energy_peak: bpy.props.FloatProperty(
+        name="Energy peak", default=0.0, min=0.0,
+        description="0: off. Otherwise the mask is multiplied by "
+                    "(exponent + 2) / this, so sharp highlights keep their "
+                    "energy; put this value (times a scale) in $phongboost")
+    exponent_scale: bpy.props.FloatProperty(
+        name="Exponent scale", default=1.0, min=0.001, max=1.0,
+        description="Written exponent = exponent × this (at least 1). Below 1 "
+                    "widens the highlight, for a $phongwarptexture that "
+                    "shapes it back")
     dielectric_mask: bpy.props.FloatProperty(
         name="Dielectric specular", default=0.25, min=0.0, max=1.0,
         description="Specular mask of non-metals (metals use 1)")
     mask_gloss_power: bpy.props.FloatProperty(
         name="Mask gloss power", default=1.0, min=0.0,
-        description="Mask is multiplied by (1 - roughness) ^ power")
+        description="Mask is multiplied by ((1 - roughness) / reference) ^ power")
+    mask_gloss_reference: bpy.props.FloatProperty(
+        name="Mask gloss reference", default=1.0, min=0.001, max=1.0,
+        description="Gloss (1 - roughness) at which that factor reaches 1; glossier "
+                    "texels clamp at 1")
     size_error: bpy.props.StringProperty(options={'HIDDEN'})
 
     def init(self, context):
@@ -1023,6 +1061,9 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
             layout.prop(self, "max_exponent")
         layout.prop(self, "dielectric_mask")
         layout.prop(self, "mask_gloss_power")
+        layout.prop(self, "mask_gloss_reference")
+        layout.prop(self, "energy_peak")
+        layout.prop(self, "exponent_scale")
         _draw_size_error(self, layout)
 
     def process(self, inputs: dict) -> dict | None:
@@ -1035,20 +1076,19 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
             _clamp01(_channel_like(self, inputs.get(label), normal, label))
             for label in ("Roughness", "Metalness", "Rim mask"))
         gloss = 1.0 - roughness
-        if self.exponent_mode == "PHYSICAL":
-            alpha = np.maximum(roughness * roughness, 1e-4)
-            exponent = np.clip(2.0 / (alpha * alpha) - 2.0, 1.0,
-                               self.max_exponent)
-            exponent_channel = (exponent - 1.0) / 149.0
-        else:
-            exponent_channel = gloss
+        exponent = phong_exponent(roughness, self.exponent_mode,
+                                  self.max_exponent)
+        exponent_channel = (np.maximum(exponent * self.exponent_scale, 1.0)
+                            - 1.0) / 149.0
         phong = np.zeros((*shape, 4), np.float32)
         phong[..., 0] = exponent_channel
         phong[..., 1] = metalness
         phong[..., 3] = rim
         specular = (self.dielectric_mask
                     + (1.0 - self.dielectric_mask) * metalness)
-        mask = specular * gloss ** self.mask_gloss_power
+        mask = specular * (gloss / self.mask_gloss_reference) ** self.mask_gloss_power
+        if self.energy_peak > 0.0:
+            mask = mask * (exponent + 2.0) / self.energy_peak
         mask = _clamp01(mask).astype(np.float32)
         bump = np.empty((*shape, 4), np.float32)
         bump[..., :3] = ensure_f32(normal[..., :3])
