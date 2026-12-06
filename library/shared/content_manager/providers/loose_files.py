@@ -7,10 +7,8 @@ from SourceIO.library.shared.app_id import SteamAppId
 
 class LooseFilesContentProvider(ContentProvider):
     def check(self, filepath: TinyPath) -> bool:
-        filepath = corrected_path(filepath)
-        if filepath.is_absolute():
-            return filepath.exists()
-        return (self.root / filepath).exists()
+        # Correct the case of the whole path: a relative one only matches case-insensitively under the root
+        return corrected_path(filepath if filepath.is_absolute() else self.root / filepath).exists()
 
     def get_relative_path(self, filepath: TinyPath):
         filepath = corrected_path(filepath)

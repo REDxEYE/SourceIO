@@ -187,8 +187,10 @@ def import_model(content_manager: ContentManager, mdl: MdlV49, vtx: Vtx, vvd: Vv
                                 name=flex_name)
                             shape_key.data.foreach_set("co", (flex_delta*side + model_vertices).ravel())
                             shape_key.value = 0.0
-                            shape_key.slider_min = -10.0
-                            shape_key.slider_max = 10.0
+                            if create_drivers:
+                                # Flex rules can drive a shape past 0..1
+                                shape_key.slider_min = -10.0
+                                shape_key.slider_max = 10.0
                             if flex_desc.partner_index and debug_stereo_balance:
                                 if n == 0: shape_key.vertex_group = side_left.name
                                 else: shape_key.vertex_group = side_right.name
