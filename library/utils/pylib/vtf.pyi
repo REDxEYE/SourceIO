@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import IntEnum, IntFlag
-from typing import Any
+from typing import Any, final
 
 """
 SourceIO vtf module
@@ -10,94 +10,95 @@ class ImageFormat(IntEnum):
     """
     Enum where members are also (and must be) ints
     """
-    RGBA8888: ImageFormat
-    ABGR8888: ImageFormat
-    RGB888: ImageFormat
-    BGR888: ImageFormat
-    RGB565: ImageFormat
-    I8: ImageFormat
-    IA88: ImageFormat
-    P8: ImageFormat
-    A8: ImageFormat
-    RGB888_BLUESCREEN: ImageFormat
-    BGR888_BLUESCREEN: ImageFormat
-    ARGB8888: ImageFormat
-    BGRA8888: ImageFormat
-    DXT1: ImageFormat
-    DXT3: ImageFormat
-    DXT5: ImageFormat
-    BGRX8888: ImageFormat
-    BGR565: ImageFormat
-    BGRX5551: ImageFormat
-    BGRA4444: ImageFormat
-    DXT1_ONEBITALPHA: ImageFormat
-    BGRA5551: ImageFormat
-    UV88: ImageFormat
-    UVWQ8888: ImageFormat
-    RGBA16161616F: ImageFormat
-    RGBA16161616: ImageFormat
-    UVLX8888: ImageFormat
-    R32F: ImageFormat
-    RGB323232F: ImageFormat
-    RGBA32323232F: ImageFormat
-    NV_DST16: ImageFormat
-    NV_DST24: ImageFormat
-    NV_INTZ: ImageFormat
-    NV_RAWZ: ImageFormat
-    ATI_DST16: ImageFormat
-    ATI_DST24: ImageFormat
-    NV_NULL: ImageFormat
-    ATI2N: ImageFormat
-    ATI1N: ImageFormat
+    RGBA8888 = 0
+    ABGR8888 = 1
+    RGB888 = 2
+    BGR888 = 3
+    RGB565 = 4
+    I8 = 5
+    IA88 = 6
+    P8 = 7
+    A8 = 8
+    RGB888_BLUESCREEN = 9
+    BGR888_BLUESCREEN = 10
+    ARGB8888 = 11
+    BGRA8888 = 12
+    DXT1 = 13
+    DXT3 = 14
+    DXT5 = 15
+    BGRX8888 = 16
+    BGR565 = 17
+    BGRX5551 = 18
+    BGRA4444 = 19
+    DXT1_ONEBITALPHA = 20
+    BGRA5551 = 21
+    UV88 = 22
+    UVWQ8888 = 23
+    RGBA16161616F = 24
+    RGBA16161616 = 25
+    UVLX8888 = 26
+    R32F = 27
+    RGB323232F = 28
+    RGBA32323232F = 29
+    NV_DST16 = 30
+    NV_DST24 = 31
+    NV_INTZ = 32
+    NV_RAWZ = 33
+    ATI_DST16 = 34
+    ATI_DST24 = 35
+    NV_NULL = 36
+    ATI2N = 37
+    ATI1N = 38
 
 class MipFilter(IntEnum):
     """
     Enum where members are also (and must be) ints
     """
-    POINT: MipFilter
-    BOX: MipFilter
-    TRIANGLE: MipFilter
-    QUADRATIC: MipFilter
-    CUBIC: MipFilter
-    CATROM: MipFilter
-    MITCHELL: MipFilter
-    GAUSSIAN: MipFilter
-    SINC: MipFilter
-    BESSEL: MipFilter
-    HANNING: MipFilter
-    HAMMING: MipFilter
-    BLACKMAN: MipFilter
-    KAISER: MipFilter
+    POINT = 0
+    BOX = 1
+    TRIANGLE = 2
+    QUADRATIC = 3
+    CUBIC = 4
+    CATROM = 5
+    MITCHELL = 6
+    GAUSSIAN = 7
+    SINC = 8
+    BESSEL = 9
+    HANNING = 10
+    HAMMING = 11
+    BLACKMAN = 12
+    KAISER = 13
 
 class TextureFlags(IntFlag):
     """
     Support for integer-based Flags
     """
-    POINTSAMPLE: TextureFlags
-    TRILINEAR: TextureFlags
-    CLAMPS: TextureFlags
-    CLAMPT: TextureFlags
-    ANISOTROPIC: TextureFlags
-    HINT_DXT5: TextureFlags
-    SRGB: TextureFlags
-    NORMAL: TextureFlags
-    NOMIP: TextureFlags
-    NOLOD: TextureFlags
-    MINMIP: TextureFlags
-    PROCEDURAL: TextureFlags
-    ONEBITALPHA: TextureFlags
-    EIGHTBITALPHA: TextureFlags
-    ENVMAP: TextureFlags
-    RENDERTARGET: TextureFlags
-    DEPTHRENDERTARGET: TextureFlags
-    NODEBUGOVERRIDE: TextureFlags
-    SINGLECOPY: TextureFlags
-    NODEPTHBUFFER: TextureFlags
-    CLAMPU: TextureFlags
-    VERTEXTEXTURE: TextureFlags
-    SSBUMP: TextureFlags
-    BORDER: TextureFlags
+    POINTSAMPLE = 1
+    TRILINEAR = 2
+    CLAMPS = 4
+    CLAMPT = 8
+    ANISOTROPIC = 16
+    HINT_DXT5 = 32
+    SRGB = 64
+    NORMAL = 128
+    NOMIP = 256
+    NOLOD = 512
+    MINMIP = 1024
+    PROCEDURAL = 2048
+    ONEBITALPHA = 4096
+    EIGHTBITALPHA = 8192
+    ENVMAP = 16384
+    RENDERTARGET = 32768
+    DEPTHRENDERTARGET = 65536
+    NODEBUGOVERRIDE = 131072
+    SINGLECOPY = 262144
+    NODEPTHBUFFER = 8388608
+    CLAMPU = 33554432
+    VERTEXTEXTURE = 67108864
+    SSBUMP = 134217728
+    BORDER = 536870912
 
+@final
 class VTFFile:
     bump_scale: Any
     face_count: Any
@@ -107,12 +108,6 @@ class VTFFile:
     height: Any
     mipmap_count: Any
     width: Any
-
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
 
     def compute_reflectivity(self: Any) -> Any:
         """

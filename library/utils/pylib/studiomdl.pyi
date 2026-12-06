@@ -6,6 +6,7 @@ from typing import Any, NamedTuple, final
 import collections.abc as _abc
 import os
 from collections.abc import Buffer, Iterable, Mapping
+from numpy.typing import NDArray
 
 # `Sequence` below is the animation sequence class; abstract sequences use _abc.Sequence.
 StrPath = str | os.PathLike[str]
@@ -641,6 +642,74 @@ class CompileError(StudioMdlError):
     """
     The compile failed; object and messages describe it.
     """
+@final
+class CompiledPreview:
+    """
+    Read a compiled model and its VVD/VTX companions.
+    """
+    @property
+    def bind_pose(self) -> NDArray: ...
+
+    @property
+    def bodyparts(self) -> tuple[tuple[str, tuple[str, ...]], ...]: ...
+
+    @property
+    def bone_names(self) -> tuple[str, ...]: ...
+
+    @property
+    def bone_parents(self) -> tuple[int, ...]: ...
+
+    @property
+    def controllers(self) -> tuple[tuple[str, float, float], ...]: ...
+
+    @property
+    def indices(self) -> NDArray: ...
+
+    @property
+    def material_paths(self) -> tuple[str, ...]: ...
+
+    @property
+    def material_slots(self) -> tuple[int, ...]: ...
+
+    @property
+    def materials(self) -> tuple[str, ...]: ...
+
+    @property
+    def normals(self) -> NDArray: ...
+
+    @property
+    def positions(self) -> NDArray: ...
+
+    @property
+    def range_eyeballs(self) -> tuple[int, ...]: ...
+
+    @property
+    def ranges(self) -> tuple[tuple[int, int, int, int, int], ...]: ...
+
+    @property
+    def skinned(self) -> bool: ...
+
+    @property
+    def skins(self) -> tuple[tuple[int, ...], ...]: ...
+
+    @property
+    def uvs(self) -> NDArray: ...
+
+    def __new__(cls, path: StrPath) -> CompiledPreview:
+        ...
+
+    def deform(self, bone_to_model: NDArray | None = None, controllers: NDArray | None = None, material_vertices: bool = False) -> tuple[NDArray, NDArray] | tuple[NDArray, NDArray, NDArray, NDArray]:
+        """
+        Return model-space positions and normals after applying compiled flexes and skinning.
+        """
+        ...
+
+    def eyes(self, bone_to_model: NDArray | None = None, target: NDArray | None = None) -> NDArray:
+        """
+        Return (eyeballs, 4, 4) eye shader rows (origin, up, iris U, iris V) in model space, looking at target (shape (1, 3)) or along each eyeball's rest forward.
+        """
+        ...
+
 class Contents(IntFlag):
     """
     Support for integer-based Flags
@@ -1267,12 +1336,6 @@ class Mesh:
         """
         ...
 
-    def add_flex_controller(self, name: str, group: str = 'default', min: float = 0.0, max: float = 1.0) -> FlexController:
-        """
-        `flexcontroller <group> range <min> <max> <name>` in this mesh's `$model` block: a controller of the model like Model.add_flex_controller (names shared with it), made with the mesh, before its combination controls bind theirs: an eyelid control finds eyes_updown only if it exists by then.
-        """
-        ...
-
     def add_eyelid(self, name: str, kind: EyelidKind) -> Eyelid:
         """
         `eyelid`: kind is an EyelidKind. Set the three states with Eyelid.set_state. Returns the Eyelid.
@@ -1282,6 +1345,12 @@ class Mesh:
     def add_flex(self, name: str, shape: Shape | str | int | None) -> FlexKey:
         """
         `flex <name> frame <shape>`: a flex from a shape (Shape, name, index, or None for the base shape). Consecutive calls with the same name make one multi-position flex. Returns the FlexKey; its position / decay / split properties set the matching options.
+        """
+        ...
+
+    def add_flex_controller(self, name: str, group: str = 'default', min: float = 0.0, max: float = 1.0) -> FlexController:
+        """
+        `flexcontroller <group> range <min> <max> <name>` in this mesh's `$model` block: a controller of the model like Model.add_flex_controller (names shared with it), made with the mesh, before its combination controls bind theirs: an eyelid control finds eyes_updown only if it exists by then.
         """
         ...
 
@@ -1769,6 +1838,172 @@ class NotFoundError(StudioMdlError, KeyError):
     """
     A name lookup found nothing.
     """
+@final
+class OffscreenFrame:
+    """
+    A frame requested from OffscreenViewer.request_frame(), read back asynchronously.
+    """
+    def ready(self) -> bool:
+        """
+        Whether the pixels have arrived (result() would not block).
+        """
+        ...
+
+    def result(self, timeout: float | None = None) -> tuple[NDArray, NDArray | None]:
+        """
+        (rgba uint8 (height, width, 4) display-encoded, depth float32 (height, width) 0..1 or None), rows bottom first. Blocks until ready, or raises TimeoutError after timeout seconds.
+        """
+        ...
+
+@final
+class OffscreenViewer:
+    """
+    HLMV rendering offscreen on its own OpenGL context and thread; shader_dir is an SFM install, game or platform/shaders/fxc directory (needed for MDLs).
+    """
+    @property
+    def renderer(self) -> str: ...
+
+    def __new__(cls, width: int = 512, height: int = 512, shader_dir: StrPath | None = None) -> OffscreenViewer:
+        ...
+
+    def advance(self, seconds: float) -> None:
+        """
+        Advance the animation clock (sequence, jiggle bones).
+        """
+        ...
+
+    def jiggles(self) -> dict[int, dict[str, int | float]]:
+        """
+        Current jiggle rules by bone index, with angles in radians and flags as a bitmask.
+        """
+        ...
+
+    def load_mesh(self, positions: NDArray, normals: NDArray, indices: NDArray, uvs: NDArray | None = None, *, tangents: NDArray | None = None, materials: StrSequence | None = None, material_paths: StrSequence | None = None, parts: NDArray | None = None, game_dir: StrPath | None = None, name: str = 'mesh') -> None:
+        """
+        Show a mesh as if loaded from models/<name>.mdl in game_dir: (N, 3) positions and normals, (M, 3) triangle indices, optional (N, 2) uvs and (N, 4) tangents (derived from uvs when omitted). parts: (first_triangle, triangle_count, material) rows; materials resolve like MDL textures under the material_paths ($cdmaterials) and are edited like an MDL's. Without materials it draws lit gray.
+        """
+        ...
+
+    def load_model(self, path: StrPath) -> dict[str, object]:
+        """
+        Show a compiled MDL (needs shader_dir). Returns bones, sequences, materials, bodyparts, controllers [(name, min, max)] and skinned.
+        """
+        ...
+
+    def materials(self) -> list[dict[str, object]]:
+        """
+        Every model material: name, vmt, shader, params (VMT values), edits, error and ignored parameters.
+        """
+        ...
+
+    def render(self, depth: bool = False) -> tuple[NDArray, NDArray | None]:
+        """
+        Render and wait for the pixels: request_frame(depth).result().
+        """
+        ...
+
+    def request_frame(self, depth: bool = False) -> OffscreenFrame:
+        """
+        Render with the current state and start an asynchronous readback.
+        """
+        ...
+
+    def resize(self, width: int, height: int) -> None:
+        """
+        Frame size in pixels.
+        """
+        ...
+
+    def save_material(self, index: int) -> None:
+        """
+        Write a material's edits into its VMT file, keeping its layout; an inline VMT replaces or creates the file.
+        """
+        ...
+
+    def set_background(self, color: Vec3) -> None:
+        """
+        Display RGB 0..1.
+        """
+        ...
+
+    def set_bodygroup(self, bodypart: int, model: int) -> None:
+        """
+        Submodel shown for a body part.
+        """
+        ...
+
+    def set_eye_look(self, enabled: bool) -> None:
+        """
+        Eyes aim at the camera.
+        """
+        ...
+
+    def set_flex(self, controllers: NDArray) -> None:
+        """
+        One value per flex controller, in controller units.
+        """
+        ...
+
+    def set_jiggle(self, bone: int, params: dict[str, int | float] | None) -> None:
+        """
+        Update the supplied fields of an existing rule in memory; None restores its load-time values.
+        """
+        ...
+
+    def set_light(self, direction: Vec3, color: Vec3, ambient: Vec3) -> None:
+        """
+        One directional light (direction of travel, model space) and uniform ambient, linear RGB.
+        """
+        ...
+
+    def set_lights(self, lights: Iterable[tuple[str, Vec3, Vec3, float]], ambient: Vec3) -> None:
+        """
+        Replace zero to four unshadowed lights plus ambient. Each light is (kind, vector, RGB, quadratic): 'point' uses a model-space position and 1/(1+quadratic*d*d) falloff; 'directional' uses the direction of travel and ignores falloff. RGB and ambient are linear.
+        """
+        ...
+
+    def set_material_params(self, index: int, edits: dict[str, str | None]) -> dict[str, object]:
+        """
+        Replace a material's VMT parameter edits (None removes a parameter) and rebuild it; returns its state.
+        """
+        ...
+
+    def set_material_vmt(self, index: int, vmt_text: str | None) -> dict[str, object]:
+        """
+        Give a material inline VMT text instead of its file (None or '' restores the file) and rebuild it.
+        """
+        ...
+
+    def set_orbit_camera(self, yaw: float, pitch: float, zoom: float = 1.0, pan: Vec3 | None = None) -> None:
+        """
+        HLMV's orbit camera around the model (radians, pan in model units); replaces set_view_projection.
+        """
+        ...
+
+    def set_pose(self, bone_to_model: NDArray | None = None, *, jiggle: bool = False) -> None:
+        """
+        Bone-to-model matrices (bones, 3, 4); None plays the sequence. Jiggle runs in model space on top of the supplied pose and steps with advance().
+        """
+        ...
+
+    def set_sequence(self, index: int) -> None:
+        """
+        Play a sequence.
+        """
+        ...
+
+    def set_skin(self, skin: int) -> None:
+        """
+        Skin family.
+        """
+        ...
+
+    def set_view_projection(self, view: NDArray, projection: NDArray) -> None:
+        """
+        Row-major 4x4 OpenGL view (model to eye) and projection matrices in model units, e.g. Blender's view_matrix @ model and window_matrix.
+        """
+        ...
+
 class OutOfRangeError(StudioMdlError, IndexError):
     """
     An id or index not valid for this model or geometry.
@@ -2085,6 +2320,24 @@ def compile_qc(qc_path: StrPath, *, game_dir: StrPath | None = None, files: Mapp
     Compile a QC or .mpp file and return a Result with the files in memory.
     
     qc_path: the QC file; its directory is the base of relative paths. game_dir: game directory with gameinfo.txt (None: no game directory). files: dict of path to bytes or str read instead of the disk (paths absolute, or relative to the QC directory). write_to_game_dir: also write the outputs under game_dir. The other keywords are studiomdl's command line options (None: studiomdl's default); fit_weights is a bool or a (fitting_poses, test_poses) pair, flex_optimize a FlexOptimize. arguments: extra command line tokens ("-maxwarnings", "10"). Runs without the GIL. Raises QcError (file and line of the error, compiler messages) when the compile fails.
+    """
+    ...
+
+def load_preview_material_shader(shader_dir: StrPath, combo: tuple[str, int, int, str, int, int, bool]) -> tuple[str, str, tuple[str, ...], tuple[tuple[int, str, str], ...], tuple[str, ...]]:
+    """
+    Return shader bodies, varying names, samplers and light uniform names for Blender.
+    """
+    ...
+
+def load_preview_shader(shader_dir: StrPath, half_lambert: bool = False) -> tuple[str, str]:
+    """
+    Return Blender vertex and fragment shader bodies for opaque SFM VertexLitGeneric.
+    """
+    ...
+
+def plan_preview_material(shader: str, params: dict[str, str], base_alpha: bool, light_count: int) -> dict[str, object]:
+    """
+    Resolve a Source VMT into SFM shader combos, GPU resources, and render state.
     """
     ...
 

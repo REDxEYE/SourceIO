@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 """
 SourceIO compression module
 """
+@final
 class LZ4ChainDecoder:
     """
     Chain decoder for dependent LZ4 blocks with a rolling 64 KiB dictionary.
@@ -13,7 +14,7 @@ class LZ4ChainDecoder:
     block_size: Any
     extra_blocks: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
         """
         Initialize self.  See help(type(self)) for accurate signature.
         """
@@ -26,6 +27,7 @@ class LZ4ChainDecoder:
         """
         ...
 
+@final
 class LZ4ChainEncoder:
     """
     Chain encoder for raw LZ4 blocks with a dependent-block dictionary; output is
@@ -35,7 +37,7 @@ class LZ4ChainEncoder:
     block_size: Any
     extra_blocks: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
         """
         Initialize self.  See help(type(self)) for accurate signature.
         """

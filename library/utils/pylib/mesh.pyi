@@ -1,21 +1,17 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, final
 
 """
 SourceIO mesh module
 """
+@final
 class SMDBoneDef:
     bone: Any
     pos: Any
     rot: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
-
+@final
 class SMDModel:
     """
     Parse an SMD/VTA text file. Raises ValueError on malformed input.
@@ -30,54 +26,28 @@ class SMDModel:
     version: Any
     vertex_animation: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
-
+@final
 class SMDNode:
     id: Any
     name: Any
     parent: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
-
+@final
 class SMDSkeleton:
     frame_count: Any
     frames: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
-
+@final
 class SMDTriangle:
     material: Any
     vertices: Any
 
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
-
+@final
 class SMDVertex:
     normal: Any
     pos: Any
     uv: Any
     weights: Any
-
-    def __init__(self: Any, *args: Any, **kwargs: Any) -> Any:
-        """
-        Initialize self.  See help(type(self)) for accurate signature.
-        """
-        ...
 
 def decode_index_buffer(input_data: Any, index_size: Any, index_count: Any) -> Any:
     """
