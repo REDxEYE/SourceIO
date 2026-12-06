@@ -57,8 +57,16 @@ def controller_values(controllers, properties, shape_values):
 
 
 def _rigid(matrix, scale):
+    """A Blender matrix without its scale, translated in Source units."""
     result = np.array(matrix.to_quaternion().to_matrix().to_4x4(), dtype=np.float64)
     result[:3, 3] = np.array(matrix.translation) * scale
+    return result
+
+
+def _scaled(matrix, scale):
+    """A Blender matrix with its rotation and scale, translated in Source units: posed bone scale reaches HLMV."""
+    result = np.array(matrix, dtype=np.float64)
+    result[:3, 3] *= scale
     return result
 
 
@@ -124,7 +132,7 @@ class _Preview:
                 pose.append(None)
                 continue
             rest.append(_rigid(self.rig_world @ bone.matrix_local, self.scale))
-            pose.append(_rigid(world @ pose_bone.matrix, self.scale))
+            pose.append(_scaled(world @ pose_bone.matrix, self.scale))
         mapped = next((index for index, matrix in enumerate(rest) if matrix is not None), None)
         if mapped is None:
             return None, np.eye(4)
@@ -324,6 +332,7 @@ def _draw_hlmv(preview, region_3d):
 # HLMV material editor: the 3D view sidebar edits the VMT parameters of the first preview's materials live
 _syncing = False
 _material_state = {}
+_material_error = ''
 _material_items = []
 
 
@@ -341,25 +350,27 @@ def _material_enum(self, context):
 
 
 def _show_state(wm, state):
-    """Mirror a material state into the sidebar's parameter rows."""
+    """Mirror a material slot into the sidebar's parameter rows: its bound Material's top level parameters."""
     global _syncing
     _material_state.clear()
     _material_state.update(state)
     _syncing = True
     try:
         wm.sourceio_hlmv_params.clear()
-        # params are the VMT's values; edits override them and None removes one
-        params = dict(state['params'])
-        for key, value in state['edits'].items():
-            if value is None:
-                params.pop(key, None)
-            else:
-                params[key] = value
-        for key, value in sorted(params.items()):
+        for key, value in sorted(state['material'].items()):
+            if isinstance(value, dict):
+                continue  # nested blocks (Proxies, >=DX90) round-trip but aren't edited here
             item = wm.sourceio_hlmv_params.add()
-            item.key, item.value = key, str(value)
+            item.key = key
+            item.value = value.name if hasattr(value, 'kind') else _vmt_value(value)
     finally:
         _syncing = False
+
+
+def _vmt_value(value) -> str:
+    if isinstance(value, (list, tuple)):
+        return '[' + ' '.join(f'{item:g}' for item in value) + ']'
+    return str(value)
 
 
 def _material_index(wm):
@@ -401,8 +412,9 @@ def sync_graph(preview, output) -> bool:
     changed = False
     for index, state in enumerate(preview.viewer.materials()):
         text = texts.get(state['name'].replace('\\', '/').rsplit('/', 1)[-1].casefold())
-        if text is not None and text != preview.graph_vmts.get(index, state['vmt_text']):
-            preview.viewer.set_material_vmt(index, text)
+        if text is not None and text != preview.graph_vmts.get(index):
+            preview.viewer.set_material(index, builtin_studiomdl().Material.from_vmt(
+                text, name=state['name'], path=state['vmt'] or None))
             preview.graph_vmts[index] = text
             changed = True
     if changed:
@@ -446,20 +458,39 @@ def poll_graph():
     return _GRAPH_POLL if _hlmv_preview() is not None else None
 
 
-def apply_material_edits(wm, edits):
-    """Replace the edits of the selected material of the HLMV preview (None removes a parameter)."""
+def edit_material(wm, params):
+    """Change parameters of the selected HLMV material in place (None removes one); the next frame shows them."""
+    global _material_error
     preview = _hlmv_preview()
     index = _material_index(wm)
     if preview is None or index < 0:
         return
-    _show_state(wm, preview.viewer.set_material_params(index, edits))
+    try:
+        preview.viewer.material(index).update(params)
+        _material_error = ''
+    except (ValueError, TypeError) as exc:
+        _material_error = str(exc)
+    _sync_material(wm)
+    preview.revision += 1
+    _redraw()
+
+
+def reset_material(wm):
+    """Give the selected material back its VMT file; the export graph's version returns on the next sync."""
+    preview = _hlmv_preview()
+    index = _material_index(wm)
+    if preview is None or index < 0:
+        return
+    preview.viewer.set_material(index, None)
+    preview.graph_vmts.pop(index, None)
+    _sync_material(wm)
     preview.revision += 1
     _redraw()
 
 
 def _param_changed(item, context):
     if not _syncing:
-        apply_material_edits(context.window_manager, {**_material_state.get('edits', {}), item.key: item.value})
+        edit_material(context.window_manager, {item.key: item.value})
 
 
 class SourceIOHLMVParam(bpy.types.PropertyGroup):
@@ -477,23 +508,21 @@ class SOURCEIO_OT_hlmv_material_edit(bpy.types.Operator):
 
     def execute(self, context):
         wm = context.window_manager
-        edits = dict(_material_state.get('edits', {}))
         if self.action == 'ADD':
             key = wm.sourceio_hlmv_new_key.strip()
             if not key:
                 self.report({'WARNING'}, 'Enter a parameter name')
                 return {'CANCELLED'}
-            edits[key] = wm.sourceio_hlmv_new_value
+            edit_material(wm, {key: wm.sourceio_hlmv_new_value})
         elif self.action == 'REMOVE':
-            edits[self.key] = None
+            edit_material(wm, {self.key: None})
         else:
-            edits = {}
-        apply_material_edits(wm, edits)
+            reset_material(wm)
         return {'FINISHED'}
 
 
 class SOURCEIO_OT_hlmv_material_save(bpy.types.Operator):
-    """Write the edits of the selected HLMV material into its VMT file"""
+    """Write the selected HLMV material into its VMT file"""
     bl_idname = 'sourceio.hlmv_material_save'
     bl_label = 'Save VMT'
     bl_options = {'INTERNAL'}
@@ -506,13 +535,16 @@ class SOURCEIO_OT_hlmv_material_save(bpy.types.Operator):
         index = _material_index(context.window_manager)
         if preview is None or index < 0:
             return {'CANCELLED'}
+        material = preview.viewer.material(index)
+        if material.path is None:
+            self.report({'ERROR'}, f'{material.name} has no VMT file')
+            return {'CANCELLED'}
         try:
-            preview.viewer.save_material(index)
+            material.save()
         except (OSError, RuntimeError, ValueError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        _sync_material(context.window_manager)
-        self.report({'INFO'}, f'Saved {_material_state.get("vmt")}')
+        self.report({'INFO'}, f'Saved {material.path}')
         return {'FINISHED'}
 
 
@@ -534,14 +566,14 @@ class SOURCEIO_PT_hlmv_materials(bpy.types.Panel):
         if not state:
             return
         layout.label(text=f'{state.get("shader", "")}: {state.get("vmt", "")}')
-        if state.get('error'):
-            layout.label(text=state['error'], icon='ERROR')
+        for error in (_material_error, state.get('error')):
+            if error:
+                layout.label(text=error, icon='ERROR')
         if state.get('ignored'):
             layout.label(text='Ignored: ' + ', '.join(state['ignored']), icon='INFO')
-        edits = state.get('edits', {})
         for item in wm.sourceio_hlmv_params:
             row = layout.row(align=True)
-            row.label(text=item.key, icon='MODIFIER_ON' if item.key in edits else 'BLANK1')
+            row.label(text=item.key)
             row.prop(item, 'value', text='')
             remove = row.operator(SOURCEIO_OT_hlmv_material_edit.bl_idname, text='', icon='X')
             remove.action, remove.key = 'REMOVE', item.key

@@ -778,6 +778,7 @@ class ExportGraphTests(unittest.TestCase):
         arm_index = session.bone_names.index('Arm')
         rig.pose.bones['Arm'].rotation_mode = 'XYZ'
         rig.pose.bones['Arm'].rotation_euler = (radians(40), 0, radians(25))
+        rig.pose.bones['Arm'].scale = (1.5, .5, 2)  # posed scale must reach the preview too
         rig.pose.bones['Root'].location = (0.5, 0, 0)
         rig.location = (-3, 1, 2)
         depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -873,19 +874,22 @@ class ExportGraphTests(unittest.TestCase):
         wm = bpy.context.window_manager
         self.assertEqual(wm.sourceio_hlmv_material, '0')
         before = rgba[covered][:, :3].mean(axis=0)
-        compiled_preview.apply_material_edits(wm, {'$color': '[1 0 0]'})
-        self.assertEqual(compiled_preview._material_state['edits'], {'$color': '[1 0 0]'})
+        compiled_preview.edit_material(wm, {'$color': '[1 0 0]'})
+        self.assertEqual(preview.viewer.material(0)['$color'], '[1 0 0]')
         self.assertIn('$color', [item.key for item in wm.sourceio_hlmv_params])
         rgba, depth = frame()
         after = rgba[depth < 1][:, :3].mean(axis=0)
         self.assertGreater(after[0], 100)
         self.assertLess(after[1], before[1] / 4)
         # Graph edits reach HLMV without recompiling
-        compiled_preview.apply_material_edits(wm, {})
+        compiled_preview.reset_material(wm)
+        self.assertNotIn('$color', preview.viewer.material(0))
         vmt.color = (0, 1, 0)
         compiled_preview.poll_graph()  # the timer, which background Blender doesn't run
-        self.assertIn('$color2', preview.viewer.materials()[0]['vmt_text'])
+        self.assertIn('$color2', preview.viewer.material(0))
         self.assertIn('$color2', [item.key for item in wm.sourceio_hlmv_params])
+        bpy.ops.sourceio.hlmv_material_save('EXEC_DEFAULT')
+        self.assertIn('$color2', Path(preview.viewer.material(0).path).read_text())
         rgba, depth = frame()
         green = rgba[depth < 1][:, :3].mean(axis=0)
         self.assertGreater(green[1], 100)

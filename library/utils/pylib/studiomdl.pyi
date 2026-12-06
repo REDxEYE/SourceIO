@@ -7,6 +7,7 @@ import collections.abc as _abc
 import os
 from collections.abc import Buffer, Iterable, Mapping
 from numpy.typing import NDArray
+from pylib.vtf import ImageFormat
 
 # `Sequence` below is the animation sequence class; abstract sequences use _abc.Sequence.
 StrPath = str | os.PathLike[str]
@@ -1281,6 +1282,97 @@ class Lod:
         ...
 
 @final
+class Material:
+    """
+    A VMT as an editable parameter table (case-insensitive keys, nested blocks as dicts). Edits re-render in every viewer the material is bound to.
+    """
+    name: str
+    shader: str
+
+    @property
+    def path(self) -> str | None: ...
+
+    @property
+    def revision(self) -> int: ...
+
+    def __new__(cls, shader: str = 'VertexLitGeneric', params: Mapping[str, str | int | float | _abc.Sequence[float] | Texture | Mapping[str, object]] | None = None, *, name: str = '') -> Material:
+        ...
+
+    def copy(self) -> Material:
+        """
+        Independent table sharing the same Texture objects.
+        """
+        ...
+
+    def items(self) -> list[tuple[str, str | int | float | _abc.Sequence[float] | Texture | Mapping[str, object]]]:
+        """
+        The VMT's own entries in order; nested blocks are dicts.
+        """
+        ...
+
+    def save(self, path: StrPath | None = None, *, textures_dir: StrPath | None = None, game_dir: StrPath | None = None) -> None:
+        """
+        Atomically write to_vmt() to path (default: the material's path). textures_dir: in-memory textures are also written there as VTFs (named <material name>_<param> unless named) and referenced relative to <game_dir>/materials (game_dir defaults to the materials folder textures_dir is in).
+        """
+        ...
+
+    def textures(self) -> dict[str, Texture]:
+        """
+        Texture-valued parameters as Texture objects; texture names given as strings become Texture.from_game.
+        """
+        ...
+
+    def to_vmt(self) -> str:
+        """
+        VMT text: a file-backed material's original text patched in place, else canonical formatting. Textures are written by name; an unnamed in-memory texture raises ValueError.
+        """
+        ...
+
+    def update(self, params: Mapping[str, str | int | float | _abc.Sequence[float] | Texture | Mapping[str, object] | None]) -> None:
+        """
+        Set several parameters (None deletes) with one revision bump.
+        """
+        ...
+
+    def __getitem__(self, key: str) -> str | int | float | _abc.Sequence[float] | Texture | Mapping[str, object]:
+        """
+        Return self[key].
+        """
+        ...
+
+    def __setitem__(self, key: str, value: str | int | float | _abc.Sequence[float] | Texture | Mapping[str, object] | None) -> None:
+        """
+        Set self[key] to value.
+        """
+        ...
+
+    def __delitem__(self, key: str) -> None:
+        """
+        Delete self[key].
+        """
+        ...
+
+    def __contains__(self, key: object) -> bool:
+        """
+        Return bool(key in self).
+        """
+        ...
+
+    @staticmethod
+    def from_file(path: StrPath) -> Material:
+        """
+        from_vmt(read(path), path=path), named by its path under materials/.
+        """
+        ...
+
+    @staticmethod
+    def from_vmt(text: str, *, name: str = '', path: StrPath | None = None) -> Material:
+        """
+        Parse VMT text. `patch` includes are kept as written and resolved by the viewer that binds the material.
+        """
+        ...
+
+@final
 class Mesh:
     """
     A mesh: one choice of a body group, with its Geometry (from Model.create_mesh / BodyGroup.create_mesh / find_mesh). Also carries the flex options of the $model block (eyeballs, flexes, eyelids, combination operator).
@@ -1878,9 +1970,9 @@ class OffscreenViewer:
         """
         ...
 
-    def load_mesh(self, positions: NDArray, normals: NDArray, indices: NDArray, uvs: NDArray | None = None, *, tangents: NDArray | None = None, materials: StrSequence | None = None, material_paths: StrSequence | None = None, parts: NDArray | None = None, game_dir: StrPath | None = None, name: str = 'mesh') -> None:
+    def load_mesh(self, positions: NDArray, normals: NDArray, indices: NDArray, uvs: NDArray | None = None, *, tangents: NDArray | None = None, materials: _abc.Sequence[str | Material] | None = None, material_paths: StrSequence | None = None, parts: NDArray | None = None, game_dir: StrPath | None = None, name: str = 'mesh') -> None:
         """
-        Show a mesh as if loaded from models/<name>.mdl in game_dir: (N, 3) positions and normals, (M, 3) triangle indices, optional (N, 2) uvs and (N, 4) tangents (derived from uvs when omitted). parts: (first_triangle, triangle_count, material) rows; materials resolve like MDL textures under the material_paths ($cdmaterials) and are edited like an MDL's. Without materials it draws lit gray.
+        Show a mesh as if loaded from models/<name>.mdl in game_dir: (N, 3) positions and normals, (M, 3) triangle indices, optional (N, 2) uvs and (N, 4) tangents (derived from uvs when omitted). parts: (first_triangle, triangle_count, material) rows; strings resolve like MDL textures under material_paths ($cdmaterials), while Material objects bind directly. Without materials it draws lit gray.
         """
         ...
 
@@ -1890,9 +1982,15 @@ class OffscreenViewer:
         """
         ...
 
+    def material(self, slot: int | str) -> Material:
+        """
+        Return the live Material bound to this slot.
+        """
+        ...
+
     def materials(self) -> list[dict[str, object]]:
         """
-        Every model material: name, vmt, shader, params (VMT values), edits, error and ignored parameters.
+        Every model material: slot metadata, last build error, ignored parameters and bound Material.
         """
         ...
 
@@ -1911,12 +2009,6 @@ class OffscreenViewer:
     def resize(self, width: int, height: int) -> None:
         """
         Frame size in pixels.
-        """
-        ...
-
-    def save_material(self, index: int) -> None:
-        """
-        Write a material's edits into its VMT file, keeping its layout; an inline VMT replaces or creates the file.
         """
         ...
 
@@ -1962,15 +2054,9 @@ class OffscreenViewer:
         """
         ...
 
-    def set_material_params(self, index: int, edits: dict[str, str | None]) -> dict[str, object]:
+    def set_material(self, slot: int | str, material: Material | None) -> dict[str, object]:
         """
-        Replace a material's VMT parameter edits (None removes a parameter) and rebuild it; returns its state.
-        """
-        ...
-
-    def set_material_vmt(self, index: int, vmt_text: str | None) -> dict[str, object]:
-        """
-        Give a material inline VMT text instead of its file (None or '' restores the file) and rebuild it.
+        Bind a live Material, or pass None to restore the original VMT. Returns the build report.
         """
         ...
 
@@ -2284,6 +2370,77 @@ class StudioMdlIOError(StudioMdlError, OSError):
     """
     A file could not be written.
     """
+@final
+class Texture:
+    """
+    A texture source; the object is the identity, the content may change. Viewers upload it per OpenGL context, keyed by (texture, revision).
+    """
+    name: str
+
+    @property
+    def height(self) -> int | None: ...
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def revision(self) -> int: ...
+
+    @property
+    def width(self) -> int | None: ...
+
+    def reload(self) -> None:
+        """
+        Read a 'file' texture again, or resolve a 'game' texture again.
+        """
+        ...
+
+    def save(self, path: StrPath, *, format: ImageFormat | int | None = None, mipmaps: bool = True) -> None:
+        """
+        Write to_vtf_bytes() to a file atomically (temporary file, then rename).
+        """
+        ...
+
+    def to_vtf_bytes(self, *, format: ImageFormat | int | None = None, mipmaps: bool = True) -> bytes:
+        """
+        The VTF file contents. As is by default (no copy of the stored data); another ImageFormat or mipmaps=False (drop the mip levels) encodes every frame, face or slice again. ValueError when the layout can't be encoded (frames together with faces; mipmaps of a volume texture); a legacy sphere map face is dropped.
+        """
+        ...
+
+    def update(self, pixels: NDArray) -> None:
+        """
+        Replace the content of a 'pixels' or 'vtf' texture (the size may change) with the options it was made with; bound viewers upload it again.
+        """
+        ...
+
+    @staticmethod
+    def from_file(path: StrPath) -> Texture:
+        """
+        A VTF file, read when the texture is first bound and again by reload(). The name is taken from the path below a materials folder ("<game>/materials/models/x/body.vtf" -> "models/x/body"), else empty.
+        """
+        ...
+
+    @staticmethod
+    def from_game(name: str) -> Texture:
+        """
+        A game texture ("models/x/body": no materials/ prefix, no .vtf) resolved through the game filesystem of the viewer that binds it; the same object may resolve differently per viewer.
+        """
+        ...
+
+    @staticmethod
+    def from_pixels(pixels: NDArray, *, name: str = '', srgb: bool = True, normal: bool = False, clamp_s: bool = False, clamp_t: bool = False, mipmaps: bool = True) -> Texture:
+        """
+        A texture from (H, W, 4) uint8 or float32 pixels, top row first; (6, H, W, 4) with square faces is a cube map in VTF face order (+X, -X, +Y, -Y, +Z, -Z). Floats are 0..1 values in the declared color space (srgb or linear), clamped and quantized to 8 bits. The image is encoded once, as VTF RGBA8888 with the srgb/normal/clamp flags, at exactly its size (not rounded to a power of two, which only the game needs; up to 65535).
+        """
+        ...
+
+    @staticmethod
+    def from_vtf_bytes(data: Buffer, *, name: str = '') -> Texture:
+        """
+        A texture from VTF file contents (ValueError when they are not a valid VTF).
+        """
+        ...
+
 class UpAxis(IntEnum):
     """
     Enum where members are also (and must be) ints
