@@ -1,6 +1,7 @@
 import bpy
 import numpy as np
 
+from SourceIO.blender_bindings.source1.model_export.material_assets import bake_procedural
 from SourceIO.blender_bindings.ui.export_nodes.build_graph import (
     GraphResolver)
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
@@ -35,7 +36,7 @@ class SourceIO_OP_EvaluatePreview(bpy.types.Operator):
                     if not socket.is_linked:
                         continue
                     inputs[socket.name] = resolver.pixels_for(resolver(socket))
-                node.process(inputs)
+                node.process(bake_procedural(inputs))
         except (ValueError, OSError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}

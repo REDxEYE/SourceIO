@@ -88,6 +88,22 @@ class SourceIOTextureChannelSocket(NodeSocket):
         return 0.5, 0.5, 0.5, 1.0
 
 
+class SourceIOFactorSocket(NodeSocket):
+    """A number from 0 to 1 typed on the node (custom node sockets get no slider range from NodeSocketFloatFactor)."""
+    bl_idname = 'SourceIOFactorSocket'
+    bl_label = 'Factor socket'
+    default_value: bpy.props.FloatProperty(name='Value', default=0.0, min=0.0, max=1.0, subtype='FACTOR')
+
+    def draw(self, context, layout, node, text):
+        if self.is_output or self.is_linked:
+            layout.label(text=text)
+        else:
+            layout.prop(self, 'default_value', text=text, slider=True)
+
+    def draw_color(self, context, node):
+        return 0.63, 0.63, 0.63, 1.0
+
+
 class SourceIOTextureVtfSocket(NodeSocket):
     bl_idname = 'SourceIOTextureVtfSocket'
     bl_label = 'VTF Texture socket'

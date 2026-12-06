@@ -1702,6 +1702,85 @@ class ExportGraphTests(unittest.TestCase):
             ((5 * first + second) / 6, (first + second) / 2,
              (first + 5 * second) / 6), axis=1), atol=1e-7)
 
+    def vtf_size(self, texture_output):
+        """(width, height) of the VTF a VTF Output node encodes from ``texture_output``."""
+        vtf = self.tree.nodes.new('SourceIOVTFOutputNode')
+        vtf.generate_mipmaps = False
+        self.tree.links.new(texture_output, vtf.inputs['Texture'])
+        data = GraphResolver()(vtf.outputs['VTF']).artifact.data
+        return int.from_bytes(data[16:18], 'little'), int.from_bytes(data[18:20], 'little')
+
+    def test_solid_color_takes_the_size_it_meets_or_8x8_into_vtf(self):
+        solid = self.tree.nodes.new('SourceIOSolidColorNode')
+        solid.color = (1.0, 0.5, 0.25, 1.0)
+        self.assertEqual(self.vtf_size(solid.outputs['texture']), (8, 8))
+        source = self.image_source('solid_meets', np.zeros((3, 2, 4), np.float32))
+        mix = self.tree.nodes.new('SourceIOTextureMixNode')
+        self.tree.links.new(solid.outputs['texture'], mix.inputs['A'])
+        self.tree.links.new(source.outputs['Texture'], mix.inputs['B'])
+        mix.inputs['Factor'].default_value = 0.0
+        np.testing.assert_allclose(GraphResolver()(mix.outputs['texture']),
+                                   np.tile(np.float32((1.0, 0.5, 0.25, 1.0)), (3, 2, 1)))
+        resize = self.resize_node(5, 7)
+        self.tree.links.new(solid.outputs['texture'], resize.inputs['texture'])
+        self.assertEqual(GraphResolver()(resize.outputs['texture']).shape, (7, 5, 4))
+
+    def test_color_ramp_samples_texel_centres_at_its_size_or_the_size_it_meets(self):
+        ramp = self.tree.nodes.new('SourceIOColorRampNode')
+        ramp.texture_width, ramp.texture_height = 4, 2
+        self.assertEqual(self.vtf_size(ramp.outputs['texture']), (4, 2))
+        resolved = GraphResolver()(ramp.outputs['texture'])
+        pixels = resolved.bake()
+        np.testing.assert_allclose(pixels[..., 0], [[.125, .375, .625, .875]] * 2, atol=1e-6)
+        np.testing.assert_allclose(pixels[..., 3], 1.0)
+        ramp.scale, ramp.color_space = 0.5, 'SRGB'
+        from SourceIO.library.utils.math_utilities import linear_to_srgb
+        np.testing.assert_allclose(resolved.bake((2, 1))[0, :, 0],
+                                   linear_to_srgb(np.float32([.125, .375]), 1), atol=1e-5)
+        # Meeting a 3-wide image it renders 3 wide, not resampled from 4
+        ramp.scale, ramp.color_space = 1.0, 'LINEAR'
+        source = self.image_source('ramp_meets', np.zeros((1, 3, 4), np.float32))
+        mix = self.tree.nodes.new('SourceIOTextureMixNode')
+        self.tree.links.new(source.outputs['Texture'], mix.inputs['A'])
+        self.tree.links.new(ramp.outputs['texture'], mix.inputs['B'])
+        mix.inputs['Factor'].default_value = 1.0
+        np.testing.assert_allclose(GraphResolver()(mix.outputs['texture'])[0, :, 0], [1 / 6, .5, 5 / 6], atol=1e-6)
+        # A copied node owns its ramp
+        copy = self.tree.nodes.new('SourceIOColorRampNode')
+        copy.copy(ramp)
+        self.assertIsNot(copy.ramp, ramp.ramp)
+
+    def test_phong_warp_blends_ramps_down_by_fresnel_position(self):
+        warp = self.tree.nodes.new('SourceIOPhongWarpNode')
+        warp.texture_width, warp.texture_height = 2, 4
+        self.assertEqual([socket.name for socket in warp.inputs], ['Ramp 1', 'Fresnel 1', 'Ramp 2', 'Fresnel 2'])
+        self.assertEqual((warp.inputs['Fresnel 1'].default_value, warp.inputs['Fresnel 2'].default_value), (0, 1))
+        warp.inputs['Fresnel 1'].default_value = 5.0
+        self.assertEqual(warp.inputs['Fresnel 1'].default_value, 1.0)  # slider stays in 0..1
+        warp.inputs['Fresnel 1'].default_value = 0.0
+        red, blue = (self.tree.nodes.new('SourceIOSolidColorNode') for _ in range(2))
+        red.color, blue.color = (1, 0, 0, 1), (0, 0, 1, 1)
+        self.tree.links.new(red.outputs['texture'], warp.inputs['Ramp 1'])
+        self.tree.links.new(blue.outputs['texture'], warp.inputs['Ramp 2'])
+        with self.assertRaisesRegex(GraphBuildError, 'Ramp 2'):
+            self.tree.links.remove(warp.inputs['Ramp 2'].links[0])
+            GraphResolver()(warp.outputs['texture'])
+        self.tree.links.new(blue.outputs['texture'], warp.inputs['Ramp 2'])
+        pixels = GraphResolver()(warp.outputs['texture']).bake()
+        self.assertEqual(pixels.shape, (4, 2, 4))
+        # Bottom-up texels: the top row (V 0.125) is mostly the Fresnel 0 ramp
+        np.testing.assert_allclose(pixels[::-1, 0, 0], [.875, .625, .375, .125], atol=1e-6)
+        np.testing.assert_allclose(pixels[::-1, 0, 2], [.125, .375, .625, .875], atol=1e-6)
+        # Rows above the first ramp copy it
+        warp.inputs['Fresnel 1'].default_value = 0.5
+        pixels = GraphResolver()(warp.outputs['texture']).bake()
+        np.testing.assert_allclose(pixels[::-1, 1, 0], [1, 1, .75, .25], atol=1e-6)
+        warp.ramp_count = 3
+        self.assertEqual(warp.inputs['Fresnel 3'].default_value, 1.0)
+        warp.ramp_count = 1
+        self.assertEqual(len(warp.inputs), 2)
+        np.testing.assert_allclose(GraphResolver()(warp.outputs['texture']).bake()[..., 0], 1.0)
+
     def resize_node(self, width, height, filter='BILINEAR'):
         node = self.tree.nodes.new('SourceIOTextureResizeNode')
         node.inputs['Width'].default_value = width

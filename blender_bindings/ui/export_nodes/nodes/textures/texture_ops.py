@@ -3,6 +3,7 @@ import math
 import bpy
 import numpy as np
 
+from SourceIO.blender_bindings.source1.model_export.material_assets import ProceduralTexture
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
     SourceIOTextureTreeNode)
 from SourceIO.library.utils.math_utilities import (
@@ -885,6 +886,8 @@ class SourceIOTextureResizeNode(SourceIOTextureTreeNode):
     )
 
     _sync_io_visibility = SourceIOColorSpaceNode._sync_io_visibility
+    # Generated textures render at the requested size instead of being resampled
+    accepts_procedural = True
     _resolve_kind = SourceIOColorSpaceNode._resolve_kind
 
     def draw_buttons(self, context, layout):
@@ -907,10 +910,13 @@ class SourceIOTextureResizeNode(SourceIOTextureTreeNode):
             return None
         key = kind.lower()
         src = inputs.get(key)
-        if not (_is_texture(src) if kind == 'TEXTURE' else _is_channel(src)):
-            return None
         width = _dimension(inputs.get("Width"), "Width")
         height = _dimension(inputs.get("Height"), "Height")
+        if isinstance(src, ProceduralTexture):
+            # A generated texture renders at the exact size, without resampling
+            return {key: src.bake((width, height))}
+        if not (_is_texture(src) if kind == 'TEXTURE' else _is_channel(src)):
+            return None
         if src.shape[:2] == (height, width):
             return {key: ensure_f32(src)}
         _check_output_size(src, width, height)
@@ -1095,3 +1101,166 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
         bump[..., 3] = mask
         return {"Phong exponent": phong, "Normal": bump,
                 "Specular mask": mask}
+
+
+class SourceIOSolidColorNode(SourceIOTextureTreeNode):
+    """One colour without a size: it takes the size of the textures it meets in the node it feeds, or 8×8
+    straight into VTF Output. The colour is stored as shown (like an 8-bit image)."""
+    bl_idname = "SourceIOSolidColorNode"
+    bl_label = "Solid Color"
+
+    color: bpy.props.FloatVectorProperty(name="Color", subtype='COLOR_GAMMA', size=4, min=0.0, max=1.0,
+                                         default=(1.0, 1.0, 1.0, 1.0))
+
+    def init(self, context):
+        self.outputs.new('SourceIOTextureSocket', "texture")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "color", text="")
+
+    def process(self, inputs: dict) -> dict:
+        color = np.array(self.color, np.float32)
+        return {"texture": ProceduralTexture(None, lambda width, height: np.tile(color, (height, width, 1)))}
+
+
+def _new_ramp() -> bpy.types.Texture:
+    """A hidden Blend texture holding a node's colour ramp, opaque black to white (Blender's starts transparent)."""
+    texture = bpy.data.textures.new(".SourceIO color ramp", 'BLEND')
+    texture.use_color_ramp = True
+    texture.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    return texture
+
+
+class SourceIOColorRampNode(SourceIOTextureTreeNode):
+    """The colour ramp across the texture (left = U 0), every row the same: a $lightwarptexture (U = the
+    lighting term, dark to lit; Source doubles its texels, so set Scale 0.5 for white = full light) or any
+    gradient. Generated at Width × Height straight into VTF Output, at the size of the textures it meets
+    elsewhere. Sampled at texel centres; set Clamp S/T on the VTF Output of a lookup texture."""
+    bl_idname = "SourceIOColorRampNode"
+    bl_label = "Color Ramp"
+
+    ramp: bpy.props.PointerProperty(type=bpy.types.Texture, options={'HIDDEN'})
+    texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192)
+    texture_height: bpy.props.IntProperty(name="Height", default=16, min=1, max=8192)
+    color_space: bpy.props.EnumProperty(name="Store", items=(
+        ('LINEAR', "Linear values",
+         "Write the ramp's values unchanged: Source reads warp textures without sRGB decoding"),
+        ('SRGB', "As shown", "Encode the ramp to sRGB like the widget shows it, for colour textures"),
+    ), default='LINEAR')
+    scale: bpy.props.FloatProperty(name="Scale", default=1.0, min=0.0,
+                                   description="RGB multiplier; 0.5 for a $lightwarptexture, which Source doubles")
+
+    def init(self, context):
+        self.width = 260
+        self.ramp = _new_ramp()
+        self.outputs.new('SourceIOTextureSocket', "texture")
+
+    def copy(self, node):
+        # A copied node edits its own ramp
+        self.ramp = node.ramp.copy() if node.ramp else _new_ramp()
+
+    def draw_buttons(self, context, layout):
+        if self.ramp is not None:
+            layout.template_color_ramp(self.ramp, "color_ramp", expand=True)
+        row = layout.row(align=True)
+        row.prop(self, "texture_width")
+        row.prop(self, "texture_height")
+        layout.prop(self, "color_space", text="")
+        layout.prop(self, "scale")
+
+    def row(self, width: int) -> np.ndarray:
+        """The ramp sampled at ``width`` texel centres, (width, 4)."""
+        if self.ramp is None:
+            raise ValueError("the node has lost its colour ramp; add a new Color Ramp node")
+        evaluate = self.ramp.color_ramp.evaluate
+        row = np.array([evaluate((index + 0.5) / width) for index in range(width)], np.float32)
+        row[:, :3] *= self.scale
+        if self.color_space == 'SRGB':
+            row[:, :3] = linear_to_srgb(np.clip(row[:, :3], 0.0, None), 1)
+        return row
+
+    def process(self, inputs: dict) -> dict:
+        return {"texture": ProceduralTexture((self.texture_width, self.texture_height),
+                                             lambda width, height: np.tile(self.row(width), (height, 1, 1)))}
+
+
+def _ramp_row(texture, width: int) -> np.ndarray:
+    """A texture as one row of ``width`` texels: generated ones rendered at that width, others' middle row
+    resampled."""
+    if isinstance(texture, ProceduralTexture):
+        return texture.bake((width, 1))[0]
+    return _resize(_with_alpha(ensure_f32(texture)), width, 1, False)[0]
+
+
+def blend_rows(positions, rows, height: int) -> np.ndarray:
+    """Rows (k, width, 4) at ``positions`` (k,) blended down a texture ``height`` tall, top row V 0, as bottom-up
+    texels: linear between the rows around each texel centre's V, the first/last row past the ends."""
+    order = np.argsort(positions, kind='stable')
+    positions, rows = np.asarray(positions, np.float32)[order], np.asarray(rows, np.float32)[order]
+    v = (np.arange(height, dtype=np.float32) + 0.5) / height
+    if len(rows) == 1:
+        top_down = np.repeat(rows[:1], height, axis=0)
+    else:
+        # The row past v: with equal positions searchsorted's 'right' takes the later one
+        after = np.clip(np.searchsorted(positions, v, side='right'), 1, len(rows) - 1)
+        before = after - 1
+        span = positions[after] - positions[before]
+        t = np.clip(np.where(span > 0, (v - positions[before]) / np.where(span > 0, span, 1),
+                             (v >= positions[after]).astype(np.float32)), 0.0, 1.0)
+        top_down = rows[before] + (rows[after] - rows[before]) * t[:, None, None]
+    return np.ascontiguousarray(top_down[::-1])
+
+
+def _sync_ramp_inputs(node, context=None):
+    """Keep a Ramp/Fresnel input pair per ramp; added ones start evenly spaced."""
+    count = node.ramp_count
+    while len(node.inputs) > 2 * count:
+        node.inputs.remove(node.inputs[-1])
+    for index in range(len(node.inputs) // 2, count):
+        node.inputs.new('SourceIOTextureSocket', f"Ramp {index + 1}")
+        node.inputs.new('SourceIOFactorSocket', f"Fresnel {index + 1}").default_value = (
+            index / (count - 1) if count > 1 else 0.0)
+
+
+class SourceIOPhongWarpNode(SourceIOTextureTreeNode):
+    """A $phongwarptexture from colour ramps: across, the highlight (U = pow(R·L, n), faint edge to centre);
+    down, the $phongfresnelranges value (V, top row 0 = facing the camera). Each ramp lies at its Fresnel
+    value, rows between blend linearly and rows past the first/last ramp copy it. With a warp Source skips its
+    own Fresnel multiply: the rows carry it. Works for any vertical blend of ramps. Connect Color Ramp nodes
+    (or any texture: its middle row); set Clamp S/T on the VTF Output."""
+    bl_idname = "SourceIOPhongWarpNode"
+    bl_label = "Phong Warp"
+    # Ramps render at this node's width instead of their own size
+    accepts_procedural = True
+
+    ramp_count: bpy.props.IntProperty(name="Ramps", default=2, min=1, max=16, update=_sync_ramp_inputs)
+    texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192)
+    texture_height: bpy.props.IntProperty(name="Height", default=32, min=1, max=8192)
+
+    def init(self, context):
+        self.width = 200
+        self.outputs.new('SourceIOTextureSocket', "texture")
+        _sync_ramp_inputs(self)
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "ramp_count")
+        row = layout.row(align=True)
+        row.prop(self, "texture_width")
+        row.prop(self, "texture_height")
+
+    def process(self, inputs: dict) -> dict:
+        ramps, positions = [], []
+        for index in range(1, self.ramp_count + 1):
+            ramp = inputs.get(f"Ramp {index}")
+            if not (isinstance(ramp, ProceduralTexture) or _is_texture(ramp)):
+                raise ValueError(f"connect a texture to Ramp {index}")
+            position = inputs.get(f"Fresnel {index}")
+            if not isinstance(position, (int, float)):
+                raise ValueError(f"Fresnel {index} needs a number")
+            ramps.append(ramp)
+            positions.append(float(position))
+
+        def render(width, height):
+            return blend_rows(positions, [_ramp_row(ramp, width) for ramp in ramps], height)
+
+        return {"texture": ProceduralTexture((self.texture_width, self.texture_height), render)}

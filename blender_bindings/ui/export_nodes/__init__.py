@@ -109,6 +109,9 @@ node_categories = [
         NodeItem("SourceIOTextureResizeNode"),
         NodeItem("SourceIOTextureTileNode"),
         NodeItem("SourceIOPBRToPhongNode"),
+        NodeItem("SourceIOSolidColorNode"),
+        NodeItem("SourceIOColorRampNode"),
+        NodeItem("SourceIOPhongWarpNode"),
         NodeItem("SourceIOTexturePreviewNode"),
     ]),
 ]
@@ -128,6 +131,9 @@ texture_classes = (
     texture_ops.SourceIOColorSpaceNode,
     texture_ops.SourceIOTextureResizeNode,
     texture_ops.SourceIOTextureTileNode,
+    texture_ops.SourceIOSolidColorNode,
+    texture_ops.SourceIOColorRampNode,
+    texture_ops.SourceIOPhongWarpNode,
     SourceIOTexturePreviewNode,
 )
 
@@ -147,6 +153,7 @@ classes = (
     sockets.SourceIOTextureSocket,
     sockets.SourceIOTextureVtfSocket,
     sockets.SourceIOTextureChannelSocket,
+    sockets.SourceIOFactorSocket,
     # Before the model output node that uses them.
     *sfm_rig_sockets,
     *procedural_bone_sockets,

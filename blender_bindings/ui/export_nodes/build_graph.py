@@ -31,7 +31,7 @@ from SourceIO.blender_bindings.source1.model_export.geometry_rig import (
     resolve_geometry_rig, validate_geometry_weights)
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
     BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe,
-    MaterialRecipe, VTFRecipe, material_asset_path, texture_pixels)
+    MaterialRecipe, VTFRecipe, bake_procedural, material_asset_path, texture_pixels)
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     JiggleBoneRecipe, helper_rows, render_vrd)
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import render_aims, render_axis_interp
@@ -105,9 +105,9 @@ class GraphResolver:
             elif callable(getattr(node, 'recipe', None)):
                 result = node.recipe(self)
             elif callable(getattr(node, 'process', None)):
-                inputs = {}
-                for item in node.inputs:
-                    inputs[item.name] = self.pixels_for(self(item))
+                inputs = {item.name: self.pixels_for(self(item)) for item in node.inputs}
+                if not getattr(node, 'accepts_procedural', False):
+                    inputs = bake_procedural(inputs)
                 try:
                     values = node.process(inputs) or {}
                 except ValueError as exc:

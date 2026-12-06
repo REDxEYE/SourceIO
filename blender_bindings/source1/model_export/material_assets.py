@@ -5,6 +5,7 @@ writing and deduplicating them; none of these functions write to disk.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -177,6 +178,40 @@ def texture_pixels(
         bpy.data.images.remove(image)
 
 
+#: Size (width, height) a procedural texture without its own size bakes to when nothing else sets one.
+DEFAULT_PROCEDURAL_SIZE = (8, 8)
+
+
+@dataclass(frozen=True, eq=False)
+class ProceduralTexture:
+    """A generated texture without pixels yet: ``render(width, height)`` returns bottom-up RGBA floats at any
+    size. ``size`` is its own (width, height), None for one sized by what it meets (Solid Color)."""
+    size: tuple[int, int] | None
+    render: Callable[[int, int], np.ndarray]
+
+    def bake(self, size: tuple[int, int] | None = None) -> np.ndarray:
+        """Pixels at ``size``, else the texture's own size, else DEFAULT_PROCEDURAL_SIZE."""
+        width, height = size or self.size or DEFAULT_PROCEDURAL_SIZE
+        return self.render(width, height)
+
+
+def bake_procedural(values: dict) -> dict:
+    """``values`` with each ProceduralTexture baked at the size of the arrays among them (the first one), else
+    the largest procedural texture's own size, else DEFAULT_PROCEDURAL_SIZE."""
+    procedural = [value for value in values.values() if isinstance(value, ProceduralTexture)]
+    if not procedural:
+        return values
+    array = next((value for value in values.values()
+                  if isinstance(value, np.ndarray) and value.ndim in (2, 3)), None)
+    if array is not None:
+        size = (array.shape[1], array.shape[0])
+    else:
+        size = max((value.size for value in procedural if value.size), key=lambda item: item[0] * item[1],
+                   default=None)
+    return {name: value.bake(size) if isinstance(value, ProceduralTexture) else value
+            for name, value in values.items()}
+
+
 def _encode_vtf(pixels: np.ndarray, fmt: ImageFormat, mip_filter: MipFilter,
                 generate_mipmaps: bool, is_normal: bool,
                 linear_space: bool = True, on_resize=None, *, edge_flags: int = 0) -> bytes:
@@ -274,9 +309,11 @@ def render_vtf(source: (ImageSourceRecipe | ExternalTextureSourceRecipe
         pixels = _image_pixels(source)
     elif isinstance(source, np.ndarray):
         pixels = source
+    elif isinstance(source, ProceduralTexture):
+        pixels = source.bake()
     else:
-        raise ValueError('VTF input must be an Image, path recipe or pixel '
-                         f'array, got {type(source).__name__}')
+        raise ValueError('VTF input must be an Image, path recipe, pixel array or generated texture, got '
+                         f'{type(source).__name__}')
     try:
         fmt, filt = ImageFormat[image_format], MipFilter[mip_filter]
     except KeyError as exc:
