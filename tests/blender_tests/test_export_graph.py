@@ -1092,9 +1092,10 @@ class ExportGraphTests(unittest.TestCase):
         self.output.model_path = r'models\props\test.mdl'
         plan = plan_model(self.output)
         self.assertEqual(plan.model.model_path, 'models/props/test.mdl')
-        self.assertEqual(plan.qc_path, self.root / 'content/models/props/test.qc')
+        # Sources go in content/sourcefiles/<model name>/, apart from a packaged models/ folder.
+        self.assertEqual(plan.qc_path, self.root / 'content/sourcefiles/test/test.qc')
         self.assertEqual(model_cache(self.output).path,
-                         self.root / 'content/models/props/test.sourceio-cache.json')
+                         self.root / 'content/sourcefiles/test/test.sourceio-cache.json')
         self.assertIn('$modelname "props/test.mdl"', plan.qc_text)
 
     def test_compiler_preserves_non_utf8_output_in_log(self):
@@ -1386,6 +1387,33 @@ class ExportGraphTests(unittest.TestCase):
         original = path.read_bytes()
         export_materials(self.output, model_cache(self.output))
         self.assertEqual(path.read_bytes(), original)
+
+    def test_keep_existing_vmts_leaves_hand_edits_and_writes_textures(self):
+        image = bpy.data.images.new('kept_vmt_source', width=4, height=4)
+        self.images.append(image)
+        source = self.tree.nodes.new('SourceIOImageSourceNode')
+        source.image = image
+        texture = self.tree.nodes.new('SourceIOVTFOutputNode')
+        texture.vtf_name = 'models/props/kept.vtf'
+        self.tree.links.new(source.outputs['Texture'], texture.inputs['Texture'])
+        vmts = {}
+        for name in ('kept', 'missing'):
+            material = bpy.data.materials.new(name)
+            self.materials.append(material)
+            vmts[name] = self.material_node(material, name)
+            self.tree.links.new(texture.outputs['VTF'], vmts[name].inputs['Base texture'])
+            self.tree.links.new(vmts[name].outputs['Material'], self.output.inputs['Materials'])
+        folder = self.root / 'game/materials/models/props'
+        folder.mkdir(parents=True)
+        (folder / 'kept.vmt').write_text('"VertexLitGeneric" { "$basetexture" "edited by hand" }')
+        self.output.keep_existing_vmts = True
+        export_materials(self.output)
+        self.assertIn('edited by hand', (folder / 'kept.vmt').read_text())
+        self.assertTrue((folder / 'missing.vmt').is_file())  # a VMT not on disk yet is created
+        self.assertTrue((folder / 'kept.vtf').is_file())
+        self.output.keep_existing_vmts = False
+        export_materials(self.output)
+        self.assertNotIn('edited by hand', (folder / 'kept.vmt').read_text())
 
     def test_cached_sibling_texture_still_checks_shared_path_and_names_errors(self):
         material = bpy.data.materials.new('shared')
@@ -1761,6 +1789,81 @@ class ExportGraphTests(unittest.TestCase):
         self.tree.links.new(resize.outputs['channel'], pbr.inputs['Roughness'])
         self.assertEqual(GraphResolver()(pbr.outputs['Phong exponent']).shape, (2, 4, 4))
         self.assertEqual(pbr.size_error, '')
+
+    def test_pbr_to_phong_ggx_exponent_is_for_source_r_dot_l(self):
+        pbr = self.tree.nodes.new('SourceIOPBRToPhongNode')
+        normal = np.full((2, 2, 4), 0.5, np.float32)
+        phong = pbr.process({'Roughness': 0.5, 'Metalness': 1.0, 'Normal': normal, 'Rim mask': 1.0})
+        # Blinn n = 2 / 0.5^4 - 2 = 30; Source's pow(R.L, n) needs a quarter of it.
+        self.assertAlmostEqual(1.0 + 149.0 * float(phong['Phong exponent'][0, 0, 0]), 7.5, places=4)
+        self.assertAlmostEqual(float(phong['Phong exponent'][0, 0, 1]), 1.0)  # metalness → albedo tint
+
+    def test_pbr_to_phong_energy_peak_scales_the_mask_by_exponent(self):
+        pbr = self.tree.nodes.new('SourceIOPBRToPhongNode')
+        pbr.mask_gloss_power = 0.0
+        normal = np.full((1, 2, 4), 0.5, np.float32)
+        roughness = np.array([[0.25, 0.5]], np.float32)  # exponents 127.5 and 7.5
+        inputs = {'Roughness': roughness, 'Metalness': 1.0, 'Normal': normal, 'Rim mask': 1.0}
+        self.assertEqual(pbr.process(inputs)['Specular mask'].tolist(), [[1.0, 1.0]])
+        pbr.energy_peak = 129.5
+        mask = pbr.process(inputs)['Specular mask']
+        self.assertAlmostEqual(float(mask[0, 0]), 1.0, places=5)
+        self.assertAlmostEqual(float(mask[0, 1]), 9.5 / 129.5, places=5)  # broad: less peak energy
+        pbr.exponent_scale = 0.1
+        result = pbr.process(inputs)
+        # Written exponents 12.75 and 0.75 → 1; the mask still follows the unscaled exponents.
+        self.assertAlmostEqual(1.0 + 149.0 * float(result['Phong exponent'][0, 0, 0]), 12.75, places=4)
+        self.assertAlmostEqual(float(result['Phong exponent'][0, 1, 0]), 0.0)
+        self.assertAlmostEqual(float(result['Specular mask'][0, 1]), 9.5 / 129.5, places=5)
+
+    def test_pbr_to_phong_mask_reaches_full_at_the_gloss_reference(self):
+        pbr = self.tree.nodes.new('SourceIOPBRToPhongNode')
+        pbr.dielectric_mask, pbr.mask_gloss_power, pbr.mask_gloss_reference = 1.0, 2.0, 0.5
+        normal = np.full((1, 3, 4), 0.5, np.float32)
+        roughness = np.array([[0.3, 0.5, 0.75]], np.float32)  # gloss 0.7, 0.5, 0.25
+        mask = pbr.process({'Roughness': roughness, 'Metalness': 0.0, 'Normal': normal,
+                            'Rim mask': 1.0})['Specular mask']
+        # (gloss / 0.5)²: past the reference clamps to 1, at it 1, half of it a quarter.
+        self.assertEqual([round(float(v), 5) for v in mask[0]], [1.0, 1.0, 0.25])
+
+    def test_vertexlit_blend_tint_rim_mask_and_albedo_tint_rules(self):
+        material = bpy.data.materials.new('metal')
+        self.materials.append(material)
+        vmt = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
+        vmt.mat = material
+        image = bpy.data.images.new('metal_phong', width=4, height=4)
+        self.images.append(image)
+        source = self.tree.nodes.new('SourceIOImageSourceNode')
+        source.image = image
+        texture = self.tree.nodes.new('SourceIOVTFOutputNode')
+        texture.vtf_name = 'models/props/metal_phong.vtf'
+        self.tree.links.new(source.outputs[0], texture.inputs['Texture'])
+        self.tree.links.new(texture.outputs['VTF'], vmt.inputs['Phong exponent texture'])
+        vmt.phong = vmt.rimlight = vmt.rim_mask = vmt.phong_albedo_tint = True
+        vmt.blend_tint_by_base_alpha = True
+        vmt.color = (0.35, 0.35, 0.35)
+        for key, label in (('light', 'Light warp texture'), ('phong', 'Phong warp texture')):
+            warp = self.tree.nodes.new('SourceIOVTFOutputNode')
+            warp.vtf_name = f'models/props/metal_{key}warp.vtf'
+            self.tree.links.new(source.outputs[0], warp.inputs['Texture'])
+            self.tree.links.new(warp.outputs['VTF'], vmt.inputs[label])
+        recipe = GraphResolver()(vmt.outputs['Material'])
+        text = recipe.vmt_text
+        for key in ('$blendtintbybasealpha', '$rimmask', '$phongalbedotint', '$color2',
+                    '$lightwarptexture', '$phongwarptexture'):
+            self.assertRegex(text, rf'"\{key}"')
+        for key in ('light', 'phong'):
+            warp = VTFFile()
+            warp.load_bytes(next(a.data for a in recipe.vtf_artifacts if a.path.endswith(f'_{key}warp.vtf')))
+            # Sampled up to its edges: wrapping would blend one end into the other.
+            self.assertTrue(warp.get_flag(TextureFlags.CLAMPS) and warp.get_flag(TextureFlags.CLAMPT))
+        vmt.phong_tint = (1.0, 0.5, 0.5)
+        with self.assertRaisesRegex(ValueError, r'\$phongtint disables \$phongalbedotint'):
+            GraphResolver()(vmt.outputs['Material'])
+        vmt.phong_tint = (1.0, 1.0, 1.0)
+        vmt.translucent = True
+        with self.assertRaisesRegex(ValueError, r'\$blendtintbybasealpha uses the base alpha'):
+            GraphResolver()(vmt.outputs['Material'])
 
     def test_combine_math_and_blend_normals_report_size_mismatch_until_fixed(self):
         small = np.full((2, 2), 0.5, np.float32)

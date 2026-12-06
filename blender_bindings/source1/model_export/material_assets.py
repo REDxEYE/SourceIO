@@ -288,6 +288,12 @@ def render_vtf(source: (ImageSourceRecipe | ExternalTextureSourceRecipe
         if on_resize is not None else None, edge_flags=edge_flags)))
 
 
+def vmt_number(value) -> str:
+    """A VMT number: 6 significant digits, so Blender's float32 values come
+    out as typed (0.3, not 0.300000012)."""
+    return format(value, '.6g')
+
+
 def render_material(material: bpy.types.Material, path: str, shader: str,
                     params: MaterialParameters,
                     textures: tuple[tuple[str, VTFRecipe], ...] = (),
@@ -332,20 +338,19 @@ def render_material(material: bpy.types.Material, path: str, shader: str,
             append_generated(KVPair(key, '1'))
     if params.alphatest:
         append_generated(KVPair('$alphatestreference',
-                                format(params.alphatest_reference, '.9g')))
+                                vmt_number(params.alphatest_reference)))
     if params.phong:
-        append_generated(KVPair('$phongboost',
-                                format(params.phong_boost, '.9g')))
+        append_generated(KVPair('$phongboost', vmt_number(params.phong_boost)))
         # $phongexponent overrides the per-texel exponent, so it is omitted
         # when the texture is present.
         if not any(key.lower() == '$phongexponenttexture'
                    for key, _ in textures):
             append_generated(KVPair('$phongexponent',
-                                    format(params.phong_exponent, '.9g')))
+                                    vmt_number(params.phong_exponent)))
     if params.envmap:
         append_generated(KVPair('$envmap', params.envmap))
     if params.color != (1.0, 1.0, 1.0):
-        color = ' '.join(format(x, '.9g') for x in params.color)
+        color = ' '.join(vmt_number(x) for x in params.color)
         append_generated(KVPair('$color2', f'[{color}]'))
     for pair in typed_pairs:
         append_generated(pair)

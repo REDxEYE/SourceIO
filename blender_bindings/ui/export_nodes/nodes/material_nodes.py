@@ -5,7 +5,8 @@ from bpy.types import Node
 
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
     BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe, KVPair, MaterialParameters,
-    VTFRecipe, clamped_vtf, material_asset_path, parse_kv_entries, render_material, render_vtf)
+    VTFRecipe, clamped_vtf, material_asset_path, parse_kv_entries, render_material, render_vtf,
+    vmt_number)
 from .base_node import SourceIOModelTreeNode
 
 
@@ -144,19 +145,15 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
         return result
 
 
-def _number(value):
-    return format(value, '.9g')
-
-
 def _vector(values):
-    return '[{}]'.format(' '.join(_number(value) for value in values))
+    return '[{}]'.format(' '.join(vmt_number(value) for value in values))
 
 
 def _transform(scale, rotation, offset):
     return ('center .5 .5 scale {} rotate {} translate {}'
-            .format(' '.join(_number(value) for value in scale),
-                    _number(rotation),
-                    ' '.join(_number(value) for value in offset)))
+            .format(' '.join(vmt_number(value) for value in scale),
+                    vmt_number(rotation),
+                    ' '.join(vmt_number(value) for value in offset)))
 
 
 def _update_socket_visibility(node, context):
@@ -235,7 +232,15 @@ class _VMTNodeMixin:
     phong_albedo_tint: bpy.props.BoolProperty(
         name='$phongalbedotint',
         description='Tint phong by the base texture, masked by exponent '
-                    'texture G')
+                    'texture G. Ignored by the engine when $phongtint is set')
+    rim_mask: bpy.props.BoolProperty(
+        name='$rimmask',
+        description='Mask the rim light by the exponent texture alpha')
+    blend_tint_by_base_alpha: bpy.props.BoolProperty(
+        name='$blendtintbybasealpha',
+        description='Apply $color2 only where the base texture alpha is '
+                    'white; the phong albedo tint still reads the untinted '
+                    'base')
     normal_alpha_envmap_mask: bpy.props.BoolProperty(
         name='$normalmapalphaenvmapmask',
         description='Use the normal map alpha as the envmap mask')
@@ -364,9 +369,9 @@ class _VMTNodeMixin:
             if not expanded:
                 continue
             for socket_group, label, _ in self._textures:
-                if socket_group == group:
-                    state = ('linked' if self.inputs[label].is_linked
-                             else 'unlinked')
+                socket = self.inputs.get(label)
+                if socket_group == group and socket is not None:
+                    state = 'linked' if socket.is_linked else 'unlinked'
                     box.label(text=f'{label}: {state}')
             if group == 'surface':
                 for name in ('model', 'translucent', 'alphatest'):
@@ -381,6 +386,7 @@ class _VMTNodeMixin:
                         box.prop(self, name)
                 if self._shader == 'VertexLitGeneric':
                     box.prop(self, 'halflambert')
+                    box.prop(self, 'blend_tint_by_base_alpha')
             elif group == 'textures':
                 if self._has_detail():
                     box.prop(self, 'detail_blend_factor')
@@ -404,6 +410,8 @@ class _VMTNodeMixin:
                         if self.rimlight:
                             box.prop(self, 'rimlight_boost')
                             box.prop(self, 'rimlight_exponent')
+                            if self.inputs['Phong exponent texture'].is_linked:
+                                box.prop(self, 'rim_mask')
             elif group == 'environment':
                 for name in ('envmap', 'envmap_tint', 'envmap_contrast',
                              'envmap_saturation'):
@@ -428,12 +436,14 @@ class _VMTNodeMixin:
         bindings = [(label, key) for _, label, key in self._textures]
         bindings.extend((socket.name, socket.name) for socket in self.inputs if socket.name.startswith('$'))
         for label, key in bindings:
-            texture = _linked_recipe(self.inputs[label], resolve)
+            socket = self.inputs.get(label)  # absent on nodes saved before the slot existed
+            texture = None if socket is None else _linked_recipe(socket, resolve)
             if texture is not None:
                 if not isinstance(texture, VTFRecipe):
                     raise ValueError(
                         f'{label} must resolve to a VTF recipe')
-                textures.append((key, clamped_vtf(texture) if key == '$iris' else texture))
+                # Iris and warps are sampled up to their edges: wrapping would bleed the far side in.
+                textures.append((key, clamped_vtf(texture) if key in _CLAMPED else texture))
         raw = (parse_kv_entries(self.raw_parameters.as_string(),
                                 'VMT parameters')
                if self.raw_parameters else ())
@@ -457,10 +467,10 @@ class _VMTNodeMixin:
         if self._has_detail():
             if self.detail_blend_factor != 1.0:
                 typed.append(KVPair('$detailblendfactor',
-                                    _number(self.detail_blend_factor)))
+                                    vmt_number(self.detail_blend_factor)))
             if self.detail_scale != self.bl_rna.properties['detail_scale'].default:
                 typed.append(KVPair('$detailscale',
-                                    _number(self.detail_scale)))
+                                    vmt_number(self.detail_scale)))
             if self.detail_blend_mode:
                 typed.append(KVPair('$detailblendmode',
                                     str(self.detail_blend_mode)))
@@ -476,17 +486,17 @@ class _VMTNodeMixin:
                 if enabled:
                     typed.append(KVPair(key, '1'))
             if self.alpha != 1.0:
-                typed.append(KVPair('$alpha', _number(self.alpha)))
+                typed.append(KVPair('$alpha', vmt_number(self.alpha)))
         if 'environment' in groups and self.envmap:
             if tuple(self.envmap_tint) != (1, 1, 1):
                 typed.append(KVPair('$envmaptint',
                                     _vector(self.envmap_tint)))
             if self.envmap_contrast != 0.0:
                 typed.append(KVPair('$envmapcontrast',
-                                    _number(self.envmap_contrast)))
+                                    vmt_number(self.envmap_contrast)))
             if self.envmap_saturation != 1.0:
                 typed.append(KVPair('$envmapsaturation',
-                                    _number(self.envmap_saturation)))
+                                    vmt_number(self.envmap_saturation)))
         for slot in self._uv_slots:
             if getattr(self, slot + '_uv_enabled'):
                 key = {'base': '$basetexturetransform',
@@ -499,7 +509,7 @@ class _VMTNodeMixin:
         for name, key in self._scalar_keys:
             value = getattr(self, name)
             if value != self.bl_rna.properties[name].default:
-                typed.append(KVPair(key, _number(value)))
+                typed.append(KVPair(key, vmt_number(value)))
         for name, key in self._vector_keys:
             value = getattr(self, name)
             if tuple(value) != (1, 1, 1):
@@ -521,7 +531,17 @@ class _VMTNodeMixin:
                                 _vector(self.phong_fresnel_ranges)))
         if (self.phong and self.phong_albedo_tint
                 and self.inputs['Phong exponent texture'].is_linked):
+            if tuple(self.phong_tint) != (1, 1, 1):
+                raise ValueError(f'{self.name}: $phongtint disables '
+                                 f'$phongalbedotint; use one of them')
             pairs.append(KVPair('$phongalbedotint', '1'))
+        if self.blend_tint_by_base_alpha:
+            if self.selfillum or self.translucent or self.alphatest:
+                raise ValueError(f'{self.name}: $blendtintbybasealpha uses '
+                                 f'the base alpha, so it cannot be combined '
+                                 f'with $selfillum, $translucent or '
+                                 f'$alphatest')
+            pairs.append(KVPair('$blendtintbybasealpha', '1'))
         if self.envmap and self.normal_alpha_envmap_mask:
             if not self.inputs['Normal texture'].is_linked:
                 raise ValueError(f'{self.name}: $normalmapalphaenvmapmask '
@@ -533,9 +553,12 @@ class _VMTNodeMixin:
         if self.phong and self.rimlight:
             pairs.extend((
                 KVPair('$rimlight', '1'),
-                KVPair('$rimlightboost', _number(self.rimlight_boost)),
-                KVPair('$rimlightexponent', _number(self.rimlight_exponent)),
+                KVPair('$rimlightboost', vmt_number(self.rimlight_boost)),
+                KVPair('$rimlightexponent', vmt_number(self.rimlight_exponent)),
             ))
+            if (self.rim_mask
+                    and self.inputs['Phong exponent texture'].is_linked):
+                pairs.append(KVPair('$rimmask', '1'))
         return pairs
 
 
@@ -545,6 +568,7 @@ _BASE_DETAIL = (('textures', 'Base texture', '$basetexture'),
                 ('textures', 'Detail texture', '$detail'))
 _NORMAL = (('normal', 'Normal texture', '$bumpmap'),)
 _ENV_MASK = (('environment', 'Environment mask', '$envmapmask'),)
+_CLAMPED = ('$iris', '$lightwarptexture', '$phongwarptexture')
 _SELFILLUM_MASK = (('surface', 'Self-illumination mask', '$selfillummask'),)
 
 
@@ -557,7 +581,9 @@ class SourceIOVertexLitGenericVMTNode(_VMTNodeMixin, Node,
                  + (('phong', 'Phong exponent texture',
                      '$phongexponenttexture'),
                     ('phong', 'Ambient occlusion texture',
-                     '$ambientocclusiontexture'))
+                     '$ambientocclusiontexture'),
+                    ('phong', 'Light warp texture', '$lightwarptexture'),
+                    ('phong', 'Phong warp texture', '$phongwarptexture'))
                  + _ENV_MASK + _SELFILLUM_MASK)
     _groups = _SURFACE
     _uv_slots = ('base', 'normal', 'detail')
