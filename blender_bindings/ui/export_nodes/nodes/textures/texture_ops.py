@@ -1235,7 +1235,7 @@ class SourceIOPhongWarpNode(SourceIOTextureTreeNode):
 
     ramp_count: bpy.props.IntProperty(name="Ramps", default=2, min=1, max=16, update=_sync_ramp_inputs)
     texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192)
-    texture_height: bpy.props.IntProperty(name="Height", default=32, min=1, max=8192)
+    texture_height: bpy.props.IntProperty(name="Height", default=256, min=1, max=8192)
 
     def init(self, context):
         self.width = 200
