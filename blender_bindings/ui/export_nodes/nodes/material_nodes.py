@@ -1,12 +1,17 @@
 """Source 1 prop VMT/VTF graph nodes. All effects are returned as recipes."""
 
+from dataclasses import dataclass
+from typing import Any, Callable
+
 import bpy
 from bpy.types import Node
 
+from SourceIO.blender_bindings.source1.export_graph.vmt_recipe import (
+    DETAIL_PARAMS, ENVMAP_PARAMS, PHONG_TINT_PARAMS, RNA_DEFAULT, UNLIT_PARAMS, UV_SLOTS, VERTEX_LIT_PARAMS, Param,
+    autofill_vmt_path, fresnel_enabled, linked_recipe, material_recipe, phong_enabled, phong_exponent_linked,
+    rim_mask_available, rimlight_enabled, uv_params, vector)
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
-    BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe, KVPair, MaterialParameters,
-    VTFRecipe, clamped_vtf, material_asset_path, parse_kv_entries, render_material, render_vtf,
-    vmt_number)
+    BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe, VTFRecipe, material_asset_path, render_vtf)
 from .base_node import SourceIOModelTreeNode
 
 
@@ -18,15 +23,6 @@ _FILTER_ITEMS = [(name, name, '') for name in (
     'POINT', 'BOX', 'TRIANGLE', 'QUADRATIC', 'CUBIC', 'CATROM',
     'MITCHELL', 'GAUSSIAN', 'SINC', 'BESSEL', 'HANNING',
     'HAMMING', 'BLACKMAN', 'KAISER')]
-
-
-def _linked_recipe(socket, resolve):
-    if not socket.is_linked:
-        return None
-    result = resolve(socket)
-    if result is None:
-        raise ValueError(f'Linked input {socket.name!r} did not resolve')
-    return result
 
 
 class SourceIOImageSourceNode(Node, SourceIOModelTreeNode):
@@ -131,7 +127,7 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
         row.prop(self, 'clamp_t')
 
     def recipe(self, resolve) -> VTFRecipe:
-        source = _linked_recipe(self.inputs['Texture'], resolve)
+        source = linked_recipe(self.inputs['Texture'], resolve)
         if source is None:
             raise ValueError('VTF Output requires a linked Image, external '
                              'file, or pixel array')
@@ -145,15 +141,41 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
         return result
 
 
-def _vector(values):
-    return '[{}]'.format(' '.join(vmt_number(value) for value in values))
+@dataclass(frozen=True)
+class Show:
+    """Draw ``prop`` in a shader box, optionally only while ``when(node)`` holds."""
+    prop: str
+    when: Callable[[Any], bool] | None = None
+
+    def draw(self, node, box):
+        if self.when is None or self.when(node):
+            box.prop(node, self.prop)
 
 
-def _transform(scale, rotation, offset):
-    return ('center .5 .5 scale {} rotate {} translate {}'
-            .format(' '.join(vmt_number(value) for value in scale),
-                    vmt_number(rotation),
-                    ' '.join(vmt_number(value) for value in offset)))
+@dataclass(frozen=True)
+class Note(Show):
+    """Draw a label instead of a property (``prop`` holds the text)."""
+
+    def draw(self, node, box):
+        if self.when is None or self.when(node):
+            box.label(text=self.prop)
+
+
+def shows(*props) -> tuple[Show, ...]:
+    return tuple(Show(prop) for prop in props)
+
+
+def shown(params) -> tuple[Show, ...]:
+    return shows(*(param.prop for param in params))
+
+
+def uv_ui(slots) -> tuple[Show, ...]:
+    rows = []
+    for slot in slots:
+        enabled = lambda node, slot=slot: getattr(node, slot + '_uv_enabled')
+        rows.append(Show(slot + '_uv_enabled'))
+        rows.extend(Show(f'{slot}_uv_{suffix}', enabled) for suffix in ('scale', 'rotation', 'offset'))
+    return tuple(rows)
 
 
 def _update_socket_visibility(node, context):
@@ -164,43 +186,23 @@ _DEFAULT_VMT_PATH = 'models/props/material.vmt'
 
 
 class _VMTNodeMixin:
-    """Shared Blender controls and recipe collection for Source 1 shaders.
+    """Shared Blender controls for Source 1 shaders; the recipe is built in ``export_graph.vmt_recipe``.
 
     Blender registers annotated RNA properties on concrete Node classes. Their
     annotations are copied to each concrete class below, not registered here.
     """
     mat: bpy.props.PointerProperty(name='Blender material',
                                    type=bpy.types.Material,
-                                   update=lambda self, context: self._autofill_vmt_path())
+                                   update=lambda self, context: self.autofill_vmt_path())
     vmt_path: bpy.props.StringProperty(name='VMT path under materials',
                                        default=_DEFAULT_VMT_PATH)
 
-    def _autofill_vmt_path(self):
+    def autofill_vmt_path(self):
         if self.mat is None or self.vmt_path != _DEFAULT_VMT_PATH:
             return
-        from .prop_nodes import _material_dirs
-
-        paths = set()
-        pending = [self.outputs['Material']]
-        visited = set()
-        while pending:
-            socket = pending.pop()
-            if socket in visited:
-                continue
-            visited.add(socket)
-            for link in socket.links:
-                node = link.to_node
-                if node.type == 'REROUTE':
-                    pending.append(node.outputs[0])
-                elif node.bl_idname == 'SourceIOPropSkinFamilyNode':
-                    pending.append(node.outputs['Skin family'])
-                elif node.bl_idname == 'SourceIOPropModelNode':
-                    dirs = _material_dirs(node)
-                    if dirs:
-                        directory = dirs[0].replace('\\', '/').rstrip('/')
-                        paths.add(f'{directory}/{self.mat.name}.vmt')
-        if len(paths) == 1:
-            self.vmt_path = paths.pop()
+        path = autofill_vmt_path(self)
+        if path is not None:
+            self.vmt_path = path
 
     model: bpy.props.BoolProperty(name='$model', default=True)
     translucent: bpy.props.BoolProperty(name='$translucent')
@@ -322,24 +324,23 @@ class _VMTNodeMixin:
     detail_uv_offset: bpy.props.FloatVectorProperty(
         name='Detail UV translation', size=2)
 
-    # (category, visible socket label, VMT texture parameter)
-    _textures = ()
-    _groups = ()
-    _uv_slots = ()
-    _scalar_keys = ()
-    _vector_keys = ()
-    _shader = ''
-    _editable_shader = False
+    # What a shader declares: texture inputs (group, visible socket label, VMT texture parameter), the boxes it
+    # draws with their rows (a box's rows are in draw order), and the typed VMT parameters in output order.
+    texture_slots = ()
+    vmt_ui = {}
+    vmt_params = ()
+    vmt_shader = ''
+    shader_editable = False
 
     def init(self, context):
         self.width = 250
-        for _, label, _ in self._textures:
+        for _, label, _ in self.texture_slots:
             self.inputs.new('SourceIOTextureVtfSocket', label)
         self.outputs.new('SourceIOMaterialSocket', 'Material')
         self._sync_socket_visibility()
 
     def _sync_socket_visibility(self):
-        for group, label, _ in self._textures:
+        for group, label, _ in self.texture_slots:
             socket = self.inputs.get(label)
             if socket is not None:
                 hidden = (not getattr(self, 'show_' + group)
@@ -347,8 +348,13 @@ class _VMTNodeMixin:
                 if socket.hide != hidden:
                     socket.hide = hidden
 
-    def _has_detail(self):
-        return any(key == '$detail' for _, _, key in self._textures)
+    def ensure_texture_sockets(self):
+        """Add the texture inputs this shader gained since the node was saved, each in its place."""
+        for index, (_, label, _) in enumerate(self.texture_slots):
+            if self.inputs.get(label) is None:
+                self.inputs.new('SourceIOTextureVtfSocket', label)
+                self.inputs.move(len(self.inputs) - 1, index)
+        self._sync_socket_visibility()
 
     def update(self):
         self._sync_socket_visibility()
@@ -358,9 +364,9 @@ class _VMTNodeMixin:
         layout.prop(self, 'vmt_path')
         layout.operator('sourceio.sync_vmt',
                         icon='FILE_REFRESH').material_node = self.name
-        if self._editable_shader:
+        if self.shader_editable:
             layout.prop(self, 'shader_name')
-        for group in self._groups:
+        for group, rows in self.vmt_ui.items():
             expanded = getattr(self, 'show_' + group)
             box = layout.box()
             row = box.row()
@@ -368,282 +374,128 @@ class _VMTNodeMixin:
                      icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT')
             if not expanded:
                 continue
-            for socket_group, label, _ in self._textures:
+            for socket_group, label, _ in self.texture_slots:
                 socket = self.inputs.get(label)
                 if socket_group == group and socket is not None:
                     state = 'linked' if socket.is_linked else 'unlinked'
                     box.label(text=f'{label}: {state}')
-            if group == 'surface':
-                for name in ('model', 'translucent', 'alphatest'):
-                    box.prop(self, name)
-                if self.alphatest:
-                    box.prop(self, 'alphatest_reference')
-                for name in ('nocull', 'selfillum', 'color'):
-                    box.prop(self, name)
-                if self._shader == 'UnlitGeneric':
-                    for name in ('additive', 'vertex_color', 'vertex_alpha',
-                                 'alpha'):
-                        box.prop(self, name)
-                if self._shader == 'VertexLitGeneric':
-                    box.prop(self, 'halflambert')
-                    box.prop(self, 'blend_tint_by_base_alpha')
-            elif group == 'textures':
-                if self._has_detail():
-                    box.prop(self, 'detail_blend_factor')
-                    box.prop(self, 'detail_scale')
-                    box.prop(self, 'detail_blend_mode')
-            elif group == 'phong':
-                box.prop(self, 'phong')
-                if self.phong:
-                    for name in ('phong_boost', 'phong_exponent',
-                                 'phong_tint'):
-                        box.prop(self, name)
-                    if self._shader == 'VertexLitGeneric':
-                        if self.inputs['Phong exponent texture'].is_linked:
-                            box.label(text='$phongexponent omitted: '
-                                           'exponent texture linked')
-                            box.prop(self, 'phong_albedo_tint')
-                        box.prop(self, 'phong_fresnel_enabled')
-                        if self.phong_fresnel_enabled:
-                            box.prop(self, 'phong_fresnel_ranges')
-                        box.prop(self, 'rimlight')
-                        if self.rimlight:
-                            box.prop(self, 'rimlight_boost')
-                            box.prop(self, 'rimlight_exponent')
-                            if self.inputs['Phong exponent texture'].is_linked:
-                                box.prop(self, 'rim_mask')
-            elif group == 'environment':
-                for name in ('envmap', 'envmap_tint', 'envmap_contrast',
-                             'envmap_saturation'):
-                    box.prop(self, name)
-                if self._shader == 'VertexLitGeneric':
-                    box.prop(self, 'normal_alpha_envmap_mask')
-            elif group == 'uv':
-                for slot in self._uv_slots:
-                    box.prop(self, slot + '_uv_enabled')
-                    if getattr(self, slot + '_uv_enabled'):
-                        for suffix in ('scale', 'rotation', 'offset'):
-                            box.prop(self, slot + '_uv_' + suffix)
-            elif group == 'specific':
-                for name, _ in self._scalar_keys + self._vector_keys:
-                    box.prop(self, name)
-            elif group == 'raw':
-                box.prop(self, 'raw_parameters')
-                box.prop(self, 'proxy_parameters')
+            for item in rows:
+                item.draw(self, box)
 
     def recipe(self, resolve):
-        textures = []
-        bindings = [(label, key) for _, label, key in self._textures]
-        bindings.extend((socket.name, socket.name) for socket in self.inputs if socket.name.startswith('$'))
-        for label, key in bindings:
-            socket = self.inputs.get(label)  # absent on nodes saved before the slot existed
-            texture = None if socket is None else _linked_recipe(socket, resolve)
-            if texture is not None:
-                if not isinstance(texture, VTFRecipe):
-                    raise ValueError(
-                        f'{label} must resolve to a VTF recipe')
-                # Iris and warps are sampled up to their edges: wrapping would bleed the far side in.
-                textures.append((key, clamped_vtf(texture) if key in _CLAMPED else texture))
-        raw = (parse_kv_entries(self.raw_parameters.as_string(),
-                                'VMT parameters')
-               if self.raw_parameters else ())
-        proxies = (parse_kv_entries(self.proxy_parameters.as_string(),
-                                    'VMT proxies')
-                   if self.proxy_parameters else ())
-        if any(not isinstance(pair.value, tuple) for pair in proxies):
-            raise ValueError(
-                'Each Proxies entry must be a named KeyValues block')
-        groups = self._groups
-        params = MaterialParameters(
-            model=self.model, translucent=self.translucent,
-            alphatest=self.alphatest,
-            alphatest_reference=self.alphatest_reference,
-            nocull=self.nocull, selfillum=self.selfillum,
-            phong=self.phong if 'phong' in groups else False,
-            phong_boost=self.phong_boost, phong_exponent=self.phong_exponent,
-            envmap=self.envmap if 'environment' in groups else '',
-            color=tuple(self.color))
-        typed = []
-        if self._has_detail():
-            if self.detail_blend_factor != 1.0:
-                typed.append(KVPair('$detailblendfactor',
-                                    vmt_number(self.detail_blend_factor)))
-            if self.detail_scale != self.bl_rna.properties['detail_scale'].default:
-                typed.append(KVPair('$detailscale',
-                                    vmt_number(self.detail_scale)))
-            if self.detail_blend_mode:
-                typed.append(KVPair('$detailblendmode',
-                                    str(self.detail_blend_mode)))
-        if ('phong' in groups and self.phong
-                and tuple(self.phong_tint) != (1, 1, 1)):
-            typed.append(KVPair('$phongtint', _vector(self.phong_tint)))
-        if self._shader == 'VertexLitGeneric':
-            typed.extend(self._vertex_lit_pairs())
-        if self._shader == 'UnlitGeneric':
-            for enabled, key in ((self.additive, '$additive'),
-                                 (self.vertex_color, '$vertexcolor'),
-                                 (self.vertex_alpha, '$vertexalpha')):
-                if enabled:
-                    typed.append(KVPair(key, '1'))
-            if self.alpha != 1.0:
-                typed.append(KVPair('$alpha', vmt_number(self.alpha)))
-        if 'environment' in groups and self.envmap:
-            if tuple(self.envmap_tint) != (1, 1, 1):
-                typed.append(KVPair('$envmaptint',
-                                    _vector(self.envmap_tint)))
-            if self.envmap_contrast != 0.0:
-                typed.append(KVPair('$envmapcontrast',
-                                    vmt_number(self.envmap_contrast)))
-            if self.envmap_saturation != 1.0:
-                typed.append(KVPair('$envmapsaturation',
-                                    vmt_number(self.envmap_saturation)))
-        for slot in self._uv_slots:
-            if getattr(self, slot + '_uv_enabled'):
-                key = {'base': '$basetexturetransform',
-                       'normal': '$bumptransform',
-                       'detail': '$detailtexturetransform'}[slot]
-                typed.append(KVPair(key, _transform(
-                    getattr(self, slot + '_uv_scale'),
-                    getattr(self, slot + '_uv_rotation'),
-                    getattr(self, slot + '_uv_offset'))))
-        for name, key in self._scalar_keys:
-            value = getattr(self, name)
-            if value != self.bl_rna.properties[name].default:
-                typed.append(KVPair(key, vmt_number(value)))
-        for name, key in self._vector_keys:
-            value = getattr(self, name)
-            if tuple(value) != (1, 1, 1):
-                typed.append(KVPair(key, _vector(value)))
-        shader = (self.shader_name.strip() if self._editable_shader
-                  else self._shader)
-        return render_material(self.mat, self.vmt_path, shader, params,
-                               textures=tuple(textures),
-                               typed_pairs=tuple(typed),
-                               raw_pairs=raw, proxies=proxies)
-
-    def _vertex_lit_pairs(self):
-        """VertexLitGeneric-only typed parameters."""
-        pairs = []
-        if self.halflambert:
-            pairs.append(KVPair('$halflambert', '1'))
-        if self.phong and self.phong_fresnel_enabled:
-            pairs.append(KVPair('$phongfresnelranges',
-                                _vector(self.phong_fresnel_ranges)))
-        if (self.phong and self.phong_albedo_tint
-                and self.inputs['Phong exponent texture'].is_linked):
-            if tuple(self.phong_tint) != (1, 1, 1):
-                raise ValueError(f'{self.name}: $phongtint disables '
-                                 f'$phongalbedotint; use one of them')
-            pairs.append(KVPair('$phongalbedotint', '1'))
-        if self.blend_tint_by_base_alpha:
-            if self.selfillum or self.translucent or self.alphatest:
-                raise ValueError(f'{self.name}: $blendtintbybasealpha uses '
-                                 f'the base alpha, so it cannot be combined '
-                                 f'with $selfillum, $translucent or '
-                                 f'$alphatest')
-            pairs.append(KVPair('$blendtintbybasealpha', '1'))
-        if self.envmap and self.normal_alpha_envmap_mask:
-            if not self.inputs['Normal texture'].is_linked:
-                raise ValueError(f'{self.name}: $normalmapalphaenvmapmask '
-                                 f'needs a linked Normal texture')
-            if self.inputs['Environment mask'].is_linked:
-                raise ValueError(f'{self.name}: use either the Environment '
-                                 f'mask or $normalmapalphaenvmapmask')
-            pairs.append(KVPair('$normalmapalphaenvmapmask', '1'))
-        if self.phong and self.rimlight:
-            pairs.extend((
-                KVPair('$rimlight', '1'),
-                KVPair('$rimlightboost', vmt_number(self.rimlight_boost)),
-                KVPair('$rimlightexponent', vmt_number(self.rimlight_exponent)),
-            ))
-            if (self.rim_mask
-                    and self.inputs['Phong exponent texture'].is_linked):
-                pairs.append(KVPair('$rimmask', '1'))
-        return pairs
+        return material_recipe(self, resolve)
 
 
-_SURFACE = ('textures', 'surface', 'normal', 'phong', 'uv', 'environment',
-            'raw')
 _BASE_DETAIL = (('textures', 'Base texture', '$basetexture'),
                 ('textures', 'Detail texture', '$detail'))
 _NORMAL = (('normal', 'Normal texture', '$bumpmap'),)
 _ENV_MASK = (('environment', 'Environment mask', '$envmapmask'),)
-_CLAMPED = ('$iris', '$lightwarptexture', '$phongwarptexture')
 _SELFILLUM_MASK = (('surface', 'Self-illumination mask', '$selfillummask'),)
+_UV_BASE_DETAIL = ('base', 'detail')
+_UV_BASE = ('base',)
+
+_DETAIL_UI = shown(DETAIL_PARAMS)
+_SURFACE_UI = (shows('model', 'translucent', 'alphatest')
+               + (Show('alphatest_reference', lambda node: node.alphatest),)
+               + shows('nocull', 'selfillum', 'color'))
+_UNLIT_SURFACE_UI = shows('additive', 'vertex_color', 'vertex_alpha', 'alpha')
+_VERTEX_LIT_SURFACE_UI = shows('halflambert', 'blend_tint_by_base_alpha')
+_PHONG_UI = (Show('phong'),) + tuple(Show(prop, phong_enabled)
+                                     for prop in ('phong_boost', 'phong_exponent', 'phong_tint'))
+_VERTEX_LIT_PHONG_UI = _PHONG_UI + (
+    Note('$phongexponent omitted: exponent texture linked', phong_exponent_linked),
+    Show('phong_albedo_tint', phong_exponent_linked),
+    Show('phong_fresnel_enabled', phong_enabled),
+    Show('phong_fresnel_ranges', fresnel_enabled),
+    Show('rimlight', phong_enabled),
+    Show('rimlight_boost', rimlight_enabled),
+    Show('rimlight_exponent', rimlight_enabled),
+    Show('rim_mask', rim_mask_available))
+_ENV_UI = shows('envmap') + shown(ENVMAP_PARAMS)
+_RAW_UI = shows('raw_parameters', 'proxy_parameters')
+
+_EYE_REFRACT_PARAMS = (Param('$eyeballradius', 'eyeball_radius', default=RNA_DEFAULT),
+                       Param('$dilation', 'dilation', default=RNA_DEFAULT),
+                       Param('$parallaxstrength', 'parallax_strength', default=RNA_DEFAULT))
+_EYES_PARAMS = (Param('$eyeballradius', 'eyeball_radius', default=RNA_DEFAULT),
+                Param('$pupil', 'pupil', default=RNA_DEFAULT))
+_REFRACT_PARAMS = (Param('$refractamount', 'refract_amount', default=RNA_DEFAULT),
+                   Param('$bluramount', 'blur_amount', default=RNA_DEFAULT),
+                   Param('$refracttint', 'refract_tint', vector, (1, 1, 1)))
 
 
 class SourceIOVertexLitGenericVMTNode(_VMTNodeMixin, Node,
                                       SourceIOModelTreeNode):
     bl_idname = 'SourceIOVertexLitGenericVMTNode'
     bl_label = 'VMT VertexLitGeneric'
-    _shader = 'VertexLitGeneric'
-    _textures = (_BASE_DETAIL + _NORMAL
-                 + (('phong', 'Phong exponent texture',
-                     '$phongexponenttexture'),
-                    ('phong', 'Ambient occlusion texture',
-                     '$ambientocclusiontexture'),
-                    ('phong', 'Light warp texture', '$lightwarptexture'),
-                    ('phong', 'Phong warp texture', '$phongwarptexture'))
-                 + _ENV_MASK + _SELFILLUM_MASK)
-    _groups = _SURFACE
-    _uv_slots = ('base', 'normal', 'detail')
+    vmt_shader = 'VertexLitGeneric'
+    texture_slots = (_BASE_DETAIL + _NORMAL
+                     + (('phong', 'Phong exponent texture',
+                         '$phongexponenttexture'),
+                        ('phong', 'Ambient occlusion texture',
+                         '$ambientocclusiontexture'),
+                        ('phong', 'Light warp texture', '$lightwarptexture'),
+                        ('phong', 'Phong warp texture', '$phongwarptexture'))
+                     + _ENV_MASK + _SELFILLUM_MASK)
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI + _VERTEX_LIT_SURFACE_UI, 'normal': (),
+              'phong': _VERTEX_LIT_PHONG_UI, 'uv': uv_ui(UV_SLOTS),
+              'environment': _ENV_UI + shows('normal_alpha_envmap_mask'), 'raw': _RAW_UI}
+    vmt_params = (DETAIL_PARAMS + PHONG_TINT_PARAMS + VERTEX_LIT_PARAMS + ENVMAP_PARAMS + uv_params(UV_SLOTS))
 
 
 class SourceIOUnlitGenericVMTNode(_VMTNodeMixin, Node,
                                   SourceIOModelTreeNode):
     bl_idname = 'SourceIOUnlitGenericVMTNode'
     bl_label = 'VMT UnlitGeneric'
-    _shader = 'UnlitGeneric'
-    _textures = _BASE_DETAIL + _ENV_MASK + _SELFILLUM_MASK
-    _groups = ('textures', 'surface', 'uv', 'environment', 'raw')
-    _uv_slots = ('base', 'detail')
+    vmt_shader = 'UnlitGeneric'
+    texture_slots = _BASE_DETAIL + _ENV_MASK + _SELFILLUM_MASK
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI + _UNLIT_SURFACE_UI, 'uv': uv_ui(_UV_BASE_DETAIL),
+              'environment': _ENV_UI, 'raw': _RAW_UI}
+    vmt_params = DETAIL_PARAMS + UNLIT_PARAMS + ENVMAP_PARAMS + uv_params(_UV_BASE_DETAIL)
 
 
 class SourceIOEyeRefractVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIOEyeRefractVMTNode'
     bl_label = 'VMT EyeRefract'
-    _shader = 'EyeRefract'
-    _textures = (('textures', 'Iris texture', '$iris'),
-                 ('textures', 'Cornea texture', '$corneatexture'),
-                 ('textures', 'Ambient occlusion texture',
-                  '$ambientoccltexture'))
-    _groups = ('textures', 'surface', 'specific', 'raw')
-    _scalar_keys = (('eyeball_radius', '$eyeballradius'),
-                    ('dilation', '$dilation'),
-                    ('parallax_strength', '$parallaxstrength'))
+    vmt_shader = 'EyeRefract'
+    texture_slots = (('textures', 'Iris texture', '$iris'),
+                     ('textures', 'Cornea texture', '$corneatexture'),
+                     ('textures', 'Ambient occlusion texture',
+                      '$ambientoccltexture'))
+    vmt_ui = {'textures': (), 'surface': _SURFACE_UI, 'specific': shown(_EYE_REFRACT_PARAMS), 'raw': _RAW_UI}
+    vmt_params = _EYE_REFRACT_PARAMS
 
 
 class SourceIOEyesVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIOEyesVMTNode'
     bl_label = 'VMT Eyes'
-    _shader = 'Eyes'
-    _textures = (('textures', 'Base texture', '$basetexture'),
-                 ('textures', 'Iris texture', '$iris'))
-    _groups = ('textures', 'surface', 'specific', 'raw')
-    _scalar_keys = (('eyeball_radius', '$eyeballradius'), ('pupil', '$pupil'))
+    vmt_shader = 'Eyes'
+    texture_slots = (('textures', 'Base texture', '$basetexture'),
+                     ('textures', 'Iris texture', '$iris'))
+    vmt_ui = {'textures': (), 'surface': _SURFACE_UI, 'specific': shown(_EYES_PARAMS), 'raw': _RAW_UI}
+    vmt_params = _EYES_PARAMS
 
 
 class SourceIORefractVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIORefractVMTNode'
     bl_label = 'VMT Refract'
-    _shader = 'Refract'
-    _textures = (('textures', 'Base texture', '$basetexture'),
-                 ('normal', 'Normal texture', '$normalmap'),
-                 ('normal', 'DuDv texture', '$dudvmap'))
-    _groups = ('textures', 'surface', 'normal', 'uv', 'specific', 'raw')
-    _uv_slots = ('base',)
-    _scalar_keys = (('refract_amount', '$refractamount'),
-                    ('blur_amount', '$bluramount'))
-    _vector_keys = (('refract_tint', '$refracttint'),)
+    vmt_shader = 'Refract'
+    texture_slots = (('textures', 'Base texture', '$basetexture'),
+                     ('normal', 'Normal texture', '$normalmap'),
+                     ('normal', 'DuDv texture', '$dudvmap'))
+    vmt_ui = {'textures': (), 'surface': _SURFACE_UI, 'normal': (), 'uv': uv_ui(_UV_BASE),
+              'specific': shown(_REFRACT_PARAMS), 'raw': _RAW_UI}
+    vmt_params = uv_params(_UV_BASE) + _REFRACT_PARAMS
 
 
 class SourceIOTeethVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIOTeethVMTNode'
     bl_label = 'VMT Teeth'
-    _shader = 'Teeth'
-    _textures = _BASE_DETAIL + _NORMAL
-    _groups = ('textures', 'surface', 'normal', 'phong', 'uv', 'raw')
-    _uv_slots = ('base', 'normal', 'detail')
+    vmt_shader = 'Teeth'
+    texture_slots = _BASE_DETAIL + _NORMAL
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI, 'normal': (), 'phong': _PHONG_UI,
+              'uv': uv_ui(UV_SLOTS), 'raw': _RAW_UI}
+    vmt_params = DETAIL_PARAMS + PHONG_TINT_PARAMS + uv_params(UV_SLOTS)
 
 
 class SourceIOHairVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
@@ -651,10 +503,11 @@ class SourceIOHairVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_label = 'VMT Hair'
     shader_name: bpy.props.StringProperty(name='Shader identifier',
                                           default='Hair')
-    _editable_shader = True
-    _textures = _BASE_DETAIL + _NORMAL
-    _groups = ('textures', 'surface', 'normal', 'uv', 'raw')
-    _uv_slots = ('base', 'normal', 'detail')
+    shader_editable = True
+    texture_slots = _BASE_DETAIL + _NORMAL
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI, 'normal': (), 'uv': uv_ui(UV_SLOTS),
+              'raw': _RAW_UI}
+    vmt_params = DETAIL_PARAMS + uv_params(UV_SLOTS)
 
 
 class SourceIOSkinVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
@@ -662,10 +515,11 @@ class SourceIOSkinVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_label = 'VMT Skin'
     shader_name: bpy.props.StringProperty(name='Shader identifier',
                                           default='Skin')
-    _editable_shader = True
-    _textures = _BASE_DETAIL + _NORMAL
-    _groups = ('textures', 'surface', 'normal', 'uv', 'raw')
-    _uv_slots = ('base', 'normal', 'detail')
+    shader_editable = True
+    texture_slots = _BASE_DETAIL + _NORMAL
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI, 'normal': (), 'uv': uv_ui(UV_SLOTS),
+              'raw': _RAW_UI}
+    vmt_params = DETAIL_PARAMS + uv_params(UV_SLOTS)
 
 
 class SourceIOGenericVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
@@ -673,10 +527,11 @@ class SourceIOGenericVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
     bl_label = 'VMT Generic shader'
     shader_name: bpy.props.StringProperty(name='Shader identifier',
                                           default='VertexLitGeneric')
-    _editable_shader = True
-    _textures = _BASE_DETAIL + _NORMAL + _ENV_MASK
-    _groups = _SURFACE
-    _uv_slots = ('base', 'normal', 'detail')
+    shader_editable = True
+    texture_slots = _BASE_DETAIL + _NORMAL + _ENV_MASK
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI, 'normal': (), 'phong': _PHONG_UI,
+              'uv': uv_ui(UV_SLOTS), 'environment': _ENV_UI, 'raw': _RAW_UI}
+    vmt_params = DETAIL_PARAMS + PHONG_TINT_PARAMS + ENVMAP_PARAMS + uv_params(UV_SLOTS)
 
 
 VMT_NODE_TYPES = (SourceIOVertexLitGenericVMTNode, SourceIOUnlitGenericVMTNode,

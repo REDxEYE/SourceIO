@@ -1,0 +1,462 @@
+"""Experimental viewport preview of the compiled MDL drawn by Blender's GPU module with SFM's own shaders.
+
+pylib's ``load_material_shader`` picks each material's SFM shader combo (the same selector as HLMV) and returns GLSL
+bodies plus the register plan; this module only feeds them: CPU-deformed geometry from ``CompiledPreview.deform``,
+textures decoded from the game's VTFs, and the frame registers HLMV fills (``src/hlmv/render/gl/sfm_shaders.cpp``).
+``GpuViewer`` answers the OffscreenViewer calls the compiled preview makes (materials, pose, flex), so graph material
+sync works the same; jiggle bones need HLMV's simulation and stay still here.
+
+Textures decode on worker threads; until one arrives its material samples the plan's fallback colour.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import bpy
+import gpu
+import numpy as np
+from mathutils import Matrix
+
+from ....library.shared.content_manager import ContentManager
+from ....library.source1.vmt import VMT
+from ....library.utils import TinyPath
+from ....library.utils.pylib.vtf import load_vtf_texture
+from ...source1.model_export.compiler import builtin_studiomdl
+from .nodes.base_node import tag_redraw
+
+_VTF_ALPHA_FLAGS = 0x1000 | 0x2000  # ONEBITALPHA | EIGHTBITALPHA: HLMV's VtfHasAlpha
+_VC, _PC = 256, 224  # register rows of the 'sfm' uniform block
+_COMPONENTS = {'FLOAT': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
+# Source blend modes (planner names) as Blender blend states
+_BLEND = {'NONE': 'NONE', 'ALPHA': 'ALPHA', 'ADD': 'ADDITIVE_PREMULT', 'BLEND_ADD': 'ADDITIVE'}
+_programs: dict = {}  # shader_key -> GPUShader; pinned shader archives are immutable
+_decoder = ThreadPoolExecutor(max_workers=2, thread_name_prefix='sourceio_gpu_textures')
+_waiting: set = set()  # viewers with decodes in flight or images to make
+
+
+def release():
+    """Free the cached GPU programs (the previews' own buffers and textures go with them)."""
+    _programs.clear()
+
+
+def _program(plan) -> gpu.types.GPUShader:
+    """The GPU program of a material plan, made once per combo."""
+    program = _programs.get(plan['shader_key'])
+    if program is not None:
+        return program
+    info = gpu.types.GPUShaderCreateInfo()
+    for index, (kind, name) in enumerate(plan['vertex_inputs']):
+        info.vertex_in(index, kind, name)
+    block_type, block_name, typedef = plan['uniform_block']
+    info.typedef_source(typedef)
+    info.uniform_buf(0, block_type, block_name)
+    if plan['varyings']:
+        interface = gpu.types.GPUStageInterfaceInfo('sourceio_sfm_interface')
+        for name in plan['varyings']:
+            interface.smooth('VEC4', name)
+        info.vertex_out(interface)
+    for unit, kind, name in plan['samplers']:
+        info.sampler(unit, kind, name)
+    for name in plan['light_uniforms']:
+        info.push_constant('INT', name)
+    # HLMV alpha-tests with glAlphaFunc(GL_GEQUAL, reference); Blender has no fixed-function test
+    info.push_constant('INT', 'sio_alpha_test')
+    info.push_constant('FLOAT', 'sio_alpha_ref')
+    info.fragment_out(*plan['fragment_output'])
+    info.vertex_source(plan['vertex'])
+    info.fragment_source(plan['fragment'].replace('void main()', 'void sfm_fragment_main()', 1) +
+                         '\nvoid main() {\n\tsfm_fragment_main();\n'
+                         '\tif (sio_alpha_test != 0 && !(fragColor.a >= sio_alpha_ref)) discard;\n}\n')
+    program = _programs[plan['shader_key']] = gpu.shader.create_from_info(info)
+    return program
+
+
+def _decode(read, cube: bool):
+    """Worker thread: (pixels, is_float, VTF alpha flag) of the VTF bytes ``read()`` returns (first frame and mip,
+    top row first like HLMV's upload: the UVs expect it; uint8 unless the VTF holds floats), or None without bytes."""
+    data = read()
+    if not data:
+        return None
+    faces, is_float = [], False
+    for face in range(6 if cube else 1):
+        raw, width, height, is_float = load_vtf_texture(data, 0, face, 0)
+        faces.append(np.frombuffer(raw, np.float32 if is_float else np.uint8).reshape(height, width, 4))
+    alpha = len(data) >= 24 and bool(int.from_bytes(data[20:24], 'little') & _VTF_ALPHA_FLAGS)
+    return np.stack(faces), is_float, alpha
+
+
+def _floats(pixels, is_float):
+    """Decoded pixels as 0..1 floats (a copy), as Blender's texture and image uploads take them."""
+    return pixels.astype(np.float32) if is_float else pixels.astype(np.float32) / 255.0
+
+
+def _image(pixels, is_float: bool, srgb: bool, opaque: bool):
+    """A hidden, unsaved (no users) Blender image of HxWx4 float pixels whose GPU texture samples them as the plan
+    says: sRGB decoded or raw, the alpha untouched (a phong or envmap mask) or opaque."""
+    if opaque:
+        pixels[..., 3] = 1.0
+    height, width = pixels.shape[:2]
+    image = bpy.data.images.new('.SourceIO GPU preview', width, height, alpha=True, float_buffer=is_float)
+    image.colorspace_settings.name = 'sRGB' if srgb and not is_float else 'Non-Color'
+    image.alpha_mode = 'CHANNEL_PACKED'
+    image.pixels.foreach_set(pixels.ravel())
+    return image
+
+
+def _wake(viewer):
+    """Have the timer look after the viewer's decodes and images."""
+    _waiting.add(viewer)
+    if not bpy.app.timers.is_registered(_poll_decodes):
+        bpy.app.timers.register(_poll_decodes, first_interval=0.1)
+
+
+def _poll_decodes():
+    """Timer: take finished background decodes, make the images the draw asked for, and redraw the 3D views."""
+    redraw = False
+    for viewer in list(_waiting):
+        if any(future.done() for future in viewer.pending.values()):
+            viewer._collect()
+            redraw = True
+        redraw = viewer.make_images() or redraw
+    if redraw:
+        tag_redraw('VIEW_3D')
+    _waiting.difference_update([viewer for viewer in _waiting if not viewer.pending and not viewer.wanted])
+    return 0.1 if _waiting else None
+
+
+def _gpu_texture(pixels, is_float: bool, srgb: bool, cube: bool, opaque: bool) -> gpu.types.GPUTexture:
+    if opaque:
+        pixels[..., 3] = 1.0
+    height, width = pixels.shape[1:3]
+    texture = gpu.types.GPUTexture(width if cube else (width, height), is_cubemap=cube,
+                                   format='RGBA32F' if is_float else 'SRGB8_A8' if srgb else 'RGBA8',
+                                   data=gpu.types.Buffer('FLOAT', pixels.size, np.ascontiguousarray(pixels).ravel()))
+    texture.filter_mode(True)
+    return texture
+
+
+class _Slot:
+    """One compiled material: its pylib Material, shader plan, GPU program, texture sources and static registers."""
+
+    def __init__(self, name: str, vmt: str | None, material):
+        self.name, self.vmt, self.material = name, vmt, material
+        self.planned = None  # (material revision, light count, base alpha) the plan was made for
+        self.plan = self.program = self.ubo = None
+        self.textures = []  # (unit, source key, srgb, cube, opaque, fallback RGBA)
+        self.registers = None
+
+
+class GpuViewer:
+    """The compiled model of a CompiledPreview drawn into the current Blender view with SFM's shaders."""
+
+    def __init__(self, session, game_root: Path, shaders: Path):
+        self.session, self.shaders = session, shaders
+        self.content = ContentManager()
+        root = Path(game_root).resolve()
+        # Mounting again would add the same providers once more; a file load may have cleared them
+        if not any(Path(str(child.root)).resolve() == root for child in self.content.children):
+            self.content.scan_for_content(TinyPath(game_root))
+        self.sources = {}  # id -> attached Texture objects whose id() keys a decode
+        self.decoded = {}  # source key -> ((faces, H, W, 4) uint8 pixels, float32 for float VTFs, is float, alpha)
+        self.pending = {}  # source key -> Future of _decode
+        self.gpu_textures = {}  # (source key, srgb, cube, opaque) of cube maps or (fallback, srgb, cube) -> GPUTexture
+        self.images = {}  # (source key, srgb, False, opaque) -> hidden bpy Image of a 2D texture
+        self.wanted = set()  # 2D texture variants the draw asked for, made into images by the timer
+        self.slots = [_Slot(name, *self._load_material(name)) for name in session.materials]
+        self.uvs = np.ascontiguousarray(session.uvs, np.float32)
+        self.pose = self.flex = None
+        self.vertices = None  # deformed (positions, normals, tangents, wrinkles)
+        self.buffers = {}  # vertex input names -> GPUVertBuf of the deformed vertices
+        self.groups = self._groups()
+        self.eye_look = False
+
+    # The OffscreenViewer calls the compiled preview makes
+    def materials(self):
+        return [{'name': slot.name, 'vmt': slot.vmt, 'material': slot.material} for slot in self.slots]
+
+    def set_eye_look(self, enabled):
+        self.eye_look = enabled
+
+    def material(self, index):
+        return self.slots[index].material
+
+    def set_material(self, index, material):
+        slot = self.slots[index]
+        slot.material = material if material is not None else self._load_material(slot.name)[1]
+        slot.planned = None
+
+    def set_pose(self, pose, jiggle=False):
+        self.pose, self.vertices = np.ascontiguousarray(pose, np.float32), None
+
+    def set_flex(self, values):
+        self.flex, self.vertices = np.ascontiguousarray(values, np.float32), None
+
+    def jiggles(self):
+        return {}  # shortcut: no jiggle simulation outside HLMV; the bones follow the Blender pose
+
+    def advance(self, step):
+        pass
+
+    def _load_material(self, name):
+        """(VMT path, Material) of a compiled material name through $cdmaterials and the mounted game, Patch and
+        conditional blocks resolved by SourceIO's VMT reader; a plain VertexLitGeneric when it isn't found."""
+        studiomdl = builtin_studiomdl()
+        for directory in self.session.material_paths:
+            path = TinyPath('materials') / directory.replace('\\', '/') / (name.replace('\\', '/') + '.vmt')
+            buffer = self.content.find_file(path)
+            if buffer is not None:
+                vmt = VMT(buffer, str(path), self.content)
+                return str(path), studiomdl.Material(vmt.shader, vmt.data.to_dict(), name=name)
+        return None, studiomdl.Material('VertexLitGeneric', {}, name=name)
+
+    def _groups(self):
+        """[(material index, eyeball, GPUIndexBuf)] of the default body (model 0 of each body part)."""
+        indices = np.asarray(self.session.indices, np.uint32)
+        found = {}
+        for (_, model, texture, first, count), eyeball in zip(self.session.ranges, self.session.range_eyeballs):
+            if model == 0 and count:
+                found.setdefault((texture, eyeball), []).append(indices[first:first + count])
+        return [(texture, eyeball, gpu.types.GPUIndexBuf(type='TRIS', seq=np.concatenate(parts)))
+                for (texture, eyeball), parts in found.items()]
+
+    # Textures
+    def _vtf(self, name: str) -> bytes | None:
+        buffer = self.content.find_file(TinyPath('materials') / (name.replace('\\', '/') + '.vtf'))
+        return buffer.read() if buffer is not None else None
+
+    def _source(self, texture, name: str):
+        """(key, read) of a texture: an attached in-memory Texture (encoded back to VTF: there's no pixel accessor),
+        else the game's file of that name; (None, None) without either."""
+        if texture is not None and texture.kind != 'game':
+            self.sources[id(texture)] = texture  # keeps id() unique while the key is in use
+            return ('memory', id(texture), texture.revision), lambda: texture.to_vtf_bytes(mipmaps=False)
+        if name:
+            return ('game', name.replace('\\', '/').casefold()), lambda: self._vtf(name)
+        return None, None
+
+    def _request(self, key, read, cube: bool):
+        """Start decoding a texture source in the background unless it's decoded or on its way."""
+        if key is not None and key not in self.decoded and key not in self.pending:
+            self.pending[key] = _decoder.submit(_decode, read, cube)
+            _wake(self)
+
+    def _collect(self):
+        """Take the finished decodes."""
+        for key in [key for key, future in self.pending.items() if future.done()]:
+            try:
+                self.decoded[key] = self.pending.pop(key).result()
+            except Exception as exc:  # a broken VTF: its fallback stays
+                print(f'SourceIO GPU preview: texture {key[-1]!r}: {exc}')
+                self.decoded[key] = None
+
+    def _texture(self, key, srgb: bool, cube: bool, opaque: bool, fallback) -> gpu.types.GPUTexture:
+        """The GPU texture of a decoded source, made once per sampling variant; until then the fallback colour.
+
+        A 2D texture is a hidden Blender image, made by the timer (drawing can't add data-blocks): only images get
+        mipmaps (GPUTexture.mipmap_mode fails), and without them a large normal or exponent map viewed at a distance
+        sparkles with highlights HLMV doesn't show."""
+        variant = (key, srgb, cube, opaque)
+        image = self.images.get(variant)
+        if image is not None:
+            try:
+                return gpu.texture.from_image(image)
+            except ReferenceError:  # purged with the other orphan data
+                del self.images[variant]
+        texture = self.gpu_textures.get(variant)
+        if texture is not None:
+            return texture
+        decoded = self.decoded.get(key)
+        if decoded is not None and cube:
+            pixels, is_float, _ = decoded
+            texture = self.gpu_textures[variant] = _gpu_texture(_floats(pixels, is_float), is_float, srgb, cube,
+                                                                opaque)
+            return texture
+        if decoded is not None:
+            self.wanted.add(variant)
+            _wake(self)
+        variant = (tuple(fallback), srgb, cube)
+        texture = self.gpu_textures.get(variant)
+        if texture is None:
+            pixels = np.tile(np.array(fallback, np.float32) / 255.0, (6 if cube else 1, 1, 1, 1))
+            texture = self.gpu_textures[variant] = _gpu_texture(pixels, False, srgb, cube, False)
+        return texture
+
+    def make_images(self) -> bool:
+        """Timer: the hidden images of the 2D texture variants the draw asked for; True when one was made."""
+        made = False
+        for variant in list(self.wanted):
+            self.wanted.discard(variant)
+            key, srgb, _, opaque = variant
+            decoded = self.decoded.get(key)
+            if decoded is None or variant in self.images:
+                continue
+            pixels, is_float, _ = decoded
+            self.images[variant] = _image(_floats(pixels[0], is_float), is_float, srgb, opaque)
+            made = True
+        return made
+
+    def free(self):
+        """Remove the hidden images (the viewer is going)."""
+        for image in self.images.values():
+            try:
+                bpy.data.images.remove(image)
+            except ReferenceError:
+                pass
+        self.images.clear()
+        _waiting.discard(self)
+
+    # Materials
+    def _base_alpha(self, material) -> bool:
+        """HLMV's base_alpha: the base texture's VTF has an alpha flag; False until it's decoded."""
+        base = material['$basetexture'] if '$basetexture' in material else None
+        named = isinstance(base, str)
+        key, read = self._source(None if named else base, base if named else getattr(base, 'name', ''))
+        self._request(key, read, False)
+        decoded = self.decoded.get(key)
+        return bool(decoded and decoded[2])
+
+    def _plan(self, slot, light_count: int):
+        """(Re)plan a slot whose material, light count or base texture alpha changed; an error leaves it undrawn."""
+        base_alpha = self._base_alpha(slot.material)
+        state = (slot.material.revision, light_count, base_alpha)
+        if slot.planned == state:
+            return
+        slot.planned = state
+        slot.plan = None
+        try:
+            plan = builtin_studiomdl().load_material_shader(slot.material, str(self.shaders), base_alpha=base_alpha,
+                                                            light_count=light_count)
+            program = _program(plan)
+        except Exception as exc:  # an unsupported shader or a broken archive: this material isn't drawn
+            print(f'SourceIO GPU preview: {slot.name}: {exc}')
+            return
+        attached = plan['texture_objects']
+        textures = []
+        for unit, name, srgb, cube, opaque, fallback in plan['textures']:
+            key, read = self._source(attached.get(unit), name)
+            self._request(key, read, cube)
+            textures.append((unit, key, srgb, cube, opaque, fallback))
+        registers = np.zeros((_VC + _PC, 4), np.float32)
+        registers[0] = (0, 1, 2, 0.5)  # Source math constants
+        registers[48] = registers[52] = (1, 0, 0, 0)  # identity texture transforms
+        registers[49] = registers[53] = (0, 1, 0, 0)
+        registers[_VC + 1] = registers[_VC + 30] = (1, 1, 1, 1)  # white modulation; LDR output scales
+        for index, value in plan['vc']:
+            registers[index] = value
+        for index, value in plan['pc']:
+            registers[_VC + index] = value
+        slot.plan, slot.program, slot.textures, slot.registers = plan, program, textures, registers
+
+    # Geometry
+    def _deform(self):
+        if self.vertices is None:
+            self.vertices = self.session.deform(self.pose, self.flex, material_vertices=True)
+            self.buffers.clear()
+        return self.vertices
+
+    def _buffer(self, inputs):
+        names = tuple(name for _, name in inputs)
+        buffer = self.buffers.get(names)
+        if buffer is None:
+            positions, normals, tangents, wrinkles = self._deform()
+            data = {'position': positions, 'normal': normals, 'tangent': tangents, 'wrinkle': wrinkles, 'uv': self.uvs}
+            layout = gpu.types.GPUVertFormat()
+            for kind, name in inputs:
+                layout.attr_add(id=name, comp_type='F32', len=_COMPONENTS[kind], fetch_mode='FLOAT')
+            buffer = self.buffers[names] = gpu.types.GPUVertBuf(layout, len(positions))
+            for _, name in inputs:
+                buffer.attr_fill(name, np.ascontiguousarray(data[name], np.float32))
+        return buffer
+
+    # Drawing
+    def _frame(self, region_3d, matrix, lights, ambient):
+        """The frame's vertex registers {row: value} and the pixel-shader values each plan places itself: model-space
+        camera, ambient cube face, Source's packed pixel lights, ambient luminance."""
+        camera = (np.linalg.inv(matrix) @ (*region_3d.view_matrix.inverted().translation, 1.0))[:3]
+        clip = np.array(region_3d.window_matrix @ region_3d.view_matrix @ Matrix(matrix.tolist()), np.float32)
+        positions = self._deform()[0]
+        center = (positions.min(axis=0) + positions.max(axis=0)) / 2 if len(positions) else np.zeros(3)
+        cube = (*ambient, 1.0)
+        vc = {2: (*camera, 0.0)}
+        vc.update((8 + row, clip[row]) for row in range(4))  # Blender's own clip rows: no Y or depth fixup
+        vc.update((21 + face, cube) for face in range(6))
+        packed = np.zeros((6, 4), np.float32)
+        for slot in range(4):
+            kind, vector, color, quadratic = lights[slot] if slot < len(lights) else \
+                ('directional', (1, 0, 0), (0, 0, 0), 0.0)
+            directional = kind == 'directional'
+            position = center - np.array(vector) * 10000 if directional else np.array(vector)
+            base = 27 + 5 * slot
+            vc[base] = (*color, float(directional))
+            vc[base + 1] = (*vector, 0.0) if directional else (0, 0, 0, 0)
+            vc[base + 2] = (*position, 1.0)
+            vc[base + 3] = (0, 1, 1, 1)
+            vc[base + 4] = (1, 0, 0.0 if directional else quadratic, 0)
+            if slot < min(len(lights), 3):
+                packed[2 * slot] = (*color, 0)
+                packed[2 * slot + 1] = (*position, 0)
+            elif slot == 3 and len(lights) == 4:  # the fourth light rides in the six w lanes
+                packed[:, 3] = (*color, *position)
+        luminance = min(max(float(np.dot(ambient, (0.30, 0.59, 0.11))), 0.0), 1.0)
+        return vc, camera, cube, packed, luminance
+
+    def draw(self, region_3d, matrix, lights, ambient):
+        """Draw into the bound Blender view; ``matrix`` places model space in the scene, ``lights``/``ambient`` as
+        ``compiled_preview.hlmv_lights`` gives them."""
+        self._collect()
+        light_count = len(lights)
+        for slot in self.slots:
+            self._plan(slot, light_count)
+        frame = self._frame(region_3d, matrix, lights, ambient)
+        # Eye look: at the camera; else rest forward. shortcut: HLMV looks 32 units along the "eyes" attachment
+        # then (at the camera without one), which needs CompiledPreview to expose attachments
+        target = np.array([frame[1]], np.float32) if self.eye_look else None
+        eyes = self.session.eyes(self.pose, target) if any(eyeball >= 0 for _, eyeball, _ in self.groups) else None
+        drawn = [(self.slots[texture], eyeball, indices) for texture, eyeball, indices in self.groups
+                 if self.slots[texture].plan is not None]
+        # studiorender: opaque meshes first, then the translucent ones in mesh order
+        for slot, eyeball, indices in sorted(drawn, key=lambda item: item[0].plan['blend'] != 'NONE'):
+            self._draw_group(slot, eyeball, indices, frame, eyes, light_count)
+
+    def _draw_group(self, slot, eyeball, indices, frame, eyes, light_count):
+        vc, camera, cube, packed, luminance = frame
+        plan = slot.plan
+        registers = slot.registers.copy()
+        for row, value in vc.items():
+            registers[row] = value
+        if plan['camera_pc'] is not None:  # w keeps the plan's own (the generic shaders' base-alpha opacity)
+            registers[_VC + plan['camera_pc'], :3] = camera
+        if plan['ambient_pc'] is not None:
+            registers[_VC + plan['ambient_pc']:_VC + plan['ambient_pc'] + 6] = cube
+        if plan['lights_pc'] is not None:
+            registers[_VC + plan['lights_pc']:_VC + plan['lights_pc'] + 6] = packed
+        if plan['luminance_pc'] is not None:
+            registers[_VC + plan['luminance_pc']] = luminance
+        if eyes is not None and 0 <= eyeball < len(eyes):
+            for row, part in plan['eye_vc']:
+                registers[row] = eyes[eyeball, part]
+            for row, part in plan['eye_pc']:
+                registers[_VC + row] = eyes[eyeball, part]
+        data = gpu.types.Buffer('FLOAT', registers.size, registers.ravel())
+        if slot.ubo is None:
+            slot.ubo = gpu.types.GPUUniformBuf(data)
+        else:
+            slot.ubo.update(data)
+        program = slot.program
+        program.bind()
+        program.uniform_block('sfm', slot.ubo)
+        for name in plan['light_uniforms']:  # i0: light count; bN: light slot N is on
+            program.uniform_int(name, light_count if name == 'i0' else int(int(name[1:]) < light_count))
+        program.uniform_int('sio_alpha_test', int(plan['alpha_test'] is not None))
+        program.uniform_float('sio_alpha_ref', plan['alpha_test'] or 0.0)
+        samplers = {unit: name for unit, _, name in plan['samplers']}
+        for unit, key, srgb, cube, opaque, fallback in slot.textures:
+            if unit in samplers:
+                program.uniform_sampler(samplers[unit], self._texture(key, srgb, cube, opaque, fallback))
+        gpu.state.blend_set(_BLEND.get(plan['blend'], 'ALPHA'))
+        gpu.state.depth_test_set('NONE' if plan['ignore_z'] else 'LESS_EQUAL')
+        gpu.state.depth_mask_set(plan['blend'] == 'NONE')
+        # Source's front faces wind clockwise: Blender's back-face culling would remove them
+        gpu.state.face_culling_set('NONE' if plan['no_cull'] else 'FRONT')
+        gpu.types.GPUBatch(type='TRIS', buf=self._buffer(plan['vertex_inputs']), elem=indices).draw(program)

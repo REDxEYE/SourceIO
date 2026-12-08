@@ -9,11 +9,12 @@ import bpy
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe, ModelEntryRecipe)
 from SourceIO.blender_bindings.ui.export_nodes import register_nodes, unregister_nodes
-from SourceIO.blender_bindings.ui.export_nodes.build_graph import GraphResolver
-from SourceIO.blender_bindings.ui.export_nodes.flex_drivers import _shape_targets
-from SourceIO.blender_bindings.ui.export_nodes.flex_graph import (
-    _create_rules, apply_range_scaling, apply_rule_ranges, complete_flex_rules, derive_controller_shapes,
-    bind_flex_rules, expand_stereo_rules)
+from SourceIO.blender_bindings.source1.export_graph.flex_drivers import shape_targets
+from SourceIO.blender_bindings.source1.export_graph.flex_rules import (
+    apply_range_scaling, apply_rule_ranges, bind_flex_rules, complete_flex_rules, derive_controller_shapes,
+    expand_stereo_rules)
+from SourceIO.blender_bindings.source1.export_graph.flex_sync import create_rules
+from SourceIO.blender_bindings.source1.export_graph.resolver import GraphResolver
 
 
 def evaluate(expression, **values):
@@ -24,7 +25,7 @@ def preview(controls, rules, **values):
     """Driver preview value of the one source shape ``smile`` after the flex rules node's rule pipeline."""
     controls, rules = expand_stereo_rules(controls, rules)
     controls = apply_rule_ranges(controls, rules)
-    targets = _shape_targets(apply_range_scaling(rules))
+    targets = shape_targets(apply_range_scaling(rules))
     assert list(targets) == [("face", "smile")], targets
     return evaluate(targets[("face", "smile")], **values)
 
@@ -113,7 +114,7 @@ class FlexEvalTests(unittest.TestCase):
 
     def test_ordinary_rules_are_left_unchanged(self):
         rules = (FlexRuleRecipe('face', 'smile', 'c * 2'),)
-        self.assertEqual(_shape_targets(rules), {('face', 'smile'): 'c * 2'})
+        self.assertEqual(shape_targets(rules), {('face', 'smile'): 'c * 2'})
 
 
     def add_keys(self, *names):
@@ -133,7 +134,7 @@ class FlexEvalTests(unittest.TestCase):
         self.add_keys('blink', 'blink_smile', 'x_smile', 'smile_smile')
         collector = self.tree.nodes.new('SourceIOFlexRulesNode')
         shapes = {block.name for block in self.face.data.shape_keys.key_blocks[1:]}
-        created = _create_rules(self.tree, collector, self.face, shapes, {}, set(), 0, shapes)
+        created = create_rules(self.tree, collector, self.face, shapes, {}, set(), 0, shapes)
         by_shape = {node.shape_name: node for node in created}
         corrective = by_shape['blink_smile']
         self.assertEqual(corrective.bl_idname, 'SourceIOFlexCorrectiveRuleNode')

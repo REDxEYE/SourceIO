@@ -18,14 +18,19 @@ import bpy
 
 from SourceIO.blender_bindings.source1.model_export.prop_qc import FLEX_REFERENCE, FlexRuleSetRecipe
 
+
 # Blender stores driver expressions in a 256 byte buffer
 _MAX_EXPRESSION = 255
+
+
 _STATE_VERSION = 1
+
+
 # Slider object type -> driver target ID type of its data, which holds the controller properties
 _HOST_ID_TYPES = {'MESH': 'MESH', 'ARMATURE': 'ARMATURE'}
 
 
-def _variables(expression, controls):
+def driver_variables(expression, controls):
     """(expression with controllers replaced by short variable names, {variable: controller})."""
     variables = {}
 
@@ -36,7 +41,7 @@ def _variables(expression, controls):
     return FLEX_REFERENCE.sub(replace, expression), {alias: name for name, alias in variables.items()}
 
 
-def _shape_targets(rules):
+def shape_targets(rules):
     """{(object, shape key): expression} for the shape keys that exist in Blender.
 
     Generated halves of one source key (range parts, stereo sides) are summed, each by its own delta scale; stereo
@@ -81,15 +86,8 @@ def _set_property(data, name, control):
                                        soft_max=control.maximum, default=data[name])
 
 
-def build_flex_drivers(rule_set: FlexRuleSetRecipe, slider_object=None) -> dict:
-    """Create controller properties, sliders and shape key drivers; returns the state record.
-
-    slider_object: mesh or armature object (the model's skeleton) holding the controller properties and sliders (default: the mesh with the most rules).
-    Raises ValueError, before changing anything, when an object, shape key or expression can't be used.
-    """
-    if not hasattr(bpy.types.Object, "flex_controllers"):
-        raise ValueError("SourceIO's flex controller properties are not registered")
-    targets = _shape_targets(rule_set.rules)
+def _target_objects(targets):
+    """{object name: mesh object} of the shape keys in ``targets``; raises when one can't be driven."""
     objects = {}
     for object_name, shape in targets:
         obj = bpy.data.objects.get(object_name)
@@ -101,6 +99,11 @@ def build_flex_drivers(rule_set: FlexRuleSetRecipe, slider_object=None) -> dict:
         if keys.library is not None or obj.data.library is not None:
             raise ValueError(f"{object_name!r} is linked from a library; make it local first")
         objects[object_name] = obj
+    return objects
+
+
+def _slider_host(slider_object, targets, objects):
+    """Object that gets the controller properties and sliders."""
     counts = {}
     for object_name, _ in targets:
         counts[object_name] = counts.get(object_name, 0) + 1
@@ -109,63 +112,95 @@ def build_flex_drivers(rule_set: FlexRuleSetRecipe, slider_object=None) -> dict:
         raise ValueError("The flex rules target no shape keys")
     if host.type not in _HOST_ID_TYPES:
         raise ValueError(f"Slider object {host.name!r} must be a mesh or armature object")
-    controls = {control.name: control for control in rule_set.controls}
+    return host
+
+
+def _prepare_drivers(targets, objects, controls):
+    """(mesh object, shape key, driver expression, {variable: controller}) per target."""
     prepared = []
     for (object_name, shape), expression in targets.items():
-        text, variables = _variables(expression, controls)
+        text, variables = driver_variables(expression, controls)
         if len(text.encode()) > _MAX_EXPRESSION:
             raise ValueError(f"The driver expression of {object_name}:{shape} is {len(text.encode())} characters; "
                              f"Blender allows {_MAX_EXPRESSION}")
         prepared.append((objects[object_name], shape, text, variables))
+    return prepared
 
-    # Controller properties and sliders on the slider object
-    data = host.data
+
+def _add_stereo_slider(host, stem, right, left):
+    slider = host.flex_controllers.add()
+    for control in (right, left):
+        _set_property(host.data, control.name, control)
+    slider.name = stem
+    slider.display_name = stem
+    slider.split = True
+    slider.R, slider.L = right.name, left.name
+    slider.minimum, slider.maximum = right.minimum, right.maximum
+    slider.realvalue = False
+    return [right.name, left.name]
+
+
+def _add_plain_slider(host, control):
+    slider = host.flex_controllers.add()
+    _set_property(host.data, control.name, control)
+    slider.name = control.name
+    slider.display_name = control.name
+    slider.minimum, slider.maximum = control.minimum, control.maximum
+    slider.realvalue = True
+    return [control.name]
+
+
+def _add_sliders(host, controls):
+    """Controller properties and sliders on the slider object; returns the property names."""
     properties = []
+    for item in _slider_pairs(controls):
+        if item[0] == "stereo":
+            properties += _add_stereo_slider(host, *item[1:])
+        else:
+            properties += _add_plain_slider(host, item[1])
+    host["sourceio_flex_preview"] = True
+    return properties
+
+
+def _add_driver(host, obj, shape, text, variables):
+    block = obj.data.shape_keys.key_blocks[shape]
+    block.driver_remove("value")
+    curve = block.driver_add("value")
+    for modifier in list(curve.modifiers):
+        curve.modifiers.remove(modifier)
+    driver = curve.driver
+    driver.type = 'SCRIPTED'
+    for variable, controller in variables.items():
+        var = driver.variables.new()
+        var.name = variable
+        var.type = 'SINGLE_PROP'
+        var.targets[0].id_type = _HOST_ID_TYPES[host.type]
+        var.targets[0].id = host.data
+        var.targets[0].data_path = f'["{controller}"]'
+    driver.expression = text
+
+
+def build_flex_drivers(rule_set: FlexRuleSetRecipe, slider_object=None) -> dict:
+    """Create controller properties, sliders and shape key drivers; returns the state record.
+
+    slider_object: mesh or armature object (the model's skeleton) holding the controller properties and sliders (default: the mesh with the most rules).
+    Raises ValueError, before changing anything, when an object, shape key or expression can't be used.
+    """
+    if not hasattr(bpy.types.Object, "flex_controllers"):
+        raise ValueError("SourceIO's flex controller properties are not registered")
+    targets = shape_targets(rule_set.rules)
+    objects = _target_objects(targets)
+    host = _slider_host(slider_object, targets, objects)
+    prepared = _prepare_drivers(targets, objects, {control.name: control for control in rule_set.controls})
     if host.get("sourceio_flex_preview") is not None or len(host.flex_controllers):
         raise ValueError(f"{host.name!r} already has flex controller sliders; pick another slider object")
-    for item in _slider_pairs(rule_set.controls):
-        slider = host.flex_controllers.add()
-        if item[0] == "stereo":
-            _, stem, right, left = item
-            for control in (right, left):
-                _set_property(data, control.name, control)
-                properties.append(control.name)
-            slider.name = stem
-            slider.display_name = stem
-            slider.split = True
-            slider.R, slider.L = right.name, left.name
-            slider.minimum, slider.maximum = right.minimum, right.maximum
-            slider.realvalue = False
-        else:
-            control = item[1]
-            _set_property(data, control.name, control)
-            properties.append(control.name)
-            slider.name = control.name
-            slider.display_name = control.name
-            slider.minimum, slider.maximum = control.minimum, control.maximum
-            slider.realvalue = True
-    host["sourceio_flex_preview"] = True
-
+    properties = _add_sliders(host, rule_set.controls)
     driven = {}
     for obj, shape, text, variables in prepared:
-        block = obj.data.shape_keys.key_blocks[shape]
-        block.driver_remove("value")
-        curve = block.driver_add("value")
-        for modifier in list(curve.modifiers):
-            curve.modifiers.remove(modifier)
-        driver = curve.driver
-        driver.type = 'SCRIPTED'
-        for variable, controller in variables.items():
-            var = driver.variables.new()
-            var.name = variable
-            var.type = 'SINGLE_PROP'
-            var.targets[0].id_type = _HOST_ID_TYPES[host.type]
-            var.targets[0].id = data
-            var.targets[0].data_path = f'["{controller}"]'
-        driver.expression = text
+        _add_driver(host, obj, shape, text, variables)
         driven.setdefault(obj.name, []).append(shape)
     # Python-set ID properties don't reach the evaluated copy until the ID is tagged; drivers reading them stay invalid
-    data.update_tag()
+    host.data.update_tag()
     return {"version": _STATE_VERSION, "slider_object": host.name, "properties": properties, "driven": driven}
 
 
@@ -211,7 +246,7 @@ _toggling = False
 
 def apply_node_drivers(node) -> None:
     """(Re)build the drivers of a Flex rules node; errors are shown on the node and turn the toggle off."""
-    from .build_graph import GraphResolver
+    from SourceIO.blender_bindings.source1.export_graph.resolver import GraphResolver
     global _toggling
     remove_flex_drivers(load_state(node.driver_state))
     node.driver_state = ""
@@ -235,7 +270,9 @@ def clear_node_drivers(node) -> None:
     node.driver_state = ""
 
 
-def drivers_toggled(node, context) -> None:
+def drivers_toggled(node) -> None:
+    """Update callback of the node's ``use_drivers``: install or remove its drivers (not while ``apply_node_drivers``
+    turns the toggle off itself)."""
     if _toggling:
         return
     if node.use_drivers:
@@ -243,39 +280,3 @@ def drivers_toggled(node, context) -> None:
     else:
         node.driver_error = ""
         clear_node_drivers(node)
-
-
-def draw_driver_toggle(node, layout) -> None:
-    row = layout.row(align=True)
-    row.prop(node, "use_drivers", toggle=True, icon='DRIVER')
-    if node.use_drivers:
-        op = row.operator(SOURCEIO_OT_refresh_flex_drivers.bl_idname, text="", icon='FILE_REFRESH')
-        op.tree_name, op.node_name = node.id_data.name, node.name
-    layout.prop(node, "driver_object")
-    if node.driver_error:
-        layout.label(text=node.driver_error, icon='ERROR')
-
-
-class SOURCEIO_OT_refresh_flex_drivers(bpy.types.Operator):
-    bl_idname = "sourceio.refresh_flex_drivers"
-    bl_label = "Refresh flex drivers"
-    bl_description = "Rebuild the shape key drivers and sliders from the current flex rules"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    tree_name: bpy.props.StringProperty(options={'HIDDEN'})
-    node_name: bpy.props.StringProperty(options={'HIDDEN'})
-
-    def execute(self, context):
-        tree = bpy.data.node_groups.get(self.tree_name)
-        node = tree.nodes.get(self.node_name) if tree is not None else None
-        if node is None or node.bl_idname != "SourceIOFlexRulesNode":
-            self.report({'ERROR'}, "Flex rules node not found")
-            return {'CANCELLED'}
-        apply_node_drivers(node)
-        if node.driver_error:
-            self.report({'ERROR'}, node.driver_error)
-            return {'CANCELLED'}
-        return {'FINISHED'}
-
-
-classes = (SOURCEIO_OT_refresh_flex_drivers,)

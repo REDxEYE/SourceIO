@@ -2,25 +2,14 @@
 exported model."""
 
 import bpy
-from bpy.types import Node, Operator
-from mathutils import Matrix, Vector
+from bpy.types import Node
 
+from SourceIO.blender_bindings.source1.export_graph.resolver import many_inputs
 from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import (
-    BONE_FIELDS, DEFAULT_HIDDEN_GROUPS, LIMB_FIELDS, SIDES, ConstraintRecipe,
-    FingerRecipe, FKChainRecipe, IKChainRecipe, IKRigRecipe, biped_limbs,
-    default_pole_positions, detect_biped)
-from SourceIO.blender_bindings.utils.bpy_utils import is_blender_5
-from .prop_nodes import (
-    _attach_to_bone, _connected_armature, _many, _model_outputs, _PropNode,
-    _PropSocket)
-
-# Side fields the rig node had before its limbs became IK chain nodes.
-LEGACY_LIMB_FIELDS = tuple(f"{name}_{side.lower()}" for side, _ in SIDES
-                           for name in LIMB_FIELDS)
-LEGACY_POLE_FIELDS = {
-    ("ARM", "R"): "elbow_pole_r", ("LEG", "R"): "knee_pole_r",
-    ("ARM", "L"): "elbow_pole_l", ("LEG", "L"): "knee_pole_l"}
+    BONE_FIELDS, DEFAULT_HIDDEN_GROUPS, ConstraintRecipe, FingerRecipe, FKChainRecipe, IKChainRecipe, IKRigRecipe)
+from .base_node import SourceIOModelTreeNode, draw_bone_prop
+from .prop_nodes import PropSocket
 
 
 def _pole_property(label):
@@ -34,25 +23,25 @@ def _pole(obj):
     return None if obj is None else tuple(rest_world_matrix(obj).translation)
 
 
-class SourceIOSfmRigSocket(_PropSocket):
+class SourceIOSfmRigSocket(PropSocket):
     bl_idname = "SourceIOSfmRigSocket"
     bl_label = "SFM IK rig"
     color = (0.25, 0.75, 0.55, 1.0)
 
 
-class SourceIOSfmIkChainSocket(_PropSocket):
+class SourceIOSfmIkChainSocket(PropSocket):
     bl_idname = "SourceIOSfmIkChainSocket"
     bl_label = "SFM IK chain"
     color = (0.55, 0.75, 0.25, 1.0)
 
 
-class SourceIOSfmFkChainSocket(_PropSocket):
+class SourceIOSfmFkChainSocket(PropSocket):
     bl_idname = "SourceIOSfmFkChainSocket"
     bl_label = "SFM FK chain"
     color = (0.75, 0.65, 0.25, 1.0)
 
 
-class SourceIOSfmConstraintSocket(_PropSocket):
+class SourceIOSfmConstraintSocket(PropSocket):
     bl_idname = "SourceIOSfmConstraintSocket"
     bl_label = "SFM constraint"
     color = (0.75, 0.35, 0.35, 1.0)
@@ -65,18 +54,15 @@ RIG_INPUTS = (("SourceIOSfmIkChainSocket", "IK chains"),
               ("SourceIOSfmConstraintSocket", "Constraints"))
 
 
-def _bone_prop(layout, node, name, armature, text=None):
-    if armature is not None:
-        layout.prop_search(node, name, armature.data, "bones", text=text)
-    else:
-        layout.prop(node, name, text=text)
+def _csv(text):
+    return tuple(name.strip() for name in text.split(",") if name.strip())
 
 
 def _bone_property(label, description=""):
     return bpy.props.StringProperty(name=label, description=description)
 
 
-class SourceIOSfmIkRigNode(_PropNode, Node):
+class SourceIOSfmIkRigNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmIkRigNode"
     bl_label = "SFM IK rig"
 
@@ -141,7 +127,7 @@ class SourceIOSfmIkRigNode(_PropNode, Node):
         layout.prop(self, "script_name")
         body = layout.column(align=True)
         for name in ("pelvis", "chest", "head"):
-            _bone_prop(body, self, name, self.armature)
+            draw_bone_prop(body, self, name, self.armature)
         layout.prop(self, "foot_roll")
         layout.prop(self, "hidden_groups")
         layout.prop(self, "hide_driven_bones")
@@ -149,23 +135,18 @@ class SourceIOSfmIkRigNode(_PropNode, Node):
 
     def recipe(self, resolve=None):
         try:
-            parts = _many(self, "Constraints", resolve,
-                          (ConstraintRecipe, FingerRecipe))
+            parts = many_inputs(self, "Constraints", resolve, (ConstraintRecipe, FingerRecipe))
             return IKRigRecipe(
-                chains=_many(self, "IK chains", resolve, IKChainRecipe),
-                fk_chains=_many(self, "FK chains", resolve, FKChainRecipe),
+                chains=many_inputs(self, "IK chains", resolve, IKChainRecipe),
+                fk_chains=many_inputs(self, "FK chains", resolve, FKChainRecipe),
                 fingers=tuple(part for part in parts
                               if isinstance(part, FingerRecipe)),
                 constraints=tuple(part for part in parts
                                   if isinstance(part, ConstraintRecipe)),
                 script_name=self.script_name.strip(), foot_roll=self.foot_roll,
-                hidden_groups=tuple(
-                    name.strip() for name in self.hidden_groups.split(",")
-                    if name.strip()),
+                hidden_groups=_csv(self.hidden_groups),
                 hide_driven_bones=self.hide_driven_bones,
-                hidden_bones=tuple(
-                    name.strip() for name in self.hidden_bones.split(",")
-                    if name.strip()),
+                hidden_bones=_csv(self.hidden_bones),
                 **{name: getattr(self, name).strip() for name in BONE_FIELDS})
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
@@ -180,7 +161,7 @@ def _rig_armature(node):
     return None
 
 
-class SourceIOSfmIkChainNode(_PropNode, Node):
+class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmIkChainNode"
     bl_label = "SFM IK chain"
 
@@ -228,12 +209,12 @@ class SourceIOSfmIkChainNode(_PropNode, Node):
         layout.prop(self, "chain_name")
         armature = _rig_armature(self)
         if self.kind == "ARM":
-            _bone_prop(layout, self, "collar_bone", armature)
-        _bone_prop(layout, self, "start_bone", armature)
-        _bone_prop(layout, self, "end_bone", armature)
+            draw_bone_prop(layout, self, "collar_bone", armature)
+        draw_bone_prop(layout, self, "start_bone", armature)
+        draw_bone_prop(layout, self, "end_bone", armature)
         layout.prop(self, "pole_target")
         if self.kind == "LEG":
-            _bone_prop(layout, self, "toe_bone", armature)
+            draw_bone_prop(layout, self, "toe_bone", armature)
             if self.toe_bone.strip():
                 layout.prop(self, "heel_attachment")
         layout.prop(self, "group")
@@ -253,7 +234,7 @@ class SourceIOSfmIkChainNode(_PropNode, Node):
             raise ValueError(f"{self.name}: {exc}") from exc
 
 
-class SourceIOSfmFkChainNode(_PropNode, Node):
+class SourceIOSfmFkChainNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmFkChainNode"
     bl_label = "SFM FK chain"
 
@@ -277,8 +258,8 @@ class SourceIOSfmFkChainNode(_PropNode, Node):
     def draw_buttons(self, context, layout):
         layout.prop(self, "chain_name")
         armature = _rig_armature(self)
-        _bone_prop(layout, self, "start_bone", armature)
-        _bone_prop(layout, self, "end_bone", armature)
+        draw_bone_prop(layout, self, "start_bone", armature)
+        draw_bone_prop(layout, self, "end_bone", armature)
         layout.prop(self, "group")
 
     def recipe(self, resolve=None):
@@ -295,7 +276,7 @@ _CURL_AXES = {"X": (1.0, 0.0, 0.0), "-X": (-1.0, 0.0, 0.0),
               "Z": (0.0, 0.0, 1.0), "-Z": (0.0, 0.0, -1.0)}
 
 
-class SourceIOSfmFingerNode(_PropNode, Node):
+class SourceIOSfmFingerNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmFingerNode"
     bl_label = "SFM finger"
 
@@ -332,8 +313,8 @@ class SourceIOSfmFingerNode(_PropNode, Node):
     def draw_buttons(self, context, layout):
         layout.prop(self, "finger_name")
         armature = _rig_armature(self)
-        _bone_prop(layout, self, "start_bone", armature)
-        _bone_prop(layout, self, "end_bone", armature)
+        draw_bone_prop(layout, self, "start_bone", armature)
+        draw_bone_prop(layout, self, "end_bone", armature)
         layout.prop(self, "group")
         layout.prop(self, "curl_axis")
         layout.prop(self, "curl_angle")
@@ -350,7 +331,7 @@ class SourceIOSfmFingerNode(_PropNode, Node):
             raise ValueError(f"{self.name}: {exc}") from exc
 
 
-class SourceIOSfmConstraintNode(_PropNode, Node):
+class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmConstraintNode"
     bl_label = "SFM constraint"
 
@@ -398,7 +379,7 @@ class SourceIOSfmConstraintNode(_PropNode, Node):
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "kind")
-        _bone_prop(layout, self, "slave", _rig_armature(self))
+        draw_bone_prop(layout, self, "slave", _rig_armature(self))
         if self.kind == "ROTATION":
             for name in ("slider_name", "axis", "degrees", "slider_default",
                          "group"):
@@ -407,366 +388,36 @@ class SourceIOSfmConstraintNode(_PropNode, Node):
             layout.prop(self, "targets")
             layout.prop(self, "maintain_offset")
 
+    def _targets(self):
+        """``(name, weight)`` of the comma separated targets; the weight defaults to 1."""
+        targets = []
+        for item in self.targets.split(","):
+            name, _, weight = item.partition("=")
+            if not item.strip():
+                continue
+            try:
+                targets.append((name.strip(), float(weight) if weight.strip() else 1.0))
+            except ValueError:
+                raise ValueError(f"target weight {weight.strip()!r} is not a number") from None
+        return tuple(targets)
+
+    def _rotation_recipe(self):
+        return ConstraintRecipe(
+            "ROTATION", self.slave.strip(), name=self.slider_name.strip(),
+            axis=tuple(float(self.axis == axis) for axis in "XYZ"), degrees=self.degrees,
+            default=self.slider_default, group=self.group.strip())
+
     def recipe(self, resolve=None):
         try:
             if self.kind == "ROTATION":
-                return ConstraintRecipe(
-                    "ROTATION", self.slave.strip(),
-                    name=self.slider_name.strip(),
-                    axis=tuple(float(self.axis == axis) for axis in "XYZ"),
-                    degrees=self.degrees,
-                    default=self.slider_default, group=self.group.strip())
-            targets = []
-            for item in self.targets.split(","):
-                name, _, weight = item.partition("=")
-                if not item.strip():
-                    continue
-                try:
-                    targets.append((
-                        name.strip(),
-                        float(weight) if weight.strip() else 1.0))
-                except ValueError:
-                    raise ValueError(
-                        f"target weight {weight.strip()!r} is not a number"
-                    ) from None
-            return ConstraintRecipe(
-                self.kind, self.slave.strip(), tuple(targets),
-                self.maintain_offset)
+                return self._rotation_recipe()
+            return ConstraintRecipe(self.kind, self.slave.strip(), self._targets(), self.maintain_offset)
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
-
-
-def _chain_nodes(node):
-    """IK chain nodes feeding a rig node."""
-    from ..build_graph import _upstream_nodes
-    return [chain for chain in _upstream_nodes(node)
-            if isinstance(chain, SourceIOSfmIkChainNode)]
-
-
-def add_limb_chains(tree, node, limbs, poles=None):
-    """Add an IK chain node per ``biped_limbs`` row to a rig node, unless a
-    chain on the same bones is connected already. Returns the new nodes.
-    """
-    covered = {(chain.start_bone.strip(), chain.end_bone.strip())
-               for chain in _chain_nodes(node)}
-    created = []
-    for kind, name, start, end, collar, toe in limbs:
-        if (start, end) in covered:
-            continue
-        chain = tree.nodes.new('SourceIOSfmIkChainNode')
-        chain.label = f"{dict(SIDES).get(name, name)} {kind.lower()}"
-        chain.kind, chain.chain_name = kind, name
-        chain.start_bone, chain.end_bone = start, end
-        chain.collar_bone, chain.toe_bone = collar, toe
-        chain.pole_target = (poles or {}).get((kind, name))
-        chain.location = (node.location.x - 300,
-                          node.location.y - 260 * len(covered))
-        tree.links.new(chain.outputs['IK chain'], node.inputs['IK chains'])
-        covered.add((start, end))
-        created.append(chain)
-    return created
-
-
-def migrate_rig_nodes(tree):
-    """Bring rig nodes saved by older versions up to date: add the part
-    inputs they lack, move fingers from the Fingers input they briefly had
-    to Constraints, and, on Blender 5, turn the arm and leg fields they used
-    to have into IK chain nodes named R and L, which keeps their control
-    names.
-    """
-    for node in tree.nodes:
-        if (isinstance(node, SourceIOSfmFingerNode) and node.outputs
-                and node.outputs[0].bl_idname
-                != "SourceIOSfmConstraintSocket"):
-            # Socket changes update the tree again, which may remove the
-            # Fingers input, so keep names rather than sockets.
-            targets = [(link.to_node, link.to_socket.name)
-                       for link in node.outputs[0].links]
-            node.outputs.remove(node.outputs[0])
-            output = node.outputs.new("SourceIOSfmConstraintSocket",
-                                      "Constraint")
-            for target, name in targets:
-                if name == "Fingers":
-                    name = "Constraints"
-                if name in target.inputs:
-                    tree.links.new(output, target.inputs[name])
-    for node in tree.nodes:
-        # Adding sockets in init updates the tree before init is done; the
-        # output comes last, so a node without it is still being created.
-        if not isinstance(node, SourceIOSfmIkRigNode) or not node.outputs:
-            continue
-        for socket in [socket for socket in node.inputs
-                       if socket.name == "Fingers"]:
-            for link in socket.links:
-                tree.links.new(link.from_socket, node.inputs["Constraints"])
-            node.inputs.remove(socket)
-        present = {socket.name for socket in node.inputs}
-        for socket_type, name in RIG_INPUTS:
-            if name not in present:
-                node.inputs.new(socket_type, name, use_multi_input=True)
-        # Blender 5 keeps the values of properties a class no longer defines
-        # apart, where they can be found; 4.5 graphs are left to the user.
-        if not is_blender_5():
-            continue
-        stored = node.bl_system_properties_get()
-        if stored is None:
-            continue
-        legacy = LEGACY_LIMB_FIELDS + tuple(LEGACY_POLE_FIELDS.values())
-        found = {name: stored[name] for name in legacy if name in stored}
-        if not found:
-            continue
-        for name in found:
-            del stored[name]
-        limbs = biped_limbs({name: value for name, value in found.items()
-                             if isinstance(value, str)})
-        add_limb_chains(tree, node, limbs, {
-            key: found.get(name) for key, name in LEGACY_POLE_FIELDS.items()})
-
-
-def detect_rig_bones(tree, node, armature):
-    """Fill pelvis, chest and head of a rig node and add an IK chain node for
-    every detected arm and leg that has none. Returns the new chain nodes,
-    the number of limbs found and the names of what was not found.
-    """
-    node.armature = armature
-    parents = {bone.name: bone.parent.name if bone.parent else None
-               for bone in armature.data.bones}
-    found = detect_biped(parents)
-    for name in BONE_FIELDS:
-        if found[name]:  # keep hand-picked bones detection cannot find
-            setattr(node, name, found[name])
-    limbs = biped_limbs(found)
-    created = add_limb_chains(tree, node, limbs)
-    missing = [name for name in BONE_FIELDS if not getattr(node, name)]
-    sides = {(kind, name) for kind, name, *_ in limbs}
-    missing += [f"{word.lower()} {kind.lower()}"
-                for kind in ("ARM", "LEG") for side, word in SIDES
-                if (kind, side) not in sides]
-    return created, len(limbs), missing
-
-
-def _rig_limbs(node, armature):
-    """IK limbs of the chain nodes of a rig node that fit the armature.
-
-    Returns ``(chain node, pole property, chain recipe)`` rows and a
-    ``(kind, "limb: reason")`` row for every limb that was skipped.
-    """
-    bones = armature.data.bones
-    candidates = []
-    for chain in _chain_nodes(node):
-        is_leg = chain.kind == "LEG"
-        candidates.append((
-            chain, "pole_target", chain.label or chain.name,
-            (chain.chain_name.strip(), chain.start_bone.strip(),
-             chain.end_bone.strip(), chain.kind),
-            dict(toe=chain.toe_bone.strip() if is_leg else "",
-                 heel_attachment=(chain.heel_attachment.strip()
-                                  if is_leg else ""))))
-    limbs, skipped = [], []
-    for owner, pole, label, args, kwargs in candidates:
-        _, start, end, kind = args
-        toe = kwargs["toe"]
-        missing = [name for name in (start, end, toe)
-                   if name and name not in bones]
-        try:
-            if not start or not end:
-                raise ValueError("needs a start and an end bone")
-            if missing:
-                raise ValueError("not in the armature: " + ", ".join(missing))
-            middle = bones[end].parent
-            if middle is None or middle.parent != bones[start]:
-                raise ValueError(f"{end!r} must be the grandchild of "
-                                 f"{start!r}")
-            limbs.append((owner, pole, IKChainRecipe(*args, **kwargs)))
-        except ValueError as exc:
-            skipped.append((kind, f"{label}: {exc}"))
-    return limbs, skipped
-
-
-def create_pole_targets(node, armature, scene):
-    """Give every IK limb without a pole target an empty where the script
-    would put the pole control. Returns the number created, the number that
-    already had one and the skipped limbs.
-    """
-    limbs, skipped = _rig_limbs(node, armature)
-    skipped = [text for _, text in skipped]
-    bones = armature.data.bones
-    world = armature.matrix_world
-    parents = {bone.name: bone.parent.name if bone.parent else None
-               for bone in bones}
-    positions = {bone.name: tuple(world @ bone.head_local) for bone in bones}
-    defaults = default_pole_positions(
-        [chain for _, _, chain in limbs], parents, positions)
-    collections = armature.users_collection or (scene.collection,)
-    made = existing = 0
-    for (owner, pole, chain), position in zip(limbs, defaults):
-        if getattr(owner, pole) is not None:
-            existing += 1
-            continue
-        middle = armature.pose.bones[parents[chain.end]]
-        handle = {"ARM": f"rig_elbow_{chain.name}",
-                  "LEG": f"rig_knee_{chain.name}",
-                  "CHAIN": f"rig_{chain.name}_pole"}[chain.kind]
-        empty = bpy.data.objects.new(f"{armature.name}_{handle}", None)
-        empty.empty_display_type = 'ARROWS'
-        empty.empty_display_size = 0.1 * (
-            Vector(position) - Vector(positions[middle.name])).length
-        for collection in collections:
-            collection.objects.link(empty)
-        # Parented to the middle bone so the marker follows the pose.
-        _attach_to_bone(empty, armature, middle.name,
-                        Matrix.Translation(position))
-        setattr(owner, pole, empty)
-        made += 1
-    return made, existing, skipped
-
-
-def create_heel_attachments(tree, node, armature, scene):
-    """Add the missing heel Attachment nodes of every leg with a toe bone to
-    the model outputs of the rig, each with an empty on the foot bone to move
-    it with. Returns the number created, the number that already existed and
-    the skipped legs.
-    """
-    from .prop_nodes import SourceIOPropAttachmentNode, spawn_attachment_empty
-    limbs, skipped = _rig_limbs(node, armature)
-    skipped = [text for kind, text in skipped if kind == "LEG"]
-    bones = armature.data.bones
-    made = existing = 0
-    for output in _model_outputs(tree, node):
-        socket = output.inputs['Attachments']
-        names = {link.from_node.attachment_name.strip()
-                 for link in socket.links
-                 if isinstance(link.from_node, SourceIOPropAttachmentNode)}
-        for _, _, chain in limbs:
-            name = chain.heel_attachment or f"pvt_heel_{chain.name}"
-            if chain.kind != "LEG":
-                continue
-            if not chain.toe:
-                skipped.append(f"leg {chain.name}: needs a toe bone")
-                continue
-            if name in names:
-                existing += 1
-                continue
-            foot, toe = bones[chain.end], bones[chain.toe]
-            # Under the ankle, at the height of the toe bone.
-            heel = foot.head_local.copy()
-            heel.z = min(toe.head_local.z, toe.tail_local.z)
-            attachment = tree.nodes.new('SourceIOPropAttachmentNode')
-            attachment.attachment_name = name
-            attachment.armature = armature
-            attachment.bone = foot.name
-            attachment.position = foot.matrix_local.inverted() @ heel
-            attachment.location = (
-                output.location.x - 260,
-                output.location.y - 420 - 180 * len(names))
-            tree.links.new(attachment.outputs['Attachment'], socket)
-            spawn_attachment_empty(tree, attachment, scene)
-            names.add(name)
-            made += 1
-    return made, existing, skipped
-
-
-class _RigNodeOperator(Operator):
-    bl_options = {'REGISTER', 'UNDO'}
-    rig_node: bpy.props.StringProperty()
-
-    @classmethod
-    def poll(cls, context):
-        space = context.space_data
-        return bool(space and space.type == 'NODE_EDITOR' and
-                    space.edit_tree and
-                    space.edit_tree.bl_idname == 'sourceio.model_definition')
-
-    def _target(self, context):
-        """The rig node and its armature, or a reported error."""
-        tree = context.space_data.edit_tree
-        node = tree.nodes.get(self.rig_node) or context.active_node
-        if not isinstance(node, SourceIOSfmIkRigNode):
-            self.report({'ERROR'}, 'Select an SFM IK rig node')
-            return tree, None, None
-        armature = node.armature or _connected_armature(tree, node)
-        if armature is None:
-            self.report({'ERROR'},
-                        'Pick an armature, or connect the rig to a model '
-                        'output with rigged geometry')
-            return tree, None, None
-        return tree, node, armature
-
-    def _report(self, made, existing, what, skipped):
-        message = f'Created {made} {what}'
-        if existing:
-            message += f', {existing} already exist'
-        if skipped:
-            message += '; skipped ' + '; '.join(skipped)
-        self.report({'WARNING'} if skipped else {'INFO'}, message)
-
-
-class SourceIO_OP_DetectSfmRigBones(_RigNodeOperator):
-    bl_idname = "sourceio.detect_sfm_rig_bones"
-    bl_label = "Detect bones"
-    bl_description = (
-        "Fill pelvis, chest and head from the armature (the node's, or the "
-        "rig of the connected model output) and add an IK chain node for "
-        "every arm and leg found. Hands, feet, pelvis and head are found by "
-        "name, the rest by hierarchy")
-
-    def execute(self, context):
-        tree, node, armature = self._target(context)
-        if node is None:
-            return {'CANCELLED'}
-        created, found, missing = detect_rig_bones(tree, node, armature)
-        message = (f'{armature.name}: added {len(created)} IK chains, '
-                   f'{found - len(created)} already connected')
-        if missing:
-            message += '; not found: ' + ', '.join(missing)
-        self.report({'WARNING'} if missing else {'INFO'}, message)
-        return {'FINISHED'}
-
-
-class SourceIO_OP_CreateSfmPoleTargets(_RigNodeOperator):
-    bl_idname = "sourceio.create_sfm_pole_targets"
-    bl_label = "Pole targets"
-    bl_description = (
-        "Create an empty for every knee, elbow and chain pole control that "
-        "has none, where the rig would put it by itself. Move the empties to "
-        "choose the direction each limb bends in")
-
-    def execute(self, context):
-        tree, node, armature = self._target(context)
-        if node is None:
-            return {'CANCELLED'}
-        made, existing, skipped = create_pole_targets(
-            node, armature, context.scene)
-        self._report(made, existing, 'pole targets', skipped)
-        return {'FINISHED'}
-
-
-class SourceIO_OP_CreateSfmHeelAttachments(_RigNodeOperator):
-    bl_idname = "sourceio.create_sfm_heel_attachments"
-    bl_label = "Heel attachments"
-    bl_description = (
-        "Add the heel attachment the foot roll slider needs for every leg "
-        "with a toe bone, as Attachment nodes on the connected model output. "
-        "They are placed under the ankle at the height of the toe bone")
-
-    def execute(self, context):
-        tree, node, armature = self._target(context)
-        if node is None:
-            return {'CANCELLED'}
-        if not _model_outputs(tree, node):
-            self.report({'ERROR'}, 'Connect the rig to a model output first')
-            return {'CANCELLED'}
-        made, existing, skipped = create_heel_attachments(
-            tree, node, armature, context.scene)
-        self._report(made, existing, 'heel attachments', skipped)
-        return {'FINISHED'}
 
 
 sockets = (SourceIOSfmRigSocket, SourceIOSfmIkChainSocket,
            SourceIOSfmFkChainSocket, SourceIOSfmConstraintSocket)
 classes = sockets + (SourceIOSfmIkRigNode, SourceIOSfmIkChainNode,
                      SourceIOSfmFkChainNode, SourceIOSfmFingerNode,
-                     SourceIOSfmConstraintNode,
-                     SourceIO_OP_DetectSfmRigBones,
-                     SourceIO_OP_CreateSfmPoleTargets,
-                     SourceIO_OP_CreateSfmHeelAttachments)
+                     SourceIOSfmConstraintNode)

@@ -7,20 +7,24 @@ and left out; nothing is guessed.
 """
 from __future__ import annotations
 
-import math
 from collections import defaultdict
+import math
 
 import bpy
-
 import numpy as np
 
+from SourceIO.blender_bindings.source1.export_graph.flex_expressions import identifier, stereo_split
 from SourceIO.blender_bindings.source1.model_export.prop_qc import flex_reference
+from SourceIO.blender_bindings.ui.export_nodes.model_tree_nodes import paused_updates
 from SourceIO.library.models.mdl.structs.flex import FlexOpType as Op
-from .flex_graph import _identifier, _stereo_split
-from .model_tree_nodes import paused_updates
+
 
 _ZERO, _ONE = ('c', 0.0), ('c', 1.0)
+
+
 _BINARY = {Op.ADD: 'add', Op.SUB: 'sub', Op.MUL: 'mul', Op.DIV: 'div', Op.MAX: 'max', Op.MIN: 'min'}
+
+
 _MATH = {'add': 'ADD', 'sub': 'SUBTRACT', 'mul': 'MULTIPLY', 'div': 'DIVIDE', 'min': 'MIN', 'max': 'MAX'}
 
 
@@ -64,6 +68,105 @@ def _check_expression_size(tree):
             raise ValueError('expression is too large to expand safely')
         pending.extend((child, depth + 1) for child in item[1:] if isinstance(child, tuple))
 
+
+class _Decoder:
+    """Stack machine over the compiled ops; one handler per opcode builds the expression tree."""
+
+    def __init__(self, flexes, ranges, used, flex_count):
+        self.stack, self.flexes, self.ranges, self.used, self.flex_count = [], flexes, ranges, used, flex_count
+
+    def pop(self, n=1):
+        if len(self.stack) < n:
+            raise ValueError('stack underflow')
+        items = self.stack[-n:]
+        del self.stack[-n:]
+        return items
+
+    def controller(self, index):
+        if not _valid_controller(self.ranges, index):
+            raise ValueError(f'controller {index} is missing or has an empty range')
+        return 'ctrl', index
+
+    def const(self, kind, value):
+        self.stack.append(('c', _f32(value)))
+
+    def fetch_controller(self, kind, value):
+        self.stack.append(self.controller(value))
+
+    def fetch_flex(self, kind, value):
+        self.used.add(value)
+        if not 0 <= value < self.flex_count:
+            raise ValueError('fetch targets a missing flex')
+        if value in self.flexes and self.flexes[value] is None:
+            raise ValueError('depends on a rule that could not be rebuilt')
+        self.stack.append(self.flexes.get(value, _ZERO))
+
+    def binary(self, kind, value):
+        a, b = self.pop(2)
+        self.stack.append((_BINARY[kind], a, b))
+
+    def negate(self, kind, value):
+        self.stack.append(('neg', *self.pop()))
+
+    def combo(self, kind, value):
+        if value < 1:
+            raise ValueError('combo of no values')
+        tree, *rest = self.pop(value)
+        for item in rest:
+            tree = ('mul', tree, item)
+        self.stack.append(tree)
+
+    def dominate(self, kind, value):
+        if value < 1:
+            raise ValueError('dominate without dominators')
+        tree, product, *rest = self.pop(value + 1)
+        for item in rest:
+            product = ('mul', product, item)
+        self.stack.append(('mul', tree, ('sub', _ONE, product)))
+
+    def two_way_0(self, kind, value):
+        self.controller(value)
+        self.stack.append(('remap', ('ctrl', value), -1.0, 0.0, 1.0, 0.0))
+
+    def two_way_1(self, kind, value):
+        self.stack.append(('clamp', self.controller(value), 0.0, 1.0))
+
+    def nway(self, kind, value):
+        *ramp, source = self.pop(5)
+        source = _index(source, len(self.ranges), 'nway multi control')
+        if any(item[0] != 'c' for item in ramp):
+            raise ValueError('nway ramp points must be constants')
+        x, y, z, w = (item[1] for item in ramp)
+        if not x < y <= z < w:
+            raise ValueError('nway ramp is degenerate')
+        self.controller(source), self.controller(value)
+        self.stack.append(('mul', ('min', ('remap', ('ctrl', source), x, y, 0.0, 1.0),
+                                   ('remap', ('ctrl', source), z, w, 1.0, 0.0)), ('ctrl', value)))
+
+    def eyelid(self, kind, value):
+        count = len(self.ranges)
+        up_down, _, close = self.pop(3)
+        close = _index(close, count, 'eyelid close control')
+        close_v = _remap(self.ranges, value, 0.0, 1.0)
+        close = _remap(self.ranges, close, 0.0, 1.0)
+        up_down = _ZERO if up_down == ('c', -1.0) else _remap(
+            self.ranges, _index(up_down, count, 'eyelid gaze control'), -1.0, 1.0)
+        if kind == Op.DME_LOWER_EYELID:
+            weight = ('mul', ('sub', _ONE, ('max', up_down, _ZERO)), ('sub', _ONE, close_v))
+        else:
+            weight = ('mul', ('add', _ONE, ('min', up_down, _ZERO)), close_v)
+        self.stack.append(('mul', weight, close))
+
+
+_OPS = {
+    Op.CONST: _Decoder.const, Op.FETCH1: _Decoder.fetch_controller, Op.FETCH2: _Decoder.fetch_flex,
+    Op.NEG: _Decoder.negate, Op.COMBO: _Decoder.combo, Op.DOMINATE: _Decoder.dominate,
+    Op.TWO_WAY_0: _Decoder.two_way_0, Op.TWO_WAY_1: _Decoder.two_way_1, Op.NWAY: _Decoder.nway,
+    Op.DME_LOWER_EYELID: _Decoder.eyelid, Op.DME_UPPER_EYELID: _Decoder.eyelid,
+    **dict.fromkeys(_BINARY, _Decoder.binary),
+}
+
+
 def decode_rule(ops, flexes, ranges, used, flex_count):
     """Expression tree of one compiled rule.
 
@@ -71,86 +174,15 @@ def decode_rule(ops, flexes, ranges, used, flex_count):
     ``ranges`` lists each controller's (min, max), ``used`` collects the flex indices fetched. Raises
     ValueError for anything malformed or not expressible.
     """
-    stack = []
-    count = len(ranges)
-
-    def pop(n=1):
-        if len(stack) < n:
-            raise ValueError('stack underflow')
-        items = stack[-n:]
-        del stack[-n:]
-        return items
-
-    def controller(index):
-        if not _valid_controller(ranges, index):
-            raise ValueError(f'controller {index} is missing or has an empty range')
-        return 'ctrl', index
-
+    decoder = _Decoder(flexes, ranges, used, flex_count)
     for op in ops:
-        kind, value = op.op, op.value
-        if kind == Op.CONST:
-            stack.append(('c', _f32(value)))
-        elif kind == Op.FETCH1:
-            stack.append(controller(value))
-        elif kind == Op.FETCH2:
-            used.add(value)
-            if not 0 <= value < flex_count:
-                raise ValueError('fetch targets a missing flex')
-            if value in flexes and flexes[value] is None:
-                raise ValueError('depends on a rule that could not be rebuilt')
-            stack.append(flexes.get(value, _ZERO))
-        elif kind in _BINARY:
-            a, b = pop(2)
-            stack.append((_BINARY[kind], a, b))
-        elif kind == Op.NEG:
-            stack.append(('neg', *pop()))
-        elif kind == Op.COMBO:
-            if value < 1:
-                raise ValueError('combo of no values')
-            tree, *rest = pop(value)
-            for item in rest:
-                tree = ('mul', tree, item)
-            stack.append(tree)
-        elif kind == Op.DOMINATE:
-            if value < 1:
-                raise ValueError('dominate without dominators')
-            tree, product, *rest = pop(value + 1)
-            for item in rest:
-                product = ('mul', product, item)
-            stack.append(('mul', tree, ('sub', _ONE, product)))
-        elif kind == Op.TWO_WAY_0:
-            controller(value)
-            stack.append(('remap', ('ctrl', value), -1.0, 0.0, 1.0, 0.0))
-        elif kind == Op.TWO_WAY_1:
-            stack.append(('clamp', controller(value), 0.0, 1.0))
-        elif kind == Op.NWAY:
-            *ramp, source = pop(5)
-            source = _index(source, count, 'nway multi control')
-            if any(item[0] != 'c' for item in ramp):
-                raise ValueError('nway ramp points must be constants')
-            x, y, z, w = (item[1] for item in ramp)
-            if not x < y <= z < w:
-                raise ValueError('nway ramp is degenerate')
-            controller(source), controller(value)
-            stack.append(('mul', ('min', ('remap', ('ctrl', source), x, y, 0.0, 1.0),
-                                  ('remap', ('ctrl', source), z, w, 1.0, 0.0)), ('ctrl', value)))
-        elif kind in (Op.DME_LOWER_EYELID, Op.DME_UPPER_EYELID):
-            up_down, _, close = pop(3)
-            close = _index(close, count, 'eyelid close control')
-            close_v = _remap(ranges, value, 0.0, 1.0)
-            close = _remap(ranges, close, 0.0, 1.0)
-            up_down = _ZERO if up_down == ('c', -1.0) else _remap(
-                ranges, _index(up_down, count, 'eyelid gaze control'), -1.0, 1.0)
-            if kind == Op.DME_LOWER_EYELID:
-                weight = ('mul', ('sub', _ONE, ('max', up_down, _ZERO)), ('sub', _ONE, close_v))
-            else:
-                weight = ('mul', ('add', _ONE, ('min', up_down, _ZERO)), close_v)
-            stack.append(('mul', weight, close))
-        else:
-            raise ValueError(f'opcode {kind.name} has no engine behaviour to rebuild')
-    if len(stack) != 1:
-        raise ValueError(f'rule leaves {len(stack)} values on the stack')
-    return stack[0]
+        handler = _OPS.get(op.op)
+        if handler is None:
+            raise ValueError(f'opcode {op.op.name} has no engine behaviour to rebuild')
+        handler(decoder, op.op, op.value)
+    if len(decoder.stack) != 1:
+        raise ValueError(f'rule leaves {len(decoder.stack)} values on the stack')
+    return decoder.stack[0]
 
 
 # --- pattern recognition --------------------------------------------------------------------------------------------
@@ -331,61 +363,69 @@ class _Emitter:
 
     def emit(self, tree):
         """Socket of the node computing ``tree``."""
-        if tree in self.memo:
-            return self.memo[tree]
-        kind = tree[0]
-        if kind == 'ctrl':
-            result = self.controllers[tree[1]].outputs['Value']
-        elif kind == 'c':
-            result = self.new('SourceIOFlexConstantNode', value=tree[1]).outputs['Value']
-        elif kind == 'ramp':
-            source, low, high = tree[1:]
-            if tree[1:] in self.linear_fades:
-                return self.emit(('xfade', source, low, high, 'LINEAR', 'to'))
-            operation = ('clamp', source, low, high) if (low, high) == (0, 1) else (
-                'remap', source, low, high, 0.0, 1.0)
-            result = self.emit(operation)
-        elif kind == 'xfade':
-            source, minimum, maximum, mode, side = tree[1:]
-            key = tree[1:5]
-            if key not in self.xfades:
-                child = self.emit(source)
-                node = self.new('SourceIOFlexCrossfadeNode', minimum=minimum, maximum=maximum,
-                                interpolation=mode)
-                self.link(child, node, 'Value')
-                self.xfades[key] = node
-            result = self.xfades[key].outputs['To' if side == 'to' else 'From']
-        else:
-            result = self._operation(tree)
-        self.memo[tree] = result
-        return result
+        if tree not in self.memo:
+            self.memo[tree] = _EMITTERS[tree[0]](self, tree)
+        return self.memo[tree]
 
-    def _operation(self, tree):
-        kind = tree[0]
-        if kind == 'inv':
-            child = self.emit(tree[1])
-            node = self.new('SourceIOFlexInvertNode')
-            self.link(child, node, 'Value')
-        elif kind == 'neg':
-            zero, child = self.emit(_ZERO), self.emit(tree[1])
-            node = self.new('SourceIOFlexMathNode', operation='SUBTRACT')
-            self.link(zero, node, 'A')
-            self.link(child, node, 'B')
-        elif kind == 'clamp':
-            child = self.emit(tree[1])
-            node = self.new('SourceIOFlexClampNode', minimum=tree[2], maximum=tree[3])
-            self.link(child, node, 'Value')
-        elif kind == 'remap':
-            child = self.emit(tree[1])
-            node = self.new('SourceIOFlexRemapNode', input_minimum=tree[2], input_maximum=tree[3],
-                            output_minimum=tree[4], output_maximum=tree[5], clamp_input=True)
-            self.link(child, node, 'Value')
-        else:
-            a, b = self.emit(tree[1]), self.emit(tree[2])
-            node = self.new('SourceIOFlexMathNode', operation=_MATH[kind])
-            self.link(a, node, 'A')
-            self.link(b, node, 'B')
+    def _unary(self, idname, tree, **props):
+        child = self.emit(tree[1])
+        node = self.new(idname, **props)
+        self.link(child, node, 'Value')
         return node.outputs['Value']
+
+    def _emit_controller(self, tree):
+        return self.controllers[tree[1]].outputs['Value']
+
+    def _emit_constant(self, tree):
+        return self.new('SourceIOFlexConstantNode', value=tree[1]).outputs['Value']
+
+    def _emit_ramp(self, tree):
+        source, low, high = tree[1:]
+        if tree[1:] in self.linear_fades:
+            return self.emit(('xfade', source, low, high, 'LINEAR', 'to'))
+        return self.emit(('clamp', source, low, high) if (low, high) == (0, 1) else
+                         ('remap', source, low, high, 0.0, 1.0))
+
+    def _emit_crossfade(self, tree):
+        source, minimum, maximum, mode, side = tree[1:]
+        key = tree[1:5]
+        if key not in self.xfades:
+            child = self.emit(source)
+            node = self.new('SourceIOFlexCrossfadeNode', minimum=minimum, maximum=maximum, interpolation=mode)
+            self.link(child, node, 'Value')
+            self.xfades[key] = node
+        return self.xfades[key].outputs['To' if side == 'to' else 'From']
+
+    def _emit_inverse(self, tree):
+        return self._unary('SourceIOFlexInvertNode', tree)
+
+    def _emit_negation(self, tree):
+        zero, child = self.emit(_ZERO), self.emit(tree[1])
+        node = self.new('SourceIOFlexMathNode', operation='SUBTRACT')
+        self.link(zero, node, 'A')
+        self.link(child, node, 'B')
+        return node.outputs['Value']
+
+    def _emit_clamp(self, tree):
+        return self._unary('SourceIOFlexClampNode', tree, minimum=tree[2], maximum=tree[3])
+
+    def _emit_remap(self, tree):
+        return self._unary('SourceIOFlexRemapNode', tree, input_minimum=tree[2], input_maximum=tree[3],
+                           output_minimum=tree[4], output_maximum=tree[5], clamp_input=True)
+
+    def _emit_math(self, tree):
+        a, b = self.emit(tree[1]), self.emit(tree[2])
+        node = self.new('SourceIOFlexMathNode', operation=_MATH[tree[0]])
+        self.link(a, node, 'A')
+        self.link(b, node, 'B')
+        return node.outputs['Value']
+
+
+_EMITTERS = {
+    'ctrl': _Emitter._emit_controller, 'c': _Emitter._emit_constant, 'ramp': _Emitter._emit_ramp,
+    'xfade': _Emitter._emit_crossfade, 'inv': _Emitter._emit_inverse, 'neg': _Emitter._emit_negation,
+    'clamp': _Emitter._emit_clamp, 'remap': _Emitter._emit_remap, **dict.fromkeys(_MATH, _Emitter._emit_math),
+}
 
 
 def _sequences(targets, controllers):
@@ -433,7 +473,7 @@ def _stereo_targets(mdl, ruled):
     for (obj, left), value in ruled.items():
         right = partners.get(left)
         if right is None:
-            side = _stereo_split(left)
+            side = stereo_split(left)
             if side is not None and side[1] == 'L':
                 right = next((name for name in (side[0] + '.R', side[0] + '.r') if (obj, name) in ruled), None)
         if not right or left == right or (obj, right) not in ruled or (obj, left) in used or (obj, right) in used:
@@ -468,7 +508,7 @@ def _controller_base(name):
     try:
         flex_reference(name)
     except ValueError:
-        return _identifier(name)
+        return identifier(name)
     return name
 
 
@@ -493,17 +533,9 @@ def _shared_stereo_controllers(mdl, ranges, ruled, pairs):
     return shared, controllers
 
 
-def add_flex_rules(tree, mdl, objects, warnings):
-    """Create one shared collector for the imported meshes, preserving compiled flex dependencies."""
-    objects = tuple(obj for obj in objects if obj.type == 'MESH' and obj.data.shape_keys)
-    if not objects:
-        return None
+def _decode_rules(mdl, ranges, warnings):
+    """``({flex index: expression tree} of the rules that decode, flex indices other rules fetch)``."""
     names = mdl.flex_names
-    shape_objects = defaultdict(list)
-    for obj in objects:
-        for key in obj.data.shape_keys.key_blocks[1:]:
-            shape_objects[key.name].append(obj)
-    ranges = [(float(item.min), float(item.max)) for item in mdl.flex_controllers]
     flexes, used, final = {}, set(), {}
     for rule in mdl.flex_rules:
         label = names[rule.flex_index] if 0 <= rule.flex_index < len(names) else f'#{rule.flex_index}'
@@ -517,6 +549,12 @@ def add_flex_rules(tree, mdl, objects, warnings):
             flexes[rule.flex_index] = None
             final.pop(rule.flex_index, None)
             warnings.append(f'flex rule {label} not rebuilt: {exc}')
+    return final, used
+
+
+def _rules_by_shape(mdl, shape_objects, final, used, warnings):
+    """``{(mesh object, shape key name): expression tree}`` of the decoded rules that have a shape key to drive."""
+    names = mdl.flex_names
     ruled = {}
     for index, rule_tree in final.items():
         name = names[index]
@@ -530,6 +568,21 @@ def add_flex_rules(tree, mdl, objects, warnings):
     for name in set(names).intersection(shape_objects):
         if any((obj, name) not in ruled for obj in shape_objects[name]):
             warnings.append(f'shape key {name} has no flex rule; export will give it an automatic controller')
+    return ruled
+
+
+def add_flex_rules(tree, mdl, objects, warnings):
+    """Create one shared collector for the imported meshes, preserving compiled flex dependencies."""
+    objects = tuple(obj for obj in objects if obj.type == 'MESH' and obj.data.shape_keys)
+    if not objects:
+        return None
+    shape_objects = defaultdict(list)
+    for obj in objects:
+        for key in obj.data.shape_keys.key_blocks[1:]:
+            shape_objects[key.name].append(obj)
+    ranges = [(float(item.min), float(item.max)) for item in mdl.flex_controllers]
+    final, used = _decode_rules(mdl, ranges, warnings)
+    ruled = _rules_by_shape(mdl, shape_objects, final, used, warnings)
     if not ruled:
         return None
 
@@ -546,12 +599,9 @@ def add_flex_rules(tree, mdl, objects, warnings):
     return group
 
 
-def _populate_rules(tree, collector, mdl, ranges, ruled, warnings):
-    group_id = collector.group_id
-    pairs, targets = _stereo_targets(mdl, ruled)
-    shared, stereo = _shared_stereo_controllers(mdl, ranges, ruled, pairs)
-    controllers, taken = {}, set()
-    emitter = _Emitter(tree, controllers)
+def _emit_controllers(emitter, collector, mdl, ranges, stereo, warnings):
+    """Controller nodes of the compiled controllers, linked to the collector; fills ``emitter.controllers``."""
+    controllers, taken = emitter.controllers, set()
     for index, item in enumerate(mdl.flex_controllers):
         if index - 1 in stereo:
             continue
@@ -563,47 +613,73 @@ def _populate_rules(tree, collector, mdl, ranges, ruled, warnings):
         while name.casefold() in taken:
             name, suffix = f'{base}_{suffix}', suffix + 1
         taken.add(name.casefold())
-        node = emitter.new('SourceIOFlexControllerNode', control_name=name, group_id=group_id,
+        node = emitter.new('SourceIOFlexControllerNode', control_name=name, group_id=collector.group_id,
                            minimum=ranges[index][0], maximum=ranges[index][1], stereo=index in stereo)
         if index not in stereo and name != item.name:
             warnings.append(f'flex controller {item.name!r} was renamed {name!r}')
         controllers[index] = node
     # Multi-input sockets list the newest link first: link in reverse to keep the compiled order.
     for node in reversed(list(controllers.values())):
-        tree.links.new(node.outputs['Controller'], collector.inputs['Controllers'])
+        emitter.tree.links.new(node.outputs['Controller'], collector.inputs['Controllers'])
 
-    sequences, targets = _sequences(targets, ranges)
-    rule_nodes = []
+
+def _emit_sequence_rules(emitter, collector, sequences):
+    nodes = []
     for item, index, shapes in sequences:
-        node = emitter.new('SourceIOFlexSequenceRuleNode', obj=item, group_id=group_id)
+        node = emitter.new('SourceIOFlexSequenceRuleNode', obj=item, group_id=collector.group_id)
         node.shapes.clear()
         for shape in shapes:
             node.shapes.add().shape_name = shape
-        tree.links.new(controllers[index].outputs['Value'], node.inputs['Value'])
-        rule_nodes.append(node)
-    memo = {}
-    trees = {rule_tree: simplify(rule_tree, memo) for _, _, rule_tree in targets}
-    emitter.linear_fades = {tree[1:4] for tree in trees.values() if tree[0] == 'xfade' and tree[4:] == ('LINEAR', 'from')}
+        emitter.link(emitter.controllers[index].outputs['Value'], node, 'Value')
+        nodes.append(node)
+    return nodes
+
+
+def _emit_stereo_rules(emitter, collector, pairs, shared, memo):
+    nodes = []
     for obj, left, right, lval, rval in pairs:
         node = emitter.new('SourceIOFlexStereoRuleNode', obj=obj, left_shape=left, right_shape=right,
-                           group_id=group_id)
+                           group_id=collector.group_id)
         if (obj, left) in shared:
             emitter.link(emitter.emit(simplify(rval, memo)), node, 'Value')
         else:
             node.inputs.new('SourceIOFlexValueSocket', 'Right Value')
             emitter.link(emitter.emit(simplify(lval, memo)), node, 'Value')
             emitter.link(emitter.emit(simplify(rval, memo)), node, 'Right Value')
-        rule_nodes.append(node)
+        nodes.append(node)
+    return nodes
+
+
+def _emit_shape_rules(emitter, collector, targets, trees, memo):
+    """Corrective rules for products of drivers, plain shape rules for everything else."""
+    nodes = []
     for item, name, rule_tree in targets:
         factors = _factors(rule_tree) if trees[rule_tree][0] == 'mul' else None
         if factors:
-            node = emitter.new('SourceIOFlexCorrectiveRuleNode', obj=item, shape_name=name, group_id=group_id)
+            node = emitter.new('SourceIOFlexCorrectiveRuleNode', obj=item, shape_name=name,
+                               group_id=collector.group_id)
             for factor in reversed(factors):  # newest link first
-                tree.links.new(emitter.emit(simplify(factor, memo)), node.inputs['Drivers'])
+                emitter.link(emitter.emit(simplify(factor, memo)), node, 'Drivers')
         else:
             source = emitter.emit(trees[rule_tree])
-            node = emitter.new('SourceIOFlexShapeRuleNode', obj=item, shape_name=name, group_id=group_id)
-            tree.links.new(source, node.inputs['Value'])
-        rule_nodes.append(node)
+            node = emitter.new('SourceIOFlexShapeRuleNode', obj=item, shape_name=name, group_id=collector.group_id)
+            emitter.link(source, node, 'Value')
+        nodes.append(node)
+    return nodes
+
+
+def _populate_rules(tree, collector, mdl, ranges, ruled, warnings):
+    pairs, targets = _stereo_targets(mdl, ruled)
+    shared, stereo = _shared_stereo_controllers(mdl, ranges, ruled, pairs)
+    emitter = _Emitter(tree, {})
+    _emit_controllers(emitter, collector, mdl, ranges, stereo, warnings)
+
+    sequences, targets = _sequences(targets, ranges)
+    rule_nodes = _emit_sequence_rules(emitter, collector, sequences)
+    memo = {}
+    trees = {rule_tree: simplify(rule_tree, memo) for _, _, rule_tree in targets}
+    emitter.linear_fades = {item[1:4] for item in trees.values() if item[0] == 'xfade' and item[4:] == ('LINEAR', 'from')}
+    rule_nodes += _emit_stereo_rules(emitter, collector, pairs, shared, memo)
+    rule_nodes += _emit_shape_rules(emitter, collector, targets, trees, memo)
     for node in reversed(rule_nodes):
         tree.links.new(node.outputs['Rule'], collector.inputs['Rules'])

@@ -2,8 +2,7 @@ import bpy
 import numpy as np
 
 from SourceIO.blender_bindings.source1.model_export.material_assets import bake_procedural
-from SourceIO.blender_bindings.ui.export_nodes.build_graph import (
-    GraphResolver)
+from SourceIO.blender_bindings.source1.export_graph.resolver import GraphResolver
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
     SourceIOTextureTreeNode)
 
@@ -43,6 +42,29 @@ class SourceIO_OP_EvaluatePreview(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# Preview pixels by display mode: (rgb, alpha) -> RGBA. Alpha is opaque unless shown.
+_DISPLAY_PIXELS = {
+    "ALPHA": lambda rgb, alpha: np.stack((alpha, alpha, alpha, np.ones_like(alpha)), axis=-1),
+    "RGB": lambda rgb, alpha: np.concatenate((rgb, np.ones_like(alpha)[..., None]), axis=-1),
+    "RGBA": lambda rgb, alpha: np.concatenate((rgb, alpha[..., None]), axis=-1),
+}
+
+
+def _texture_pixels(texture, display):
+    alpha = texture[..., 3] if texture.shape[-1] == 4 else np.ones(texture.shape[:2], np.float32)
+    # Exported VTFs clamp to 0..1; show the same values.
+    return np.clip(_DISPLAY_PIXELS[display](texture[..., :3], alpha), 0.0, 1.0).astype(np.float32)
+
+
+def _channel_pixels(channel):
+    """Grayscale RGBA of a row or image of values; None when ``channel`` is neither."""
+    if not isinstance(channel, np.ndarray) or channel.ndim not in (1, 2):
+        return None
+    if channel.ndim == 1:
+        channel = channel[np.newaxis, :]
+    return np.stack((channel, channel, channel, np.ones_like(channel)), axis=-1)
+
+
 class SourceIOTexturePreviewNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTexturePreviewNode"
     bl_label = "Texture Preview"
@@ -74,32 +96,12 @@ class SourceIOTexturePreviewNode(SourceIOTextureTreeNode):
     def process(self, inputs: dict) -> None:
         """Write the input into this node's preview Image."""
         texture = inputs.get("texture")
-        if (isinstance(texture, np.ndarray) and texture.ndim == 3
-                and texture.shape[-1] in (3, 4)):
-            if texture.shape[-1] == 4:
-                alpha = texture[..., 3]
-            else:
-                alpha = np.ones(texture.shape[:2], np.float32)
-            opaque = np.ones_like(alpha)
-            if self.display == "ALPHA":
-                img_data = np.stack((alpha, alpha, alpha, opaque), axis=-1)
-            elif self.display == "RGB":
-                img_data = np.concatenate(
-                    (texture[..., :3], opaque[..., None]), axis=-1)
-            else:
-                img_data = np.concatenate(
-                    (texture[..., :3], alpha[..., None]), axis=-1)
-            # Exported VTFs clamp to 0..1; show the same values.
-            img_data = np.clip(img_data, 0.0, 1.0).astype(np.float32)
+        if isinstance(texture, np.ndarray) and texture.ndim == 3 and texture.shape[-1] in (3, 4):
+            img_data = _texture_pixels(texture, self.display)
         else:
-            channel = inputs.get("channel")
-            if (not isinstance(channel, np.ndarray)
-                    or channel.ndim not in (1, 2)):
+            img_data = _channel_pixels(inputs.get("channel"))
+            if img_data is None:
                 return None
-            if channel.ndim == 1:
-                channel = channel[np.newaxis, :]
-            img_data = np.stack(
-                (channel, channel, channel, np.ones_like(channel)), axis=-1)
 
         image = self.preview_image
         height, width = img_data.shape[:2]

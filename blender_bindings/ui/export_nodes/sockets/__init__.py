@@ -4,71 +4,67 @@ import bpy
 from bpy.types import NodeSocket
 
 
-class SourceIOObjectSocket(NodeSocket):
-    bl_idname = 'SourceIOObjectSocket'
-    bl_label = 'Object socket'
-    type = 'OBJECT'
+class _LabelSocket:
+    """Draws the socket name in the colour ``circle_color``; sockets with a value override ``draw``."""
+    circle_color = (1.0, 1.0, 1.0, 1.0)
 
     def draw(self, context, layout, node, text):
         layout.label(text=text)
 
     def draw_color(self, context, node):
-        return 0.2, 0.2, 0.2, 1.0
+        return self.circle_color
 
 
-class SourceIOBodygroupSocket(NodeSocket):
-    bl_idname = 'SourceIOBodygroupSocket'
-    bl_label = 'Bodygroup socket'
-    type = 'BODYGROUP'
-
-    def draw(self, context, layout, node, text):
-        layout.label(text=text)
-
-    def draw_color(self, context, node):
-        return 0.5, 0.2, 0.2, 1.0
-
-
-class SourceIOMaterialSocket(NodeSocket):
-    bl_idname = 'SourceIOMaterialSocket'
-    bl_label = 'Material socket'
-    type = 'MATERIAL'
-    material: bpy.props.PointerProperty(name='Material', type=bpy.types.Material)
+class _ValueSocket(_LabelSocket):
+    """An unlinked input socket edits the property ``value_prop`` on its node."""
+    value_prop = 'default_value'
+    slider = False
 
     def draw(self, context, layout, node, text):
         if self.is_output or self.is_linked:
             layout.label(text=text)
         else:
-            layout.prop(self, 'material', text=text)
-
-    def draw_color(self, context, node):
-        return 1.0, 0.2, 1.0, 1.0
+            layout.prop(self, self.value_prop, text=text, slider=self.slider)
 
 
-class SourceIOSkinGroupSocket(NodeSocket):
+class SourceIOObjectSocket(_LabelSocket, NodeSocket):
+    bl_idname = 'SourceIOObjectSocket'
+    bl_label = 'Object socket'
+    type = 'OBJECT'
+    circle_color = (0.2, 0.2, 0.2, 1.0)
+
+
+class SourceIOBodygroupSocket(_LabelSocket, NodeSocket):
+    bl_idname = 'SourceIOBodygroupSocket'
+    bl_label = 'Bodygroup socket'
+    type = 'BODYGROUP'
+    circle_color = (0.5, 0.2, 0.2, 1.0)
+
+
+class SourceIOMaterialSocket(_ValueSocket, NodeSocket):
+    bl_idname = 'SourceIOMaterialSocket'
+    bl_label = 'Material socket'
+    type = 'MATERIAL'
+    material: bpy.props.PointerProperty(name='Material', type=bpy.types.Material)
+    value_prop = 'material'
+    circle_color = (1.0, 0.2, 1.0, 1.0)
+
+
+class SourceIOSkinGroupSocket(_LabelSocket, NodeSocket):
     bl_idname = 'SourceIOSkinGroupSocket'
     bl_label = 'Skin group socket'
     type = 'SKINGROUP'
-
-    def draw(self, context, layout, node, text):
-        layout.label(text=text)
-
-    def draw_color(self, context, node):
-        return 1, 0.8, 0.2, 1.0
+    circle_color = (1, 0.8, 0.2, 1.0)
 
 
-class SourceIOTextureSocket(NodeSocket):
+class SourceIOTextureSocket(_LabelSocket, NodeSocket):
     bl_idname = 'SourceIOTextureSocket'
     bl_label = 'Texture socket'
     type = 'TEXTURE'
-
-    def draw(self, context, layout, node, text):
-        layout.label(text=text)
-
-    def draw_color(self, context, node):
-        return 1.0, 0.2, 1.0, 1.0
+    circle_color = (1.0, 0.2, 1.0, 1.0)
 
 
-class SourceIOTextureChannelSocket(NodeSocket):
+class SourceIOTextureChannelSocket(_ValueSocket, NodeSocket):
     bl_idname = 'SourceIOTextureChannelSocket'
     bl_label = 'Texture Channel socket'
     type = 'TEXTURE_CHANNEL'
@@ -77,40 +73,50 @@ class SourceIOTextureChannelSocket(NodeSocket):
         description='Default channel value when no texture is connected',
         default=0.0,
     )
+    circle_color = (0.5, 0.5, 0.5, 1.0)
+
+
+class SourceIOTextureOrChannelSocket(_ValueSocket, NodeSocket):
+    """A texture or a channel: the node works on the kind linked into it. Unlinked, an input is a constant channel
+    value; an output shows (name and colour) the kind its node makes."""
+    bl_idname = 'SourceIOTextureOrChannelSocket'
+    bl_label = 'Texture or Channel socket'
+    type = 'TEXTURE_OR_CHANNEL'
+    default_value: bpy.props.FloatProperty(
+        name='Default Value',
+        description='Constant channel value when nothing is connected',
+        default=0.0,
+    )
+    circle_color = (0.75, 0.35, 0.75, 1.0)
+    _KIND_COLORS = {'TEXTURE': SourceIOTextureSocket.circle_color,
+                    'CHANNEL': SourceIOTextureChannelSocket.circle_color}
+
+    def _kind(self):
+        from SourceIO.blender_bindings.source1.export_graph.resolver import socket_kind
+        return socket_kind(self)
 
     def draw(self, context, layout, node, text):
         if self.is_output or self.is_linked:
-            layout.label(text=text)
+            kind = self._kind()
+            layout.label(text=f'{text} ({kind.title()})' if kind else text)
         else:
             layout.prop(self, 'default_value', text=text)
 
     def draw_color(self, context, node):
-        return 0.5, 0.5, 0.5, 1.0
+        return self._KIND_COLORS.get(self._kind(), self.circle_color)
 
 
-class SourceIOFactorSocket(NodeSocket):
+class SourceIOFactorSocket(_ValueSocket, NodeSocket):
     """A number from 0 to 1 typed on the node (custom node sockets get no slider range from NodeSocketFloatFactor)."""
     bl_idname = 'SourceIOFactorSocket'
     bl_label = 'Factor socket'
     default_value: bpy.props.FloatProperty(name='Value', default=0.0, min=0.0, max=1.0, subtype='FACTOR')
-
-    def draw(self, context, layout, node, text):
-        if self.is_output or self.is_linked:
-            layout.label(text=text)
-        else:
-            layout.prop(self, 'default_value', text=text, slider=True)
-
-    def draw_color(self, context, node):
-        return 0.63, 0.63, 0.63, 1.0
+    slider = True
+    circle_color = (0.63, 0.63, 0.63, 1.0)
 
 
-class SourceIOTextureVtfSocket(NodeSocket):
+class SourceIOTextureVtfSocket(_LabelSocket, NodeSocket):
     bl_idname = 'SourceIOTextureVtfSocket'
     bl_label = 'VTF Texture socket'
     type = 'TEXTURE_VTF'
-
-    def draw(self, context, layout, node, text):
-        layout.label(text=text)
-
-    def draw_color(self, context, node):
-        return 0.3, 0.2, 1.0, 1.0
+    circle_color = (0.3, 0.2, 1.0, 1.0)

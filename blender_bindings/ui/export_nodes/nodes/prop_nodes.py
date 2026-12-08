@@ -6,136 +6,28 @@ node.recipe(resolve), with reroutes/cycles handled by the graph evaluator.
 Multi-input link order is QC order. No legacy node output is interpreted
 implicitly.
 """
-from math import atan2, cos, degrees, pi, radians
+
+from math import degrees
 from pathlib import PurePosixPath
 import re
 import textwrap
 
 import bpy
-from bpy.types import Node, NodeSocket, Operator, PropertyGroup
-from mathutils import Euler, Matrix, Vector
+from bpy.types import Node, NodeSocket, PropertyGroup
 
+from SourceIO.blender_bindings.source1.export_graph.resolver import (
+    many_inputs, one_input, optional_many, optional_one, text_or_string)
 from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
-from SourceIO.blender_bindings.source1.model_export.dmx_types import (
-    VertexAnimationRange)
-from SourceIO.blender_bindings.source1.model_export.geometry_rig import (
-    resolve_geometry_rig)
-from SourceIO.blender_bindings.source1.model_export.material_assets import (
-    MaterialRecipe)
-from SourceIO.blender_bindings.source1.model_export.procedural_bones import HelperBoneRecipe, JiggleBoneRecipe
-from SourceIO.blender_bindings.source1.model_export.procedural_constraints import AimRecipe, AxisInterpRecipe
+from SourceIO.blender_bindings.source1.model_export.dmx_types import VertexAnimationRange
+from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    BLANK, AttachmentRecipe, BodygroupRecipe, CollisionRecipe, EyeballRecipe,
-    FlexControllerRecipe, FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe, IRIS_RATIO,
-    IdleRecipe, LODRecipe, ModelEntryRecipe, ModelRecipe, RawQcRecipe,
-    SkinFamilyRecipe, BoneRenameRecipe, eyes_attachment_aim, parse_bone_table,
-)
-from SourceIO.blender_bindings.source1.model_export.sfm_rig import (
-    IKRigRecipe)
-from .base_node import SourceIOModelTreeNode as _PropNode
+    AttachmentRecipe, BLANK, BodygroupRecipe, BoneRenameRecipe, CollisionRecipe, EyeballRecipe, FlexControllerRecipe,
+    FlexRuleSetRecipe, GeometryRecipe, HitboxRecipe, IRIS_RATIO, IdleRecipe, LODRecipe, ModelEntryRecipe, RawQcRecipe,
+    SkinFamilyRecipe, parse_bone_table)
+from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import SourceIOModelTreeNode as _PropNode
 
 
-def _linked(socket, resolve):
-    if resolve is None:
-        raise ValueError(
-            "Linked prop sockets require a resolve(output_socket) callback")
-    # Blender displays multi-input links from the highest sort ID downward.
-    if socket.is_multi_input:
-        links = sorted(socket.links, key=lambda link: link.multi_input_sort_id,
-                       reverse=True)
-    else:
-        links = socket.links
-    return tuple(resolve(link.from_socket) for link in links)
-
-
-def _one(node, name, resolve, expected, required=False):
-    values = _linked(node.inputs[name], resolve)
-    if len(values) > 1:
-        raise ValueError(f"{node.name}: {name} accepts only one link")
-    if not values:
-        if required:
-            raise ValueError(f"{node.name}: {name} is required")
-        return None
-    if not isinstance(values[0], expected):
-        raise ValueError(f"{node.name}: {name} has the wrong recipe type")
-    return values[0]
-
-
-def _many(node, name, resolve, expected):
-    values = _linked(node.inputs[name], resolve)
-    if any(not isinstance(value, expected) for value in values):
-        raise ValueError(f"{node.name}: {name} has the wrong recipe type")
-    return values
-
-
-def _text_or_string(text, string):
-    """Contents of an optional Text block, else the inline string."""
-    return text.as_string() if text else string
-
-
-def _material_dirs(output):
-    return tuple(line.strip() for line in
-                 _text_or_string(output.material_dirs_text, output.material_dirs).splitlines()
-                 if line.strip())
-
-
-
-def _attach_to_bone(obj, armature, bone_name, rest_world):
-    """Parent an object to a bone so that it follows the pose and sits at
-    ``rest_world`` while the bone is in its rest pose.
-    """
-    pose_bone = armature.pose.bones[bone_name]
-    rest = armature.matrix_world @ pose_bone.bone.matrix_local
-    pose = armature.matrix_world @ pose_bone.matrix
-    # A bone parent sits at the tail of the bone.
-    parent = pose @ Matrix.Translation((0, pose_bone.bone.length, 0))
-    obj.parent = armature
-    obj.parent_type = 'BONE'
-    obj.parent_bone = bone_name
-    obj.matrix_parent_inverse = Matrix.Identity(4)
-    obj.matrix_basis = parent.inverted() @ (
-        pose @ rest.inverted() @ rest_world)
-
-
-def _model_outputs(tree, node):
-    """Model outputs the node feeds."""
-    from ..build_graph import _upstream_nodes
-    return [output for output in tree.nodes
-            if isinstance(output, SourceIOPropModelNode)
-            and node in set(_upstream_nodes(output))]
-
-
-def _output_armature(output, resolver=None):
-    """Armature of the geometry exported by a model output."""
-    from ..build_graph import GraphResolver, _upstream_nodes
-    resolver = resolver or GraphResolver()
-    for geometry_node in _upstream_nodes(output):
-        if not isinstance(geometry_node, SourceIOPropGeometryNode):
-            continue
-        try:
-            geometry = resolver(geometry_node.outputs[0])
-            rig = (
-                resolve_geometry_rig(geometry.source, geometry.rig)
-                if isinstance(geometry, GeometryRecipe) else None)
-        except (ValueError, RuntimeError):
-            continue
-        if rig is not None:
-            return rig
-    return None
-
-
-def _connected_armature(tree, node):
-    """Armature of the geometry exported by the model outputs of a node."""
-    from ..build_graph import GraphResolver
-    resolver = GraphResolver()
-    for output in _model_outputs(tree, node):
-        rig = _output_armature(output, resolver)
-        if rig is not None:
-            return rig
-    return None
-
-
-class _PropSocket(NodeSocket):
+class PropSocket(NodeSocket):
     bl_label = "Model socket"
     color = (0.35, 0.55, 0.75, 1.0)
 
@@ -146,42 +38,42 @@ class _PropSocket(NodeSocket):
         return self.color
 
 
-class SourceIOModelEntrySocket(_PropSocket):
+class SourceIOModelEntrySocket(PropSocket):
     bl_idname = "SourceIOModelEntrySocket"
     bl_label = "Model entry"
 
 
-class SourceIOPropLodSocket(_PropSocket):
+class SourceIOPropLodSocket(PropSocket):
     bl_idname = "SourceIOPropLodSocket"
     bl_label = "LOD"
 
 
-class SourceIOPropCollisionSocket(_PropSocket):
+class SourceIOPropCollisionSocket(PropSocket):
     bl_idname = "SourceIOPropCollisionSocket"
     bl_label = "Collision"
 
 
-class SourceIOPropAttachmentSocket(_PropSocket):
+class SourceIOPropAttachmentSocket(PropSocket):
     bl_idname = "SourceIOPropAttachmentSocket"
     bl_label = "Attachment"
 
 
-class SourceIOPropHitboxSocket(_PropSocket):
+class SourceIOPropHitboxSocket(PropSocket):
     bl_idname = "SourceIOPropHitboxSocket"
     bl_label = "Hitbox"
 
 
-class SourceIOPropIdleSocket(_PropSocket):
+class SourceIOPropIdleSocket(PropSocket):
     bl_idname = "SourceIOPropIdleSocket"
     bl_label = "Idle sequence"
 
 
-class SourceIOPropRawQcSocket(_PropSocket):
+class SourceIOPropRawQcSocket(PropSocket):
     bl_idname = "SourceIOPropRawQcSocket"
     bl_label = "Raw QC"
 
 
-class SourceIOEyeballSocket(_PropSocket):
+class SourceIOEyeballSocket(PropSocket):
     bl_idname = "SourceIOEyeballSocket"
     bl_label = "Eyeball"
 
@@ -263,7 +155,7 @@ class SourceIOPropGeometryNode(_PropNode, Node):
     def _balance_groups(self):
         groups = []
         seen_objects = set()
-        source = _text_or_string(self.stereo_balance_groups_text,
+        source = text_or_string(self.stereo_balance_groups_text,
                                  self.stereo_balance_groups)
         for line_number, raw in enumerate(source.splitlines(), 1):
             line = raw.strip()
@@ -290,7 +182,7 @@ class SourceIOPropGeometryNode(_PropNode, Node):
     def _vertex_animations(self):
         animations = []
         seen_clips = set()
-        source = _text_or_string(self.vertex_animation_ranges_text,
+        source = text_or_string(self.vertex_animation_ranges_text,
                                  self.vertex_animation_ranges)
         for line_number, raw in enumerate(source.splitlines(), 1):
             parts = raw.split()
@@ -392,8 +284,7 @@ class SourceIOModelEntryNode(_PropNode, Node):
         layout.prop(self, "directive")
 
     def recipe(self, resolve=None):
-        flex_rules = (_one(self, "Flex Rules", resolve, FlexRuleSetRecipe)
-                      if self.inputs.get("Flex Rules") else None)
+        flex_rules = optional_one(self, "Flex Rules", resolve, FlexRuleSetRecipe)
         if flex_rules is not None and self.flex_controllers:
             raise ValueError(f"{self.name}: remove direct flex controllers "
                              f"before using Flex Rules")
@@ -401,11 +292,10 @@ class SourceIOModelEntryNode(_PropNode, Node):
         if flex_rules is None:
             controls = tuple(self._controller(item)
                              for item in self.flex_controllers)
-        eyeballs = (_many(self, "Eyeballs", resolve, EyeballRecipe)
-                    if self.inputs.get("Eyeballs") else ())
+        eyeballs = optional_many(self, "Eyeballs", resolve, EyeballRecipe)
         return ModelEntryRecipe(
             self.entry_name.strip(),
-            _one(self, "Geometry", resolve, GeometryRecipe, required=True),
+            one_input(self, "Geometry", resolve, GeometryRecipe, required=True),
             self.directive,
             (self.flex_controller_text.name
              if self.flex_controller_text else None),
@@ -526,7 +416,7 @@ class SourceIOPropBodygroupNode(_PropNode, Node):
     def recipe(self, resolve=None):
         return BodygroupRecipe(
             self.bodygroup_name.strip(),
-            _many(self, "Choices", resolve, (GeometryRecipe, type(BLANK))))
+            many_inputs(self, "Choices", resolve, (GeometryRecipe, type(BLANK))))
 
 
 class SourceIOPropSkinFamilyNode(_PropNode, Node):
@@ -550,11 +440,11 @@ class SourceIOPropSkinFamilyNode(_PropNode, Node):
             layout.prop(self, "material_names", text="Names")
 
     def recipe(self, resolve=None):
-        linked = _many(self, "Materials", resolve, MaterialRecipe)
+        linked = many_inputs(self, "Materials", resolve, MaterialRecipe)
         if linked:
             return SkinFamilyRecipe(tuple(PurePosixPath(mat.vmt_path).stem
                                           for mat in linked))
-        source = _text_or_string(self.material_names_text,
+        source = text_or_string(self.material_names_text,
                                  self.material_names)
         names = tuple(line.strip() for line in source.splitlines())
         if any(not name or "/" in name or "\\" in name
@@ -583,9 +473,9 @@ class SourceIOPropLodNode(_PropNode, Node):
 
     def recipe(self, resolve=None):
         return LODRecipe(
-            _one(self, "Original mesh", resolve, GeometryRecipe,
+            one_input(self, "Original mesh", resolve, GeometryRecipe,
                  required=True),
-            _one(self, "Replacement mesh", resolve, GeometryRecipe,
+            one_input(self, "Replacement mesh", resolve, GeometryRecipe,
                  required=True),
             self.distance, self.shadow)
 
@@ -624,73 +514,9 @@ class SourceIOPropCollisionNode(_PropNode, Node):
 
     def recipe(self, resolve=None):
         return CollisionRecipe(
-            _one(self, "Geometry", resolve, GeometryRecipe, required=True),
+            one_input(self, "Geometry", resolve, GeometryRecipe, required=True),
             self.mass, self.concave, self.mode,
-            _text_or_string(self.joint_qc_text, self.joint_qc))
-
-
-def _bone_space(armature, bone_name, world, label):
-    """Position and QC angles (pitch, yaw, roll) of a world matrix in the rest space of the bone."""
-    if armature is not None:
-        bone = armature.data.bones.get(bone_name)
-        if bone is None:
-            raise ValueError(f"{label}: bone {bone_name!r} is not in armature {armature.name!r}")
-        world = (armature.matrix_world @ bone.matrix_local).inverted() @ world
-    location, rotation, _ = world.decompose()
-    # QC angles are pitch, yaw, roll: turns around Y, Z and X.
-    matrix = rotation.to_matrix()
-    angles = rotation.to_euler('XYZ')
-    roll, pitch, yaw = angles.x, angles.y, angles.z
-    if abs(cos(pitch)) < 1e-3:
-        # Pitched straight up or down (within float32 noise, ~0.06 degrees), any yaw and roll adding up to the same
-        # turn are equal: keep it all in yaw, as QC authors write it (an upright head bone facing forward: -90 -90 0,
-        # not -90 0 -90)
-        roll, yaw = 0.0, atan2(-matrix[0][1], matrix[1][1])
-    else:
-        # The same rotation is also (roll + 180, 180 - pitch, yaw + 180); write the smaller (-90.5 -90 0, not
-        # -89.5 90 180)
-        other = [(angle + pi) % (2 * pi) - pi for angle in (roll + pi, pi - pitch, yaw + pi)]
-        if sum(map(abs, other)) < sum(map(abs, (roll, pitch, yaw))) - 1e-6:
-            roll, pitch, yaw = other
-    return tuple(location), tuple(degrees(angle) + 0.0 for angle in (pitch, yaw, roll))
-
-
-def _eye_attachments(models, eye_position):
-    """Attachments for the eyes: ``eyes``, the one the engine aims the eyes from (C_BaseAnimating looks it up by
-    name), and one per eyeball named after it (``lefteye`` / ``righteye``), on the bone shared by the eyeballs' bones
-    (the head, not an eye bone that may turn). ``eyes`` sits at the eye position (usually the bridge of the nose),
-    +X from between the eyeballs toward it; without one, between the eyeballs, +X along the model's forward
-    (Blender -Y, the eyeballs' forward). +Z stays as near the model's up as +X allows. Each eye's attachment has the
-    same rotation and the same offset from its eyeball as ``eyes`` from between them."""
-    eyes = [(entry, eye) for entry in models for eye in entry.eyeballs]
-    if not eyes:
-        return ()
-    entry, first = eyes[0]
-    between = sum((Vector(eye.position) for _, eye in eyes), Vector()) / len(eyes)
-    center = Vector(eye_position) if eye_position is not None else between
-    rig = resolve_geometry_rig(entry.geometry.source, entry.geometry.rig)
-    bone = first.bone
-    if rig is not None and all(eye.bone in rig.data.bones for _, eye in eyes):
-        shared = [rig.data.bones[first.bone], *rig.data.bones[first.bone].parent_recursive]
-        for _, eye in eyes[1:]:
-            chain = {item.name for item in (rig.data.bones[eye.bone], *rig.data.bones[eye.bone].parent_recursive)}
-            shared = [item for item in shared if item.name in chain]
-        if shared:
-            bone = shared[0].name
-    aim = eyes_attachment_aim([eye for _, eye in eyes], eye_position)
-    forward = Vector(aim if aim is not None else (0.0, -1.0, 0.0))
-    up = Vector((0.0, 0.0, 1.0))
-    up -= forward * up.dot(forward)
-    if up.length < 1e-6:  # aimed straight up or down: +Z toward the model's back or front
-        up = Vector((0.0, 1.0, 0.0)) - forward * forward.y
-    up.normalize()
-    frame = Matrix((forward, up.cross(forward), up)).transposed().to_4x4()
-    offset = center - between
-    result = []
-    for name, point in (("eyes", center), *((eye.name, Vector(eye.position) + offset) for _, eye in eyes)):
-        position, rotation = _bone_space(rig, bone, Matrix.Translation(point) @ frame, f"Eyeball {first.name!r}")
-        result.append(AttachmentRecipe(name, bone, position, rotation))
-    return tuple(result)
+            text_or_string(self.joint_qc_text, self.joint_qc))
 
 
 class SourceIOPropAttachmentNode(_PropNode, Node):
@@ -739,14 +565,15 @@ class SourceIOPropAttachmentNode(_PropNode, Node):
 
     def _empty_transform(self):
         """Position and QC angles of the empty in the space of the bone."""
+        from SourceIO.blender_bindings.source1.export_graph.model import bone_space, connected_armature
         armature = self.armature
         parent = self.empty.parent
         if armature is None and parent is not None and (
                 parent.type == 'ARMATURE'):
             armature = parent
         if armature is None:
-            armature = _connected_armature(self.id_data, self)
-        return _bone_space(armature, self.bone.strip(), rest_world_matrix(self.empty), self.name)
+            armature = connected_armature(self.id_data, self)
+        return bone_space(armature, self.bone.strip(), rest_world_matrix(self.empty), self.name)
 
     def recipe(self, resolve=None):
         if self.empty is not None:
@@ -756,196 +583,6 @@ class SourceIOPropAttachmentNode(_PropNode, Node):
             rotation = tuple(degrees(angle) for angle in self.rotation)
         return AttachmentRecipe(self.attachment_name.strip(),
                                 self.bone.strip(), position, rotation)
-
-
-def spawn_attachment_empty(tree, node, scene):
-    """Create the empty of an Attachment node at its Position and Rotation,
-    parented to its bone when the armature has it.
-    """
-    armature = node.armature or _connected_armature(tree, node)
-    bone = None
-    if armature is not None:
-        node.armature = armature
-        bone = armature.data.bones.get(node.bone.strip())
-    pitch, yaw, roll = node.rotation
-    rest = Matrix.Translation(node.position) @ Euler(
-        (roll, pitch, yaw), 'XYZ').to_matrix().to_4x4()
-    empty = bpy.data.objects.new(
-        node.attachment_name.strip() or "attachment", None)
-    empty.empty_display_type = 'ARROWS'
-    collections = (armature.users_collection if armature else ()) or (
-        scene.collection,)
-    for collection in collections:
-        collection.objects.link(empty)
-    if bone is not None:
-        empty.empty_display_size = max(bone.length * 0.5, 1e-3)
-        _attach_to_bone(empty, armature, bone.name,
-                        armature.matrix_world @ bone.matrix_local @ rest)
-    else:
-        empty.matrix_basis = rest
-    node.empty = empty
-    return empty
-
-
-class SourceIO_OP_SpawnAttachmentEmpty(Operator):
-    bl_idname = "sourceio.spawn_attachment_empty"
-    bl_label = "Create empty"
-    bl_description = (
-        "Create an empty at the attachment's Position and Rotation and use "
-        "it instead. It is parented to the bone when the armature (the "
-        "node's, or the rig of the connected model output) has that bone")
-    bl_options = {'REGISTER', 'UNDO'}
-    node_name: bpy.props.StringProperty()
-
-    @classmethod
-    def poll(cls, context):
-        space = context.space_data
-        return bool(space and space.type == 'NODE_EDITOR' and
-                    space.edit_tree and
-                    space.edit_tree.bl_idname == 'sourceio.model_definition')
-
-    _node_type = SourceIOPropAttachmentNode
-    _node_label = 'an Attachment'
-
-    def execute(self, context):
-        tree = context.space_data.edit_tree
-        node = tree.nodes.get(self.node_name) or context.active_node
-        if not isinstance(node, self._node_type):
-            self.report({'ERROR'}, f'Select {self._node_label} node')
-            return {'CANCELLED'}
-        if node.empty is not None:
-            self.report({'ERROR'}, f'{node.name} already uses an empty')
-            return {'CANCELLED'}
-        empty = self.spawn(tree, node, context.scene)
-        if empty.parent is not None:
-            self.report({'INFO'}, f'Created {empty.name} on bone '
-                                  f'{empty.parent_bone}')
-        else:
-            self.report({'WARNING'},
-                        f'Created {empty.name} unparented: no armature '
-                        f'with bone {node.bone.strip()!r}')
-        return {'FINISHED'}
-
-    @staticmethod
-    def spawn(tree, node, scene):
-        return spawn_attachment_empty(tree, node, scene)
-
-
-def spawn_eyeball_empty(tree, node, scene):
-    """Create a sphere empty the size of an Eyeball node's eye at its Position, parented to its bone when the armature
-    has it; the node then takes its center and diameter from the empty.
-    """
-    armature = node.armature or _connected_armature(tree, node)
-    bone = None
-    if armature is not None:
-        node.armature = armature
-        bone = armature.data.bones.get(node.bone.strip())
-    empty = bpy.data.objects.new(node.eyeball_name.strip() or "eyeball", None)
-    empty.empty_display_type = 'SPHERE'
-    empty.empty_display_size = max(node.diameter / 2, 1e-3)
-    for collection in (armature.users_collection if armature else ()) or (scene.collection,):
-        collection.objects.link(empty)
-    rest = Matrix.Translation(node.position)
-    if bone is not None:
-        _attach_to_bone(empty, armature, bone.name, rest)
-    else:
-        empty.matrix_basis = rest
-    node.empty = empty
-    node.diameter_from_empty = True
-    return empty
-
-
-class SourceIO_OP_SpawnEyeballEmpty(SourceIO_OP_SpawnAttachmentEmpty):
-    bl_idname = "sourceio.spawn_eyeball_empty"
-    bl_label = "Create empty"
-    bl_description = (
-        "Create a sphere empty at the eyeball's Position, sized by its Diameter, and use it for both. It is "
-        "parented to the bone when the armature (the node's, or the rig of the connected model output) has that "
-        "bone")
-    _node_type = SourceIOEyeballNode
-    _node_label = 'an Eyeball'
-
-    @staticmethod
-    def spawn(tree, node, scene):
-        return spawn_eyeball_empty(tree, node, scene)
-
-
-# Custom property marking the empty "Place eye position" created; only that one is deleted when storing.
-EYE_POSITION_TAG = "sourceio_eye_position"
-
-
-def toggle_eye_position_empty(tree, output, scene):
-    """Place, then store a model output's eye position (the eyes attachment and $eyeposition).
-
-    Placing creates an empty between the output's eyeballs (at the Eye position object, or Eye position, when set),
-    parented to the first eyeball's bone when its armature has that bone, and uses it. Storing (the Eye position
-    object is that empty) keeps its rest position in Eye position, turns $eyeposition on and deletes the empty.
-    Returns the created empty, or None after storing.
-    """
-    empty = output.eye_position_empty
-    if empty is not None and empty.get(EYE_POSITION_TAG):
-        output.eye_position = rest_world_matrix(empty).translation
-        output.eye_position_empty = None
-        bpy.data.objects.remove(empty, do_unlink=True)
-        output.use_eye_position = True
-        return None
-    from ..build_graph import _upstream_nodes
-    upstream = set(_upstream_nodes(output))
-    eyes = [node for node in tree.nodes if isinstance(node, SourceIOEyeballNode) and node in upstream]
-    centers = [rest_world_matrix(node.empty).translation if node.empty else Vector(node.position) for node in eyes]
-    if empty is not None:  # an object the user picked: start from it, never delete it
-        point = rest_world_matrix(empty).translation
-    elif output.use_eye_position or not centers:
-        point = Vector(output.eye_position)
-    else:
-        point = sum(centers, Vector()) / len(centers)
-    armature = bone = None
-    if eyes:
-        armature = eyes[0].armature or _connected_armature(tree, eyes[0])
-        bone = armature.data.bones.get(eyes[0].bone.strip()) if armature is not None else None
-    empty = bpy.data.objects.new("eye position", None)
-    empty[EYE_POSITION_TAG] = True
-    empty.empty_display_type = 'PLAIN_AXES'
-    empty.empty_display_size = max((eyes[0].diameter if eyes else 0.0) / 2, 1e-3)
-    empty.show_in_front = True
-    for collection in (armature.users_collection if armature else ()) or (scene.collection,):
-        collection.objects.link(empty)
-    if bone is not None:
-        _attach_to_bone(empty, armature, bone.name, Matrix.Translation(point))
-    else:
-        empty.matrix_basis = Matrix.Translation(point)
-    output.eye_position_empty = empty
-    return empty
-
-
-class SourceIO_OP_PlaceEyePosition(Operator):
-    bl_idname = "sourceio.place_eye_position"
-    bl_label = "Place eye position"
-    bl_description = (
-        "Create an empty between the eyeballs to place the eye position in the viewport (usually on the bridge of "
-        "the nose): the eyes attachment sits there, facing it from between the eyes, and $eyeposition copies it. "
-        "Press again to store its position and delete the empty")
-    bl_options = {'REGISTER', 'UNDO'}
-    node_name: bpy.props.StringProperty()
-
-    @classmethod
-    def poll(cls, context):
-        space = context.space_data
-        return bool(space and space.type == 'NODE_EDITOR' and space.edit_tree and
-                    space.edit_tree.bl_idname == 'sourceio.model_definition')
-
-    def execute(self, context):
-        tree = context.space_data.edit_tree
-        node = tree.nodes.get(self.node_name) or context.active_node
-        if not isinstance(node, SourceIOPropModelNode):
-            self.report({'ERROR'}, 'Select a model output node')
-            return {'CANCELLED'}
-        empty = toggle_eye_position_empty(tree, node, context.scene)
-        if empty is None:
-            self.report({'INFO'}, 'Eye position stored: ({:.4g}, {:.4g}, {:.4g})'.format(*node.eye_position))
-        else:
-            self.report({'INFO'}, f'Move {empty.name} to the eye position, then press again')
-        return {'FINISHED'}
 
 
 class SourceIOPropHitboxNode(_PropNode, Node):
@@ -987,11 +624,11 @@ class SourceIOPropIdleNode(_PropNode, Node):
 
     def recipe(self, resolve=None):
         return IdleRecipe(self.sequence_name.strip(),
-                          _one(self, "Geometry", resolve, GeometryRecipe),
+                          one_input(self, "Geometry", resolve, GeometryRecipe),
                           self.fps)
 
 
-class SourceIOBoneNamesSocket(_PropSocket):
+class SourceIOBoneNamesSocket(PropSocket):
     bl_idname = "SourceIOBoneNamesSocket"
     bl_label = "Bone names"
 
@@ -1042,7 +679,20 @@ class SourceIOPropRawQcNode(_PropNode, Node):
             layout.prop(self, "snippet", text="Line")
 
     def recipe(self, resolve=None):
-        return RawQcRecipe(_text_or_string(self.snippet_text, self.snippet))
+        return RawQcRecipe(text_or_string(self.snippet_text, self.snippet))
+
+
+# Operators the model output lists, in order
+_EXPORT_OPERATORS = ("sourceio.preview_export_graph", "sourceio.export_model_graph", "sourceio.export_model_meshes",
+                     "sourceio.export_model_materials", "sourceio.compile_model_graph", "sourceio.package_model")
+# The one setting of the compiler backends that have no more
+_BACKEND_PROPS = {"COMMAND": "compiler_command", "STUDIOMDL": "bst_engine_root"}
+
+
+def _label_wrapped(layout, message, icon="ERROR"):
+    """Labels of the message wrapped to the node width, the icon on the first line."""
+    for index, part in enumerate(textwrap.wrap(message, 48)):
+        layout.label(text=part, icon=icon if index == 0 else "BLANK1")
 
 
 def _compiled_preview():
@@ -1159,13 +809,24 @@ class SourceIOPropModelNode(_PropNode, Node):
     show_compiled_preview: bpy.props.BoolProperty(
         name="Show compiled model", default=False,
         update=lambda self, context: _compiled_preview().preview_toggled(self, context),
-        description="Render the last compiled model with HLMV in the 3D view, posed by the armature and flexed "
-                    "by the controller sliders, in place of the exported meshes (hidden meanwhile); refreshed by "
-                    "Compile. The 3D view sidebar edits its materials")
+        description="Show the last compiled model in the 3D view with the chosen renderer (arrow), posed by the "
+                    "armature and flexed by the controller sliders, in place of the exported meshes (hidden "
+                    "meanwhile); refreshed by Compile. The 3D view sidebar edits its materials")
     compiled_preview_jiggle: bpy.props.BoolProperty(
         name="Simulate jiggle bones", default=False,
         update=lambda self, context: _compiled_preview().jiggle_toggled(self, context),
         description="Let HLMV spring the jiggle bones on top of the Blender pose in real time")
+    compiled_preview_eye_look: bpy.props.BoolProperty(
+        name="Eyes look at the view", default=False,
+        update=lambda self, context: _compiled_preview().eye_look_toggled(self, context),
+        description="Aim the preview's eyes at the 3D view's camera; off, they look where the model's eyes "
+                    "attachment points")
+    compiled_preview_mode: bpy.props.EnumProperty(
+        name="Preview renderer", default='HLMV',
+        items=(('HLMV', "HLMV preview", "HLMV renders the model offscreen and the 3D view shows its frame"),
+               ('GPU', "Preview", "Experimental: Blender's GPU draws the compiled model with SFM's shaders "
+                                  "(no jiggle simulation)")),
+        update=lambda self, context: _compiled_preview().preview_toggled(self, context))
     compiled_preview_error: bpy.props.StringProperty()
 
     def init(self, context):
@@ -1199,72 +860,80 @@ class SourceIOPropModelNode(_PropNode, Node):
             layout.prop(self, prop)
         if self.material_dirs_text is None:
             layout.prop(self, "material_dirs")
+        self._draw_eye_settings(layout)
+        self._draw_export_settings(layout)
+        self._draw_backend_settings(layout)
+        if self.texture_issues:
+            box = layout.box()
+            box.label(text="Last texture export:", icon="ERROR")
+            for message in self.texture_issues.splitlines():
+                _label_wrapped(box.column(align=True), message)
+        for operator in _EXPORT_OPERATORS:
+            layout.operator(operator).output_node = self.name
+        row = layout.row(align=True)
+        mode = self.bl_rna.properties['compiled_preview_mode'].enum_items[self.compiled_preview_mode].name
+        row.prop(self, "show_compiled_preview", toggle=True, icon='HIDE_OFF', text=mode)
+        row.prop_menu_enum(self, "compiled_preview_mode", text="", icon='DOWNARROW_HLT')
+        sub = row.row(align=True)
+        sub.enabled = self.compiled_preview_mode == 'HLMV'
+        sub.prop(self, "compiled_preview_jiggle", toggle=True, text="", icon='FORCE_HARMONIC')
+        row.prop(self, "compiled_preview_eye_look", toggle=True, text="", icon='CAMERA_DATA')
+        if self.compiled_preview_error:
+            _label_wrapped(layout, self.compiled_preview_error)
+
+    def _draw_eye_settings(self, layout):
         layout.prop(self, "use_eye_position")
         if self.use_eye_position:
             layout.prop(self, "eye_position_empty")
             if self.eye_position_empty is None:
                 layout.prop(self, "eye_position")
         if any(isinstance(node, SourceIOEyeballNode) for node in self.id_data.nodes):
-            placing = self.eye_position_empty is not None and bool(self.eye_position_empty.get(EYE_POSITION_TAG))
-            layout.operator("sourceio.place_eye_position", icon='CHECKMARK' if placing else 'EMPTY_AXIS',
-                            text="Store eye position" if placing else "Place eye position").node_name = self.name
-            own_eyes = any(isinstance(node, SourceIOPropAttachmentNode)
-                           and node.attachment_name.strip().casefold() == "eyes" for node in self.id_data.nodes)
-            if not self.use_eye_position and not own_eyes:
-                layout.label(text="No eye position: eyes attachment between the eyes", icon='ERROR')
-            layout.prop(self, "eye_range")
+            self._draw_eye_placement(layout)
         layout.prop(self, "use_max_eye_deflection")
         if self.use_max_eye_deflection:
             layout.prop(self, "max_eye_deflection")
-        for prop in ("auto_idle", "content_root", "game_root",
-                     "geometry_format", "use_export_cache", "keep_existing_vmts",
-                     "compiler_backend"):
-            if prop == "geometry_format" and self.compiler_backend == "DIRECT":
-                continue
-            if prop == "use_export_cache" and self.compiler_backend == "DIRECT":
-                layout.prop(self, prop, text="Skip unchanged textures")
-            else:
-                layout.prop(self, prop)
+
+    def _draw_eye_placement(self, layout):
+        from SourceIO.blender_bindings.source1.export_graph.scene_objects import EYE_POSITION_TAG
+        placing = self.eye_position_empty is not None and bool(self.eye_position_empty.get(EYE_POSITION_TAG))
+        layout.operator("sourceio.place_eye_position", icon='CHECKMARK' if placing else 'EMPTY_AXIS',
+                        text="Store eye position" if placing else "Place eye position").node_name = self.name
+        own_eyes = any(isinstance(node, SourceIOPropAttachmentNode)
+                       and node.attachment_name.strip().casefold() == "eyes" for node in self.id_data.nodes)
+        if not self.use_eye_position and not own_eyes:
+            layout.label(text="No eye position: eyes attachment between the eyes", icon='ERROR')
+        layout.prop(self, "eye_range")
+
+    def _draw_export_settings(self, layout):
+        direct = self.compiler_backend == "DIRECT"
+        for prop in ("auto_idle", "content_root", "game_root"):
+            layout.prop(self, prop)
+        if not direct:
+            layout.prop(self, "geometry_format")
+        layout.prop(self, "use_export_cache", **({"text": "Skip unchanged textures"} if direct else {}))
+        layout.prop(self, "keep_existing_vmts")
+        layout.prop(self, "compiler_backend")
+
+    def _draw_backend_settings(self, layout):
+        backend = self.compiler_backend
         # The built-in studiomdl uses fixed DMX settings (see BUILTIN_DMX_VERSIONS); direct export writes no meshes
-        if self.compiler_backend == "DIRECT":
+        if backend == "DIRECT":
             layout.label(text="Mesh format and DMX settings don't apply", icon="INFO")
-        elif self.geometry_format == "DMX" and self.compiler_backend != "BUILTIN":
-            layout.prop(self, "dmx_encoding_version")
-            layout.prop(self, "dmx_model_version")
-            layout.prop(self, "dmx_trim_weights")
+        elif self.geometry_format == "DMX" and backend != "BUILTIN":
+            for prop in ("dmx_encoding_version", "dmx_model_version", "dmx_trim_weights"):
+                layout.prop(self, prop)
         layout.prop(self, "dmx_up_axis")
         if not self.native_settings_confirmed:
             layout.prop(self, "native_settings_confirmed")
-        if self.compiler_backend in {"BUILTIN", "DIRECT"}:
+        if backend in {"BUILTIN", "DIRECT"}:
             layout.prop(self, "fit_weight_poses")
-        if self.compiler_backend == "COMMAND":
-            layout.prop(self, "compiler_command")
-        elif self.compiler_backend == "STUDIOMDL":
-            layout.prop(self, "bst_engine_root")
-        elif self.compiler_backend == "DIRECT":
+        if backend in _BACKEND_PROPS:
+            layout.prop(self, _BACKEND_PROPS[backend])
+        elif backend == "DIRECT":
             self._draw_direct_issues(layout)
-        if self.texture_issues:
-            box = layout.box()
-            box.label(text="Last texture export:", icon="ERROR")
-            for message in self.texture_issues.splitlines():
-                column = box.column(align=True)
-                for index, part in enumerate(textwrap.wrap(message, 48)):
-                    column.label(text=part, icon="ERROR" if index == 0 else "BLANK1")
-        for operator in ("sourceio.preview_export_graph",
-                         "sourceio.export_model_graph",
-                         "sourceio.export_model_meshes",
-                         "sourceio.export_model_materials",
-                         "sourceio.compile_model_graph",
-                         "sourceio.package_model"):
-            layout.operator(operator).output_node = self.name
-        row = layout.row(align=True)
-        row.prop(self, "show_compiled_preview", toggle=True, icon='HIDE_OFF')
-        row.prop(self, "compiled_preview_jiggle", toggle=True, text="", icon='FORCE_HARMONIC')
-        if self.compiled_preview_error:
-            for index, part in enumerate(textwrap.wrap(self.compiled_preview_error, 48)):
-                layout.label(text=part, icon="ERROR" if index == 0 else "BLANK1")
 
     def recipe(self, resolve=None):
+        from SourceIO.blender_bindings.source1.export_graph.model import collect_model
         return collect_model(self, resolve)
 
     def _draw_direct_issues(self, layout):
@@ -1280,9 +949,7 @@ class SourceIOPropModelNode(_PropNode, Node):
             column = box.column(align=True)
             # Errors red; warnings with the warning icon
             column.alert = severity == "ERROR"
-            for index, part in enumerate(textwrap.wrap(message, 48)):
-                column.label(text=part, icon=("CANCEL" if severity == "ERROR" else "ERROR") if index == 0
-                             else "BLANK1")
+            _label_wrapped(column, message, "CANCEL" if severity == "ERROR" else "ERROR")
 
 
 def dedupe_inputs(node):
@@ -1303,63 +970,6 @@ def dedupe_inputs(node):
         node.inputs.remove(socket)
 
 
-def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
-    """Resolve one output; callback receives each upstream output socket."""
-    from ..flex_graph import bind_flex_rules
-    models = _many(output_node, "Models", resolve, ModelEntryRecipe)
-    bodygroups = _many(output_node, "Bodygroups", resolve, BodygroupRecipe)
-    shared = (_many(output_node, "Flex Rules", resolve, FlexRuleSetRecipe)
-              if output_node.inputs.get("Flex Rules") else ())
-    models, flex_entries = bind_flex_rules(models, shared, bodygroups)
-    renames = (_one(output_node, "Bone names", resolve, BoneRenameRecipe)
-               if output_node.inputs.get("Bone names") else None)
-    sfm_rig = (_one(output_node, "SFM rig", resolve, IKRigRecipe)
-               if output_node.inputs.get("SFM rig") else None)
-    procedural = (
-        _many(output_node, "Procedural bones", resolve, (HelperBoneRecipe, JiggleBoneRecipe, AxisInterpRecipe, AimRecipe))
-        if output_node.inputs.get("Procedural bones") else ())
-    procedural_bones = tuple(item for item in procedural if isinstance(item, HelperBoneRecipe))
-    jiggle_bones = tuple(item for item in procedural if isinstance(item, JiggleBoneRecipe))
-    idle = _one(output_node, "Idle", resolve, IdleRecipe)
-    if idle is None and output_node.auto_idle:
-        idle = IdleRecipe()
-    eye_position = None
-    if output_node.use_eye_position:
-        eye_position = (tuple(rest_world_matrix(output_node.eye_position_empty).translation)
-                        if output_node.eye_position_empty is not None else tuple(output_node.eye_position))
-    attachments = _many(output_node, "Attachments", resolve, AttachmentRecipe)
-    taken = {item.name.casefold() for item in attachments}  # an Attachment node of the same name wins
-    for item in _eye_attachments(models, eye_position):
-        if item.name.casefold() not in taken:
-            taken.add(item.name.casefold())
-            attachments += (item,)
-    result = ModelRecipe(
-        model_path=output_node.model_path.strip().replace('\\', '/'), models=models,
-        mostlyopaque=output_node.mostlyopaque,
-        ambientboost=output_node.ambientboost,
-        material_dirs=_material_dirs(output_node),
-        bodygroups=bodygroups, flex_entries=flex_entries,
-        scale=output_node.model_scale,
-        bone_names=renames.names if renames else (),
-        skinfamilies=_many(output_node, "Skin families", resolve,
-                           SkinFamilyRecipe),
-        lods=_many(output_node, "LODs", resolve, LODRecipe),
-        collision=_one(output_node, "Collision", resolve, CollisionRecipe),
-        attachments=attachments,
-        hitboxes=_many(output_node, "Hitboxes", resolve, HitboxRecipe),
-        idle=idle,
-        raw_snippets=_many(output_node, "Raw QC", resolve, RawQcRecipe),
-        sfm_rig=sfm_rig, procedural_bones=procedural_bones, jiggle_bones=jiggle_bones, eye_position=eye_position,
-        max_eye_deflection=(output_node.max_eye_deflection if output_node.use_max_eye_deflection else None),
-        eye_range=output_node.eye_range,
-        static_prop=output_node.static_prop,
-        axis_interps=tuple(item for item in procedural if isinstance(item, AxisInterpRecipe)),
-        aim_constraints=tuple(item for item in procedural if isinstance(item, AimRecipe)),
-    )
-    result.geometries()
-    return result
-
-
 # Register sockets before nodes; parent owns insertion into package
 # registration.
 classes = (
@@ -1371,8 +981,7 @@ classes = (
     SourceIOPropGeometryNode, SourceIOModelEntryNode, SourceIOEyeballNode, SourceIOPropBlankNode,
     SourceIOPropBodygroupNode, SourceIOPropSkinFamilyNode,
     SourceIOPropLodNode, SourceIOPropCollisionNode,
-    SourceIOPropAttachmentNode, SourceIO_OP_SpawnAttachmentEmpty, SourceIO_OP_SpawnEyeballEmpty,
-    SourceIO_OP_PlaceEyePosition,
+    SourceIOPropAttachmentNode,
     SourceIOPropHitboxNode, SourceIOPropIdleNode,
     SourceIOPropRawQcNode, SourceIOBoneNamesSocket, SourceIOBoneRenameNode,
     SourceIOPropModelNode,

@@ -19,7 +19,7 @@ from .dmx_builder import _IDENTITY, _matrix, _rigid
 from .dmx_flex import _automatic_underscore_rules, _stereo_balance, _validate_expression
 from .dmx_types import Capture, material_codes
 from .procedural_bones import HelperRow, _quaternion, add_jiggle
-from .procedural_constraints import add_aim, add_axis_interp
+from .procedural_constraints import add_aim, add_axis_interp, aim_target_attachments
 from .prop_qc import (BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe, eye_flex_controllers,
                       eyeball_origin, studiomdl_eye_position)
 
@@ -698,6 +698,8 @@ def build_model(studiomdl, model: ModelRecipe, captures: Mapping[str, Capture], 
     for item in model.attachments:
         attachment = result.add_attachment(item.name, names.get(item.bone, item.bone), scaled(item.position))
         attachment.set_orientation(angles=item.rotation)
+    for name, bone in aim_target_attachments(model.aim_constraints, names):
+        result.add_attachment(name, bone)
     if model.hitboxes:
         hitboxes = result.add_hitbox_set("default")
         for item in model.hitboxes:

@@ -14,6 +14,16 @@ _VRD_EXTENSIONS = frozenset({'.vrd'})
 _EXTENSIONS = _IMAGE_EXTENSIONS | _QC_EXTENSIONS | _VRD_EXTENSIONS
 
 
+def _remove_texts(texts):
+    for text in texts.values():
+        bpy.data.texts.remove(text)
+
+
+def _select(tree, node):
+    node.select = True
+    tree.nodes.active = node
+
+
 class SOURCEIO_OT_DropExportAsset(bpy.types.Operator):
     bl_idname = 'sourceio.drop_export_asset'
     bl_label = 'Add SourceIO File Nodes'
@@ -42,16 +52,39 @@ class SOURCEIO_OT_DropExportAsset(bpy.types.Operator):
         self.location = context.space_data.cursor_location
         return self.execute(context)
 
-    def execute(self, context):
+    def _dropped_paths(self):
         if self.files:
             directory = Path(bpy.path.abspath(self.directory))
             paths = [directory / item.name for item in self.files]
         elif self.filepath:
             paths = [Path(bpy.path.abspath(self.filepath))]
         else:
+            return []
+        return list(dict.fromkeys(paths))
+
+    def _import_vrds(self, tree, output, vrd_paths, location, texts):
+        """Add the VRD helper bones; the nodes created, or None after an error (nothing is left behind)."""
+        from SourceIO.blender_bindings.source1.export_graph.procedural_graph import import_vrd
+
+        x, y = location
+        created = []
+        for index, path in enumerate(vrd_paths):
+            try:
+                created += import_vrd(
+                    output, path.read_text(encoding='utf-8', errors='replace'), (x, y - index * 600))
+            except (OSError, ValueError, RuntimeError) as exc:
+                for node in created:
+                    tree.nodes.remove(node)
+                _remove_texts(texts)
+                self.report({'ERROR'}, f'{path.name}: {exc}')
+                return None
+        return created
+
+    def execute(self, context):
+        paths = self._dropped_paths()
+        if not paths:
             self.report({'ERROR'}, 'Drop an image, VTF, QC, QCI, or VRD file')
             return {'CANCELLED'}
-        paths = list(dict.fromkeys(paths))
         for path in paths:
             if (path.suffix.lower() not in _EXTENSIONS
                     or not path.is_file()):
@@ -60,8 +93,9 @@ class SOURCEIO_OT_DropExportAsset(bpy.types.Operator):
                 return {'CANCELLED'}
 
         vrd_paths = [path for path in paths if path.suffix.lower() in _VRD_EXTENSIONS]
+        output = None
         if vrd_paths:
-            from .nodes.procedural_bone_nodes import import_vrd, vrd_target_output
+            from SourceIO.blender_bindings.source1.export_graph.procedural_graph import vrd_target_output
             output = vrd_target_output(context)
             if output is None:
                 self.report({'ERROR'}, 'Select the model output that gets the VRD helper bones')
@@ -74,33 +108,20 @@ class SOURCEIO_OT_DropExportAsset(bpy.types.Operator):
                     texts[path] = bpy.data.texts.load(str(path),
                                                       internal=False)
         except (OSError, RuntimeError) as exc:
-            for text in texts.values():
-                bpy.data.texts.remove(text)
+            _remove_texts(texts)
             self.report({'ERROR'}, f'Could not load QC text: {exc}')
             return {'CANCELLED'}
 
         tree = context.space_data.edit_tree
         for node in tree.nodes:
             node.select = False
-        x, y = self.location
-        created = []
-        for index, path in enumerate(vrd_paths):
-            try:
-                created += import_vrd(
-                    output, path.read_text(encoding='utf-8', errors='replace'), (x, y - index * 600))
-            except (OSError, ValueError, RuntimeError) as exc:
-                # A cancelled drop leaves nothing behind.
-                for node in created:
-                    tree.nodes.remove(node)
-                for text in texts.values():
-                    bpy.data.texts.remove(text)
-                self.report({'ERROR'}, f'{path.name}: {exc}')
-                return {'CANCELLED'}
+        created = self._import_vrds(tree, output, vrd_paths, self.location, texts)
+        if created is None:
+            return {'CANCELLED'}
         for node in created:
-            node.select = True
-            tree.nodes.active = node
-        paths = [path for path in paths if path not in vrd_paths]
-        for index, path in enumerate(paths):
+            _select(tree, node)
+        x, y = self.location
+        for index, path in enumerate(path for path in paths if path not in vrd_paths):
             if path.suffix.lower() in _QC_EXTENSIONS:
                 node = tree.nodes.new('SourceIOPropRawQcNode')
                 node.snippet_text = texts[path]
@@ -109,8 +130,7 @@ class SOURCEIO_OT_DropExportAsset(bpy.types.Operator):
                 node.source_path = str(path)
             node.label = path.name
             node.location = (x + index * 240, y)
-            node.select = True
-            tree.nodes.active = node
+            _select(tree, node)
         return {'FINISHED'}
 
 

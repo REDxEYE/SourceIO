@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import bpy
 from mathutils import Vector
 
-from SourceIO.blender_bindings.ui.export_nodes.export_cache import geometry_fingerprint
+from SourceIO.blender_bindings.source1.export_graph.export_cache import geometry_fingerprint
 
 
 class ExportCacheNormalsTests(unittest.TestCase):

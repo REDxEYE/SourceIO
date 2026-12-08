@@ -9,7 +9,7 @@ Used for studiomdl's flex-rule mode:
   split across model X). The two halves sum to the original shape.
 * Scaled copies: the engine ramps every flex weight into 0..1, so shape key
   ranges beyond that are exported as deltas scaled by the range ends (see
-  ``flex_graph.apply_range_scaling``).
+  ``flex_rules.apply_range_scaling``).
 """
 
 from __future__ import annotations

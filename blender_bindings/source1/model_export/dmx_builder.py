@@ -417,7 +417,7 @@ class _Builder:
         return self.document
 
 
-def _validate_versions(encoding_version: int, model_version: int) -> None:
+def validate_versions(encoding_version: int, model_version: int) -> None:
     if (type(encoding_version) is not int
             or encoding_version not in range(2, 6)):
         raise ValueError(
@@ -439,7 +439,7 @@ def build_document(capture: Capture, *, encoding_version: int,
     ``trim_weights`` keeps the three strongest bones of every vertex and
     renormalizes; without it every weight is written.
     """
-    _validate_versions(encoding_version, model_version)
+    validate_versions(encoding_version, model_version)
     builder = _Builder(capture, encoding_version, model_version, trim_weights)
     document = builder.build()
     if (entry is not None or advanced_text is not None
@@ -507,7 +507,7 @@ def _add_animation_joint(model, joint, model_version):
 def build_vca_sequence(capture: Capture, name: str, *, encoding_version: int,
                        model_version: int) -> dm.DataModel:
     """Build the skeletal clip driving an exported vertex animation."""
-    _validate_versions(encoding_version, model_version)
+    validate_versions(encoding_version, model_version)
     clips = [clip for clip in capture.vertex_animations if clip.name == name]
     if not clips or not all(clip.export_sequence for clip in clips):
         raise ValueError(

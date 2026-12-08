@@ -8,11 +8,13 @@ import numpy as np
 
 from SourceIO.blender_bindings.bindings import register, unregister
 from SourceIO.blender_bindings.source1.model_export.material_assets import render_vtf
-from SourceIO.blender_bindings.ui.export_nodes.flex_drivers import _variables
-from SourceIO.blender_bindings.ui.export_nodes.build_graph import GraphResolver, compile_plan, plan_model
+from SourceIO.blender_bindings.source1.export_graph.compile import compile_plan
+from SourceIO.blender_bindings.source1.export_graph.flex_drivers import driver_variables
+from SourceIO.blender_bindings.source1.export_graph.plan import plan_model
+from SourceIO.blender_bindings.source1.export_graph.resolver import GraphResolver
 from SourceIO.library.models.mdl.structs.header import StudioHDRFlags
 from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
-from SourceIO.library.utils import MemoryBuffer
+from SourceIO.library.utils import MemoryBuffer, kv1
 from SourceIO.library.utils.pylib import studiomdl
 
 
@@ -82,7 +84,8 @@ class MdlRebuildTests(unittest.TestCase):
             materials = game / 'materials/models/rebuild'
             materials.mkdir(parents=True)
             (materials / 'rebuild_skin.vmt').write_text('VertexLitGeneric { $basetexture "models/rebuild/color" '
-                                                       '$surfaceprop "metal" }')
+                                                       '$surfaceprop "metal" $phong 1 $phongboost 2 $halflambert 1 '
+                                                       '$color2 "[0.5 0.25 1]" $rimlightboost 3 }')
             for name in ('rebuild_trim', 'rebuild_fixed', 'rebuild_red', 'rebuild_blue'):
                 (materials / f'{name}.vmt').write_text('VertexLitGeneric { $surfaceprop "metal" }')
             pixels = np.full((4, 4, 4), 0.5, np.float32)
@@ -122,6 +125,16 @@ class MdlRebuildTests(unittest.TestCase):
             self.assertEqual([image.get('full_path') for image in image_sources], ['models/rebuild/color'])
             artifacts = {path.name: contents for path, contents in plan.assets}
             self.assertIn(b'"$surfaceprop" "metal"', artifacts['rebuild_skin.vmt'])
+            # Parameters a VMT node has properties for land on them, so the node shows the imported material;
+            # $rimlightboost without $rimlight wouldn't render from the property and stays raw text
+            skin = next(node for node in tree.nodes if getattr(node, 'vmt_path', '').endswith('rebuild_skin.vmt'))
+            self.assertEqual((skin.phong, skin.phong_boost, skin.halflambert, tuple(skin.color)),
+                             (True, 2.0, True, (0.5, 0.25, 1.0)))
+            self.assertEqual((skin.rimlight, skin.rimlight_boost), (False, 1.0))
+            self.assertEqual({entry.key for entry in kv1.loads(skin.raw_parameters.as_string()).entries},
+                             {'$surfaceprop', '$rimlightboost'})
+            for key in (b'"$phong" "1"', b'"$phongboost" "2"', b'"$halflambert" "1"', b'"$rimlightboost" "3"'):
+                self.assertIn(key, artifacts['rebuild_skin.vmt'])
             self.assertTrue(artifacts['color.vtf'].startswith(b'VTF\0'))
             for backend in ('BUILTIN', 'DIRECT'):
                 with self.subTest(backend=backend):
@@ -268,7 +281,7 @@ class MdlRebuildTests(unittest.TestCase):
                     expr = expr.replace('%clamped', '(' + rules['clamped'] + ')')
                     for control in stereo_names:
                         expr = expr.replace(f'"{control}"', repr(values[control]))
-                    expression, variables = _variables(expressions[name], values)
+                    expression, variables = driver_variables(expressions[name], values)
                     self.assertAlmostEqual(eval(expression, env, {alias: values[control] for alias, control
                                                                   in variables.items()}),
                                            eval(expr, env, values), places=5, msg=name)

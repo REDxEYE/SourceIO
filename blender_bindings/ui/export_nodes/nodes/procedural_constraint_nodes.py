@@ -1,19 +1,16 @@
 """Nodes for the procedural constraints compiled in Source 1 MDLs."""
-from math import degrees, radians
+from math import degrees
 
 import bpy
 from bpy.types import Node, PropertyGroup
 
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import AimRecipe, AxisInterpRecipe
-from .prop_nodes import _PropNode, _connected_armature
+from .base_node import SourceIOModelTreeNode, draw_bone_prop
 
 
-def _bone_field(node, context, layout, name):
-    rig = _connected_armature(node.id_data, node)
-    if rig is None:
-        layout.prop(node, name)
-    else:
-        layout.prop_search(node, name, rig.data, 'bones')
+def _bone_field(node, layout, name):
+    from SourceIO.blender_bindings.source1.export_graph.model import connected_armature
+    draw_bone_prop(layout, node, name, connected_armature(node.id_data, node))
 
 
 class SourceIO_PG_AxisPose(PropertyGroup):
@@ -21,7 +18,7 @@ class SourceIO_PG_AxisPose(PropertyGroup):
     rotation: bpy.props.FloatVectorProperty(name='Pitch, yaw, roll', subtype='EULER')
 
 
-class SourceIOAxisInterpNode(_PropNode, Node):
+class SourceIOAxisInterpNode(SourceIOModelTreeNode, Node):
     bl_idname = 'SourceIOAxisInterpNode'
     bl_label = 'Axis interpolation bone'
 
@@ -39,7 +36,7 @@ class SourceIOAxisInterpNode(_PropNode, Node):
 
     def draw_buttons(self, context, layout):
         for name in ('bone', 'control'):
-            _bone_field(self, context, layout, name)
+            _bone_field(self, layout, name)
         layout.prop(self, 'axis')
         layout.prop(self, 'show_poses')
         if self.show_poses:
@@ -54,7 +51,7 @@ class SourceIOAxisInterpNode(_PropNode, Node):
                                 tuple((tuple(pose.position), tuple(map(degrees, pose.rotation))) for pose in self.poses))
 
 
-class SourceIOAimConstraintNode(_PropNode, Node):
+class SourceIOAimConstraintNode(SourceIOModelTreeNode, Node):
     bl_idname = 'SourceIOAimConstraintNode'
     bl_label = 'Aim constraint bone'
 
@@ -72,36 +69,18 @@ class SourceIOAimConstraintNode(_PropNode, Node):
 
     def draw_buttons(self, context, layout):
         for name in ('bone', 'parent_bone'):
-            _bone_field(self, context, layout, name)
+            _bone_field(self, layout, name)
         layout.prop(self, 'attachment')
         if self.attachment:
             layout.prop(self, 'target')
         else:
-            _bone_field(self, context, layout, 'target')
+            _bone_field(self, layout, 'target')
         for name in ('aim', 'up', 'position'):
             layout.prop(self, name)
 
     def recipe(self, resolve=None):
         return AimRecipe(self.bone.strip(), self.parent_bone.strip(), self.target.strip(), self.attachment,
                          tuple(self.aim), tuple(self.up), tuple(self.position))
-
-
-def add_constraint_nodes(output, axes, aims):
-    tree = output.id_data
-    for rule in reversed(axes):
-        node = tree.nodes.new('SourceIOAxisInterpNode')
-        node.label = node.bone = rule.bone
-        node.control, node.axis = rule.control, rule.axis
-        for pose, (position, rotation) in zip(node.poses, rule.poses):
-            pose.position = position
-            pose.rotation = tuple(map(radians, rotation))
-        tree.links.new(node.outputs[0], output.inputs['Procedural bones'])
-    for rule in reversed(aims):
-        node = tree.nodes.new('SourceIOAimConstraintNode')
-        node.label = node.bone = rule.bone
-        node.parent_bone, node.target, node.attachment = rule.parent, rule.target, rule.attachment
-        node.aim, node.up, node.position = rule.aim, rule.up, rule.position
-        tree.links.new(node.outputs[0], output.inputs['Procedural bones'])
 
 
 classes = (SourceIO_PG_AxisPose, SourceIOAxisInterpNode, SourceIOAimConstraintNode)

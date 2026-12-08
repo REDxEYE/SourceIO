@@ -13,6 +13,7 @@ import bpy
 import numpy as np
 
 from SourceIO.library.utils.kv1 import KV1Block, Severity, dumps, loads
+from SourceIO.library.utils.math_utilities import by_rows, linear_to_srgb
 from SourceIO.library.utils.pylib.vtf import (
     ImageFormat, MipFilter, TextureFlags, VTFFile, load_vtf_texture)
 
@@ -145,7 +146,6 @@ def _image_pixels(image: bpy.types.Image) -> np.ndarray:
     # Float buffers (16-bit PNG/TIFF, EXR) of an sRGB image hold linear values;
     # 8-bit images expose their stored values, so re-encode to match them.
     if image.is_float and image.colorspace_settings.name == 'sRGB':
-        from SourceIO.library.utils.math_utilities import linear_to_srgb
         data[..., :3] = linear_to_srgb(data[..., :3].copy(), 1)
     return data
 
@@ -233,13 +233,28 @@ def _encode_vtf(pixels: np.ndarray, fmt: ImageFormat, mip_filter: MipFilter,
     if not np.issubdtype(pixels.dtype, np.number):
         raise ValueError('Texture pixels must be numeric')
     rgba = np.empty((height, width, 4), dtype=np.uint8)
-    rgb = np.clip(pixels[::-1, :, :3], 0, 1)
-    if not is_normal and not linear_space:
-        from SourceIO.library.utils.math_utilities import linear_to_srgb
-        rgb = linear_to_srgb(rgb, 1)
-    rgba[..., :3] = np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
-    alpha = pixels[::-1, :, 3] if channels == 4 else 1.0
-    rgba[..., 3] = np.rint(np.clip(alpha, 0, 1) * 255).astype(np.uint8)
+    source = pixels[::-1]  # top row first
+    work_dtype = np.result_type(pixels.dtype, np.float32)
+    srgb = not is_normal and not linear_space
+
+    def to_bytes(values, rows, first, last):
+        values *= 255
+        np.rint(values, out=values)
+        rgba[rows, :, first:last] = values
+
+    def work(rows):
+        # clip, (sRGB, clip,) scale and round in place: the values the step-by-step version gave
+        band = np.clip(np.asarray(source[rows], work_dtype), 0, 1)
+        if srgb:  # in linear_to_srgb's precision, as before
+            to_bytes(np.clip(linear_to_srgb(band[..., :3], 1), 0, 1), rows, 0, 3)
+            if channels == 4:
+                to_bytes(band[..., 3:], rows, 3, 4)
+        else:
+            to_bytes(band, rows, 0, channels)
+        if channels == 3:
+            rgba[rows, :, 3] = 255
+
+    by_rows(height, width * 4, work)
     if is_normal:
         flags = TextureFlags.NORMAL
     else:

@@ -1,4 +1,6 @@
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Union
 
 import numpy as np
@@ -11,6 +13,24 @@ SOURCE1_HAMMER_UNIT_TO_METERS = ((1 / 16) * 30.48) / 100
 SOURCE2_HAMMER_UNIT_TO_METERS = ((1 / 12) * 30.48) / 100
 
 EPSILON = 0.000001
+
+# Elements per temporary array in one row band of a threaded image operation.
+BAND_ELEMENTS = 1 << 20
+# numpy releases the GIL inside its loops, so row bands of one image run on several cores.
+_ROW_POOL = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1), thread_name_prefix='sourceio_rows')
+
+
+def by_rows(height, row_elements, work):
+    """Run ``work(rows slice)`` over bands of an image's rows, in parallel when there's more than one band. Each
+    band writes its own rows of a preallocated output, so the result is the same as one pass. ``work`` must not
+    touch Blender data: read node settings before."""
+    band = max(1, BAND_ELEMENTS // max(1, row_elements))
+    bands = [slice(start, start + band) for start in range(0, height, band)]
+    if len(bands) == 1:
+        work(bands[0])
+    else:
+        for future in [_ROW_POOL.submit(work, rows) for rows in bands]:
+            future.result()
 
 
 def ensure_length(array: list, length, filler):

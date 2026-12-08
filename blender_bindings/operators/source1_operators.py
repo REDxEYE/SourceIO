@@ -66,7 +66,7 @@ class SOURCEIO_OT_MDLImport(ImportOperatorHelper, ModelOptions):
             put_into_collections(model_container, mdl_path.stem, bodygroup_grouping=self.bodygroup_grouping)
 
             if self.rebuild_graph:
-                from SourceIO.blender_bindings.ui.export_nodes.rebuild_mdl import rebuild_mdl_graph
+                from SourceIO.blender_bindings.source1.export_graph.rebuild import rebuild_mdl_graph
 
                 try:
                     tree, warnings = rebuild_mdl_graph(model_container, mdl_path, self.scale, content_manager)

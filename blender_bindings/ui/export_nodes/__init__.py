@@ -4,16 +4,12 @@ from nodeitems_utils import NodeCategory, NodeItem
 from SourceIO.blender_bindings.utils.bpy_utils import is_blender_4_1
 
 from . import sockets
-from .build_graph import classes as build_classes
 from .compiled_preview import register_compiled_preview, unregister_compiled_preview
-from .flex_graph import (
-    classes as flex_classes, register_flex_sync, unregister_flex_sync)
-from .flex_drivers import classes as flex_driver_classes
 from .model_tree_nodes import SourceIO_NT_ModelTree
+from .nodes.flex_nodes import classes as flex_classes
 from .nodes.material_nodes import classes as material_classes
 from .nodes.prop_nodes import classes as prop_classes
-from .nodes.procedural_bone_nodes import (
-    classes as procedural_bone_classes, register_preview, sockets as procedural_bone_sockets, unregister_preview)
+from .nodes.procedural_bone_nodes import classes as procedural_bone_classes, sockets as procedural_bone_sockets
 from .nodes.procedural_constraint_nodes import classes as procedural_constraint_classes
 from .nodes.sfm_rig_nodes import (
     classes as sfm_rig_classes, sockets as sfm_rig_sockets)
@@ -153,6 +149,7 @@ classes = (
     sockets.SourceIOTextureSocket,
     sockets.SourceIOTextureVtfSocket,
     sockets.SourceIOTextureChannelSocket,
+    sockets.SourceIOTextureOrChannelSocket,
     sockets.SourceIOFactorSocket,
     # Before the model output node that uses them.
     *sfm_rig_sockets,
@@ -162,19 +159,33 @@ classes = (
     *procedural_bone_classes,
     *procedural_constraint_classes,
     *flex_classes,
-    *flex_driver_classes,
     *material_classes,
     *texture_classes,
     *drop_classes,
-    *build_classes,
     SourceIO_OP_EvaluatePreview,
 )
 
 
+def _ui_classes():
+    # Imported here, not above: these modules import the graph logic, which imports the node modules of this package.
+    from .export_ui import classes as export_ui_classes
+    from .flex_ui import classes as flex_ui_classes
+    from .prop_ui import classes as prop_ui_classes
+    from .compiled_preview_ui import classes as compiled_preview_ui_classes
+    from .procedural_ui import classes as procedural_ui_classes
+    from .rig_ui import classes as rig_ui_classes
+    return (*flex_ui_classes, *prop_ui_classes, *rig_ui_classes, *procedural_ui_classes,
+            *compiled_preview_ui_classes, *export_ui_classes)
+
+
 def register_nodes():
     from bpy.utils import register_class
-    for cls in classes:
+    from SourceIO.blender_bindings.source1.export_graph.flex_sync import register_flex_sync
+    from SourceIO.blender_bindings.source1.export_graph.procedural_graph import register_preview
+    from .compiled_preview_ui import register_sidebar_props
+    for cls in (*classes, *_ui_classes()):
         register_class(cls)
+    register_sidebar_props()
 
     nodeitems_utils.register_node_categories('SourceIO_Nodes', node_categories)
     register_flex_sync()
@@ -183,11 +194,15 @@ def register_nodes():
 
 
 def unregister_nodes():
+    from SourceIO.blender_bindings.source1.export_graph.flex_sync import unregister_flex_sync
+    from SourceIO.blender_bindings.source1.export_graph.procedural_graph import unregister_preview
+    from .compiled_preview_ui import unregister_sidebar_props
     nodeitems_utils.unregister_node_categories('SourceIO_Nodes')
     unregister_flex_sync()
     unregister_preview()
     unregister_compiled_preview()
+    unregister_sidebar_props()
 
     from bpy.utils import unregister_class
-    for cls in reversed(classes):
+    for cls in reversed((*classes, *_ui_classes())):
         unregister_class(cls)

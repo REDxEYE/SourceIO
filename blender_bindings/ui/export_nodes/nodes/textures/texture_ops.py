@@ -6,8 +6,9 @@ import numpy as np
 from SourceIO.blender_bindings.source1.model_export.material_assets import ProceduralTexture
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
     SourceIOTextureTreeNode)
+from SourceIO.blender_bindings.source1.export_graph.resolver import ANY_KIND_SOCKET, CHANNEL, TEXTURE
 from SourceIO.library.utils.math_utilities import (
-    ensure_f32, linear_to_srgb, srgb_to_linear)
+    by_rows as _by_rows, ensure_f32, linear_to_srgb, srgb_to_linear)
 
 
 def _is_texture(a):
@@ -42,8 +43,8 @@ def _smootherstep(x: np.ndarray) -> np.ndarray:
 
 def _normalized(v):
     """Scale vectors along the last axis to unit length."""
-    n = np.linalg.norm(v, axis=-1, keepdims=True)
-    return v / np.maximum(n, 1e-8)
+    n = np.sqrt(np.einsum('...i,...i->...', v, v))  # half the time of np.linalg.norm on a 4K normal map
+    return v / np.maximum(n, 1e-8)[..., None]
 
 
 def _rgb_to_unit_vec(tex):
@@ -92,6 +93,45 @@ def _blend_angle(a0, a1, t):
     return np.arctan2(s, c)
 
 
+def _blend_whiteout(a, b, t):
+    out = np.empty_like(a)
+    out[..., 0] = a[..., 0] + b[..., 0]
+    out[..., 1] = a[..., 1] + b[..., 1]
+    out[..., 2] = a[..., 2] * b[..., 2]
+    return a * (1.0 - t) + out * t
+
+
+def _blend_overlay(a, b, t):
+    return a * (1.0 - t) + (a + b - a * b) * t
+
+
+def _blend_latlong(a, b, t):
+    lat_a, lon_a = _vec_to_latlong(a)
+    lat_b, lon_b = _vec_to_latlong(b)
+    return _latlong_to_vec(_blend_angle(lat_a, lat_b, t), _blend_angle(lon_a, lon_b, t))
+
+
+# Unit-vector blends by the Blend Normals method: (base, detail, factor) -> vectors.
+_NORMAL_BLENDS = {'WHITEOUT': _blend_whiteout, 'OVERLAY': _blend_overlay, 'LATLONG': _blend_latlong}
+# Remap curves by the Remap node's curve; None leaves the normalized value as is.
+_REMAP_CURVES = {'LINEAR': None, 'SMOOTHSTEP': _smoothstep, 'SMOOTHER': _smootherstep}
+# Math node operations: (a, b, lerp factor) -> result; the unary ones ignore b.
+_MATH_OPERATIONS = {
+    'ADD': lambda a, b, t: a + b,
+    'SUB': lambda a, b, t: a - b,
+    'MUL': lambda a, b, t: a * b,
+    'DIV': lambda a, b, t: a / np.where(np.abs(b) < 1e-6, np.copysign(1e-6, b), b),
+    'POW': lambda a, b, t: np.power(np.maximum(a, 0.0), b),
+    'MIN': lambda a, b, t: np.minimum(a, b),
+    'MAX': lambda a, b, t: np.maximum(a, b),
+    'ABS': lambda a, b, t: np.abs(a),
+    'NEG': lambda a, b, t: -a,
+    'INV': lambda a, b, t: 1.0 - a,
+    'LERP': lambda a, b, t: a * (1.0 - t) + b * t,
+}
+_UNARY_MATH_OPERATIONS = frozenset({'ABS', 'NEG', 'INV'})
+
+
 def _clear_size_error(node):
     """Forget the last size error; written only when set to keep the node clean."""
     if node.size_error:
@@ -123,8 +163,6 @@ def _draw_size_error(node, layout):
 
 # Largest resampled or tiled output (float32 bytes); 8192×8192 RGBA fits.
 _MAX_RESIZE_BYTES = 1 << 30
-# Elements per temporary array while resampling a band of output rows.
-_RESIZE_BAND_ELEMENTS = 1 << 22
 
 
 def _source_coords(src_size, dst_size):
@@ -142,8 +180,7 @@ def _resize(src, width, height, nearest, *, repeats=(1, 1)):
     extra = src.shape[2:]
     tiles_x, tiles_y = repeats
     out = np.empty((height, width, *extra), np.float32)
-    band = max(1, _RESIZE_BAND_ELEMENTS
-               // (max(src_w, width) * (extra[0] if extra else 1)))
+    row_elements = max(src_w, width) * (extra[0] if extra else 1)
     if nearest:
         def nearest_axis(src_size, dst_size, tiles):
             extent = src_size * tiles
@@ -153,8 +190,11 @@ def _resize(src, width, height, nearest, *, repeats=(1, 1)):
 
         ys = nearest_axis(src_h, height, tiles_y)
         xs = nearest_axis(src_w, width, tiles_x)
-        for start in range(0, height, band):
-            out[start:start + band] = src[ys[start:start + band]][:, xs]
+
+        def work(rows):
+            out[rows] = src[ys[rows]][:, xs]
+
+        _by_rows(height, row_elements, work)
         return out
 
     def axis(src_size, dst_size, tiles):
@@ -172,14 +212,87 @@ def _resize(src, width, height, nearest, *, repeats=(1, 1)):
     x0, x1, tx = axis(src_w, width, tiles_x)
     ones = (1,) * len(extra)
     tx = tx.reshape(1, width, *ones)
-    for start in range(0, height, band):
-        rows = slice(start, start + band)
-        t = ty[rows].reshape(-1, 1, *ones)
+
+    def work(rows):
+        # top + (bottom - top) * t, in place: the same values with fewer temporaries
         top = src[y0[rows]]
-        mixed = top + (src[y1[rows]] - top) * t
+        mixed = src[y1[rows]]
+        mixed -= top
+        mixed *= ty[rows].reshape(-1, 1, *ones)
+        mixed += top
         left = mixed[:, x0]
-        out[rows] = left + (mixed[:, x1] - left) * tx
+        right = mixed[:, x1]
+        right -= left
+        right *= tx
+        right += left
+        out[rows] = right
+
+    _by_rows(height, row_elements, work)
     return out
+
+
+def _map_kind(value, on_texture, on_channel):
+    """``{'Result': ...}`` of a float copy of a texture or channel value through the matching function; None for
+    anything else (nothing linked)."""
+    if _is_texture(value):
+        return {"Result": on_texture(ensure_f32(value.copy()))}
+    if _is_channel(value):
+        return {"Result": on_channel(ensure_f32(value.copy()))}
+    return None
+
+
+class _AutoKindNode:
+    """A node whose Texture or Channel inputs take either kind; its Result is the kind linked in.
+
+    ``_merged_inputs``: (input, (texture input, channel input)) a node saved before the two kinds shared one socket
+    had instead."""
+    _merged_inputs = (("Input", ("texture", "channel")),)
+
+    def _add_kind_sockets(self):
+        for name, _ in self._merged_inputs:
+            self.inputs.new(ANY_KIND_SOCKET, name)
+        self.outputs.new(ANY_KIND_SOCKET, "Result")
+
+    def result_kind(self, kind_of):
+        """The kind of the Result given ``kind_of(input socket)``: here the input's."""
+        return kind_of(self.inputs[self._merged_inputs[0][0]])
+
+    def merge_kind_sockets(self):
+        """Give a node saved with separate texture and channel sockets its Texture or Channel sockets, keeping its
+        links and the channel value; fold the second Result nodes made by an earlier SourceIO got into the first."""
+        legacy = {name for _, names in self._merged_inputs for name in names}
+        old_inputs = any(socket.name in legacy for socket in self.inputs)
+        old_outputs = [socket for socket in self.outputs if socket.name in ("texture", "channel")]
+        results = [socket for socket in self.outputs if socket.name == "Result"]
+        # A node being made has no Result yet: its init adds it (the tree's update runs between its socket edits)
+        if not old_inputs and not old_outputs and len(results) < 2:
+            return
+        from SourceIO.blender_bindings.ui.export_nodes.model_tree_nodes import paused_updates
+        tree = self.id_data
+        with paused_updates(tree):  # each socket edit would run the tree's update, migrating mid-way
+            for name, names in self._merged_inputs:
+                old = [socket for socket in self.inputs if socket.name in names]
+                if not old:
+                    continue
+                index = list(self.inputs).index(old[0])
+                source = next((socket.links[0].from_socket for socket in old if socket.is_linked), None)
+                value = next((socket.default_value for socket in old if hasattr(socket, 'default_value')), 0.0)
+                for socket in old:
+                    self.inputs.remove(socket)
+                socket = self.inputs.new(ANY_KIND_SOCKET, name)
+                socket.default_value = value
+                self.inputs.move(len(self.inputs) - 1, index)
+                if source is not None:
+                    tree.links.new(source, socket)
+            old = old_outputs + results[1:]
+            targets = [link.to_socket for socket in old for link in socket.links]
+            for socket in old:
+                self.outputs.remove(socket)
+            result = results[0] if results else self.outputs.new(ANY_KIND_SOCKET, "Result")
+            for target in targets:
+                tree.links.new(result, target)
+            if callable(getattr(self, 'update_operands', None)):
+                self.update_operands()  # the merged B of a single-operand operation stays hidden
 
 
 class SourceIOTextureInvertChannelsNode(SourceIOTextureTreeNode):
@@ -214,15 +327,10 @@ class SourceIOTextureInvertChannelsNode(SourceIOTextureTreeNode):
             img_data = result
         else:
             img_data = img_data.copy()
-        if self.invert_r:
-            img_data[..., 0] = 1.0 - img_data[..., 0]
-        if self.invert_g:
-            img_data[..., 1] = 1.0 - img_data[..., 1]
-        if self.invert_b:
-            img_data[..., 2] = 1.0 - img_data[..., 2]
-        if self.invert_a and has_alpha:
-            img_data[..., 3] = 1.0 - img_data[..., 3]
-
+        inverted = (self.invert_r, self.invert_g, self.invert_b, self.invert_a)
+        for index, invert in enumerate(inverted):
+            if invert and (index < 3 or has_alpha):
+                img_data[..., index] = 1.0 - img_data[..., index]
         return {"texture": img_data}
 
 
@@ -282,30 +390,16 @@ class SourceIOTextureCombineChannelsNode(SourceIOTextureTreeNode):
         height, width = ref.shape
 
         rgba = np.zeros((height, width, 4), np.float32)
-
-        if "R" in inputs:
-            rgba[..., 0] = inputs["R"]
-        if "G" in inputs:
-            rgba[..., 1] = inputs["G"]
-        if "B" in inputs:
-            rgba[..., 2] = inputs["B"]
-        if "A" in inputs:
-            rgba[..., 3] = inputs["A"]
-
+        for index, name in enumerate("RGBA"):
+            if name in inputs:
+                rgba[..., index] = inputs[name]
         return {"texture": rgba}
 
 
-class SourceIOTextureBrightnessContrastNode(SourceIOTextureTreeNode):
+class SourceIOTextureBrightnessContrastNode(_AutoKindNode, SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureBrightnessContrastNode"
     bl_label = "Brightness/Contrast"
 
-    input_mode: bpy.props.EnumProperty(
-        name="Input",
-        items=[('AUTO', 'Auto', ''), ('TEXTURE', 'Texture', ''),
-               ('CHANNEL', 'Channel', '')],
-        default='AUTO',
-        update=lambda self, ctx: self._sync_io_visibility()
-    )
     brightness: bpy.props.FloatProperty(name="Brightness", default=0.0,
                                         soft_min=-1.0, soft_max=1.0)
     contrast: bpy.props.FloatProperty(name="Contrast", default=0.0,
@@ -313,87 +407,33 @@ class SourceIOTextureBrightnessContrastNode(SourceIOTextureTreeNode):
     affect_alpha: bpy.props.BoolProperty(name="Affect Alpha", default=False)
     clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=True)
 
-    def _resolve_kind(self):
-        """Return 'TEXTURE', 'CHANNEL', or None based on mode and links."""
-        tex = self.inputs.get("texture")
-        ch = self.inputs.get("channel")
-        if self.input_mode == 'TEXTURE':
-            return 'TEXTURE'
-        if self.input_mode == 'CHANNEL':
-            return 'CHANNEL'
-        if tex and tex.is_linked:
-            return 'TEXTURE'
-        if ch and ch.is_linked:
-            return 'CHANNEL'
-        return None
-
-    def _sync_io_visibility(self):
-        """Hide/show inputs and outputs according to resolved kind."""
-        tex = self.inputs.get("texture")
-        ch = self.inputs.get("channel")
-        otex = self.outputs.get("texture")
-        och = self.outputs.get("channel")
-        kind = self._resolve_kind()
-        if tex and ch:
-            if self.input_mode == 'TEXTURE':
-                tex.hide, ch.hide = False, not ch.is_linked
-            elif self.input_mode == 'CHANNEL':
-                tex.hide, ch.hide = not tex.is_linked, False
-            else:
-                tex.hide, ch.hide = False, False
-        if otex and och:
-            if kind == 'TEXTURE':
-                otex.hide, och.hide = False, True
-            elif kind == 'CHANNEL':
-                otex.hide, och.hide = True, False
-            else:
-                otex.hide, och.hide = False, False
-
     def draw_buttons(self, context, layout):
         """Draw UI."""
-        layout.prop(self, "input_mode", text="")
         layout.prop(self, "brightness")
         layout.prop(self, "contrast")
         layout.prop(self, "affect_alpha")
         layout.prop(self, "clamp_result")
 
     def init(self, context):
-        """Create sockets."""
-        self.inputs.new('SourceIOTextureSocket', "texture")
-        self.inputs.new('SourceIOTextureChannelSocket', "channel")
-        self.outputs.new('SourceIOTextureSocket', "texture")
-        self.outputs.new('SourceIOTextureChannelSocket', "channel")
-        self._sync_io_visibility()
+        self._add_kind_sockets()
 
     def process(self, inputs: dict) -> dict | None:
-        """Apply brightness/contrast to the selected input and output type."""
-        kind = self._resolve_kind()
-        if kind == 'TEXTURE':
-            tex = inputs.get("texture")
-            if not _is_texture(tex):
-                return None
-            img = ensure_f32(tex.copy())
-            if self.affect_alpha:
-                img = _apply_bc(img, self.brightness, self.contrast)
-            else:
-                img[..., :3] = _apply_bc(img[..., :3], self.brightness,
-                                         self.contrast)
-            if self.clamp_result:
-                img = _clamp01(img)
-            return {"texture": img}
-        if kind == 'CHANNEL':
-            ch = inputs.get("channel")
-            if not _is_channel(ch):
-                return None
-            value = _apply_bc(ensure_f32(ch.copy()), self.brightness,
-                              self.contrast)
-            if self.clamp_result:
-                value = _clamp01(value)
-            return {"channel": value}
-        return None
+        """Apply brightness/contrast to the linked texture or channel."""
+        return _map_kind(inputs.get("Input"), self._texture, self._channel)
+
+    def _texture(self, img):
+        if self.affect_alpha:
+            img = _apply_bc(img, self.brightness, self.contrast)
+        else:
+            img[..., :3] = _apply_bc(img[..., :3], self.brightness, self.contrast)
+        return _clamp01(img) if self.clamp_result else img
+
+    def _channel(self, values):
+        values = _apply_bc(values, self.brightness, self.contrast)
+        return _clamp01(values) if self.clamp_result else values
 
 
-class SourceIOTextureMathNode(SourceIOTextureTreeNode):
+class SourceIOTextureMathNode(_AutoKindNode, SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureMathNode"
     bl_label = "Math"
 
@@ -406,32 +446,23 @@ class SourceIOTextureMathNode(SourceIOTextureTreeNode):
             ('ABS', 'Abs', ''), ('NEG', 'Negate', ''), ('INV', 'Invert', ''),
             ('LERP', 'Lerp', ''),
         ],
-        default='ADD'
+        default='ADD',
+        update=lambda self, context: self.update_operands()
     )
     factor: bpy.props.FloatProperty(name="Factor", default=0.5,
                                     min=0.0, max=1.0)
     clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=False)
     size_error: bpy.props.StringProperty(options={'HIDDEN'})
 
-    def _sync_io_visibility(self):
-        """Show the result type selected by the linked input shapes."""
-        at = self.inputs.get("A texture")
-        ac = self.inputs.get("A channel")
-        bt = self.inputs.get("B texture")
-        bc = self.inputs.get("B channel")
-        otex = self.outputs.get("texture")
-        och = self.outputs.get("channel")
-        if any(socket is None for socket in (at, ac, bt, bc, otex, och)):
-            return
+    _merged_inputs = (("A", ("A texture", "A channel")), ("B", ("B texture", "B channel")))
 
-        at.hide = ac.is_linked and not at.is_linked
-        ac.hide = at.is_linked and not ac.is_linked
-        bt.hide = bc.is_linked and not bt.is_linked
-        bc.hide = bt.is_linked and not bc.is_linked
-        has_texture = at.is_linked or bt.is_linked
-        has_channel = ac.is_linked or bc.is_linked
-        otex.hide = has_channel and not has_texture
-        och.hide = has_texture
+    def result_kind(self, kind_of):
+        """A texture when an operand it uses is one; nothing without A."""
+        a = kind_of(self.inputs["A"])
+        if a is None:
+            return None
+        b = None if self.operation in _UNARY_MATH_OPERATIONS else kind_of(self.inputs["B"])
+        return TEXTURE if TEXTURE in (a, b) else CHANNEL
 
     def draw_buttons(self, context, layout):
         """Draw UI."""
@@ -442,86 +473,55 @@ class SourceIOTextureMathNode(SourceIOTextureTreeNode):
         _draw_size_error(self, layout)
 
     def init(self, context):
-        """Create sockets."""
-        self.inputs.new('SourceIOTextureSocket', "A texture")
-        self.inputs.new('SourceIOTextureChannelSocket', "A channel")
-        self.inputs.new('SourceIOTextureSocket', "B texture")
-        self.inputs.new('SourceIOTextureChannelSocket', "B channel")
-        self.outputs.new('SourceIOTextureSocket', "texture")
-        self.outputs.new('SourceIOTextureChannelSocket', "channel")
-        self._sync_io_visibility()
+        self._add_kind_sockets()
+
+    def update_operands(self):
+        """Show B only for the operations that use it."""
+        if len(self.inputs) == 2:  # by position: Blender's name lookup skips a disabled socket
+            self.inputs[1].enabled = self.operation not in _UNARY_MATH_OPERATIONS
 
     @staticmethod
-    def _pick(inputs: dict,
-              operand: str) -> tuple[str | None, np.ndarray | None]:
-        """Return the ``A``/``B`` operand as (kind, array), texture first."""
-        texture = inputs.get(f"{operand} texture")
-        if _is_texture(texture):
-            return "texture", texture
-        channel = inputs.get(f"{operand} channel")
-        if _is_channel(channel):
-            return "channel", channel
+    def _pick(value) -> tuple[str | None, np.ndarray | None]:
+        """An operand as (kind, array)."""
+        if _is_texture(value):
+            return "texture", value
+        if _is_channel(value):
+            return "channel", value
         return None, None
 
     def process(self, inputs: dict) -> dict | None:
         """Combine A and B per pixel; a channel applies to every component.
 
-        An unlinked B uses the B channel socket value.
+        An unlinked B uses its socket value; the single-operand operations ignore B.
         """
         _clear_size_error(self)
-        kind_a, a = self._pick(inputs, "A")
+        kind_a, a = self._pick(inputs.get("A"))
         if a is None:
             return None
-        kind_b, b = self._pick(inputs, "B")
+        kind_b, b = (None, None) if self.operation in _UNARY_MATH_OPERATIONS else self._pick(inputs.get("B"))
         if b is None:
-            b = float(self.inputs["B channel"].default_value)
+            b = float(self.inputs[1].default_value)
         else:
             _check_size(self, f"B {kind_b}", b, f"A {kind_a}", a)
-        kind = "texture" if "texture" in (kind_a, kind_b) else "channel"
         a = ensure_f32(a)
         if isinstance(b, np.ndarray):
             b = ensure_f32(b)
-        if kind == "texture":
-            if kind_a == "channel":
-                a = a[..., None]
-                if self.operation in {'ABS', 'NEG', 'INV'}:
-                    a = np.broadcast_to(a, b.shape)
-            if kind_b == "channel":
-                b = b[..., None]
-            elif (kind_a == kind_b == "texture"
-                  and a.shape[-1] != b.shape[-1]):
-                # RGB with RGBA: the RGB side gets an opaque alpha.
-                a, b = (_with_alpha(item) for item in (a, b))
+        if "texture" in (kind_a, kind_b):
+            a, b = self._match_components(kind_a, a, kind_b, b)
+        r = _MATH_OPERATIONS[self.operation](a, b, float(self.factor))
+        return {"Result": _clamp01(r) if self.clamp_result else r}
 
-        if self.operation == 'ADD':
-            r = a + b
-        elif self.operation == 'SUB':
-            r = a - b
-        elif self.operation == 'MUL':
-            r = a * b
-        elif self.operation == 'DIV':
-            r = a / np.where(np.abs(b) < 1e-6,
-                             np.copysign(1e-6, b), b)
-        elif self.operation == 'POW':
-            r = np.power(np.maximum(a, 0.0), b)
-        elif self.operation == 'MIN':
-            r = np.minimum(a, b)
-        elif self.operation == 'MAX':
-            r = np.maximum(a, b)
-        elif self.operation == 'ABS':
-            r = np.abs(a)
-        elif self.operation == 'NEG':
-            r = -a
-        elif self.operation == 'INV':
-            r = 1.0 - a
-        elif self.operation == 'LERP':
-            t = float(self.factor)
-            r = a * (1.0 - t) + b * t
-        else:
-            return None
-        if self.clamp_result:
-            r = _clamp01(r)
-        return {kind: r}
+    @staticmethod
+    def _match_components(kind_a, a, kind_b, b):
+        """Give a texture operation operands that broadcast: channels gain a component axis."""
+        if kind_a == "channel":
+            a = a[..., None]
+        if kind_b == "channel":
+            b = b[..., None]
+        elif kind_a == kind_b == "texture" and a.shape[-1] != b.shape[-1]:
+            # RGB with RGBA: the RGB side gets an opaque alpha.
+            a, b = (_with_alpha(item) for item in (a, b))
+        return a, b
 
 
 class SourceIOTextureMixNode(SourceIOTextureTreeNode):
@@ -558,8 +558,15 @@ class SourceIOTextureMixNode(SourceIOTextureTreeNode):
         a, b = ensure_f32(a), ensure_f32(b)
         if a.shape[-1] != b.shape[-1]:
             a, b = _with_alpha(a), _with_alpha(b)
-        mixed = a * (1.0 - factor)
-        mixed += b * factor
+        mixed = np.empty(a.shape, np.float32)
+
+        def work(rows):
+            weight = factor[rows] if isinstance(factor, np.ndarray) else factor
+            band = mixed[rows]
+            np.multiply(a[rows], 1.0 - weight, out=band)
+            band += b[rows] * weight
+
+        _by_rows(a.shape[0], a.shape[1] * a.shape[2], work)
         return {"texture": mixed}
 
 
@@ -626,10 +633,9 @@ class SourceIOChannelRemapNode(SourceIOTextureTreeNode):
             x = np.clip(x, 0.0, 1.0)
         if self.gamma != 1.0:
             x = np.power(np.clip(x, 0.0, 1.0), 1.0 / float(self.gamma))
-        if self.curve == 'SMOOTHSTEP':
-            x = _smoothstep(np.clip(x, 0.0, 1.0))
-        elif self.curve == 'SMOOTHER':
-            x = _smootherstep(np.clip(x, 0.0, 1.0))
+        curve = _REMAP_CURVES[self.curve]
+        if curve is not None:
+            x = curve(np.clip(x, 0.0, 1.0))
         y = self.out_min + x * (self.out_max - self.out_min)
         if self.clamp_result:
             y = np.clip(y, 0.0, 1.0)
@@ -660,23 +666,32 @@ class SourceIONormalOpsNode(SourceIOTextureTreeNode):
         tex = inputs.get("texture")
         if not _is_texture(tex):
             return None
-        img = ensure_f32(tex.copy())
-        rgb = img[..., :3]
-        if self.flip_green:
-            rgb[..., 1] = 1.0 - rgb[..., 1]
-        if self.swap_rg:
-            r = rgb[..., 0].copy()
-            rgb[..., 0] = rgb[..., 1]
-            rgb[..., 1] = r
-        if self.renormalize or self.rebuild_z:
-            v = rgb * 2.0 - 1.0
-            if self.rebuild_z:
-                x = v[..., 0]
-                y = v[..., 1]
-                z = np.sqrt(np.clip(1.0 - x * x - y * y, 0.0, 1.0))
-                v = np.stack((x, y, z), axis=-1)
-            img[..., :3] = (_normalized(v) + 1.0) * 0.5
-        return {"texture": _clamp01(img)}
+        result = np.empty(tex.shape, np.float32)
+        # Node settings read here: the row workers must not touch Blender data
+        flip_green, swap_rg, renormalize, rebuild_z = self.flip_green, self.swap_rg, self.renormalize, self.rebuild_z
+
+        def work(rows):
+            img = result[rows]
+            img[...] = tex[rows]
+            rgb = img[..., :3]
+            if flip_green:
+                rgb[..., 1] = 1.0 - rgb[..., 1]
+            if swap_rg:
+                r = rgb[..., 0].copy()
+                rgb[..., 0] = rgb[..., 1]
+                rgb[..., 1] = r
+            if renormalize or rebuild_z:
+                v = rgb * 2.0 - 1.0
+                if rebuild_z:
+                    x = v[..., 0]
+                    y = v[..., 1]
+                    z = np.sqrt(np.clip(1.0 - x * x - y * y, 0.0, 1.0))
+                    v = np.stack((x, y, z), axis=-1)
+                img[..., :3] = (_normalized(v) + 1.0) * 0.5
+            np.clip(img, 0.0, 1.0, out=img)
+
+        _by_rows(tex.shape[0], tex.shape[1] * tex.shape[2], work)
+        return {"texture": result}
 
 
 class SourceIOHeightToNormalNode(SourceIOTextureTreeNode):
@@ -752,36 +767,24 @@ class SourceIONormalBlendNode(SourceIOTextureTreeNode):
         if not (_is_texture(base) and _is_texture(detail)):
             return None
         _check_size(self, "Detail", detail, "Base", base)
+        blend, factor, has_alpha = _NORMAL_BLENDS[self.method], self.factor, base.shape[-1] == 4
+        renormalize = self.renormalize  # read here: the row workers must not touch Blender data
+        res = np.empty((*base.shape[:2], 4), np.float32)
 
-        a = _rgb_to_unit_vec(base)
-        b = _rgb_to_unit_vec(detail)
-        t = self.factor
+        def work(rows):
+            out = blend(_rgb_to_unit_vec(base[rows]), _rgb_to_unit_vec(detail[rows]), factor)
+            if renormalize:
+                out = _normalized(out)
+            band = res[rows]
+            band[..., :3] = (out + 1.0) * 0.5
+            band[..., 3] = base[rows, :, 3] if has_alpha else 1.0
+            np.clip(band, 0.0, 1.0, out=band)
 
-        if self.method == 'WHITEOUT':
-            out = np.empty_like(a)
-            out[..., 0] = a[..., 0] + b[..., 0]
-            out[..., 1] = a[..., 1] + b[..., 1]
-            out[..., 2] = a[..., 2] * b[..., 2]
-            out = a * (1.0 - t) + out * t
-        elif self.method == 'OVERLAY':
-            out = a + b - a * b
-            out = a * (1.0 - t) + out * t
-        else:  # LATLONG
-            lat_a, lon_a = _vec_to_latlong(a)
-            lat_b, lon_b = _vec_to_latlong(b)
-            lon = _blend_angle(lon_a, lon_b, t)
-            lat = _blend_angle(lat_a, lat_b, t)
-            out = _latlong_to_vec(lat, lon)
-
-        if self.renormalize:
-            out = _normalized(out)
-
-        alpha = ensure_f32(base[..., 3]) if base.shape[-1] == 4 else None
-        res = _unit_vec_to_rgb(out, alpha=alpha)
-        return {"texture": _clamp01(res)}
+        _by_rows(res.shape[0], res.shape[1] * 4, work)
+        return {"texture": res}
 
 
-class SourceIOColorSpaceNode(SourceIOTextureTreeNode):
+class SourceIOColorSpaceNode(_AutoKindNode, SourceIOTextureTreeNode):
     bl_idname = "SourceIOColorSpaceNode"
     bl_label = "Color Space"
 
@@ -793,38 +796,12 @@ class SourceIOColorSpaceNode(SourceIOTextureTreeNode):
     )
     clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=True)
 
-    def _sync_io_visibility(self):
-        t = self.inputs.get("texture")
-        c = self.inputs.get("channel")
-        ot = self.outputs.get("texture")
-        oc = self.outputs.get("channel")
-        if any(socket is None for socket in (t, c, ot, oc)):
-            return
-        t.hide = c.is_linked and not t.is_linked
-        c.hide = t.is_linked and not c.is_linked
-        kind = self._resolve_kind()
-        ot.hide = kind == 'CHANNEL'
-        oc.hide = kind == 'TEXTURE'
-
-    def _resolve_kind(self):
-        t = self.inputs.get("texture")
-        c = self.inputs.get("channel")
-        if t and t.is_linked:
-            return 'TEXTURE'
-        if c and c.is_linked:
-            return 'CHANNEL'
-        return None
-
     def draw_buttons(self, context, layout):
         layout.prop(self, "direction", text="")
         layout.prop(self, "clamp_result")
 
     def init(self, context):
-        self.inputs.new('SourceIOTextureSocket', "texture")
-        self.inputs.new('SourceIOTextureChannelSocket', "channel")
-        self.outputs.new('SourceIOTextureSocket', "texture")
-        self.outputs.new('SourceIOTextureChannelSocket', "channel")
-        self._sync_io_visibility()
+        self._add_kind_sockets()
 
     def _convert(self, values):
         if self.direction == 'SRGB2LIN':
@@ -832,25 +809,15 @@ class SourceIOColorSpaceNode(SourceIOTextureTreeNode):
         return linear_to_srgb(values, 1)
 
     def process(self, inputs: dict) -> dict | None:
-        kind = self._resolve_kind()
-        if kind == 'TEXTURE':
-            tex = inputs.get("texture")
-            if not _is_texture(tex):
-                return None
-            img = ensure_f32(tex.copy())
-            img[..., :3] = self._convert(img[..., :3])
-            if self.clamp_result:
-                img = _clamp01(img)
-            return {"texture": img}
-        if kind == 'CHANNEL':
-            ch = inputs.get("channel")
-            if not _is_channel(ch):
-                return None
-            v = self._convert(ensure_f32(ch.copy()))
-            if self.clamp_result:
-                v = _clamp01(v)
-            return {"channel": v}
-        return None
+        return _map_kind(inputs.get("Input"), self._texture, self._channel)
+
+    def _texture(self, img):
+        img[..., :3] = self._convert(img[..., :3])
+        return _clamp01(img) if self.clamp_result else img
+
+    def _channel(self, values):
+        values = self._convert(values)
+        return _clamp01(values) if self.clamp_result else values
 
 
 def _dimension(value, label):
@@ -872,7 +839,7 @@ def _check_output_size(src, width, height):
                          f"{_MAX_RESIZE_BYTES >> 30} GiB limit")
 
 
-class SourceIOTextureResizeNode(SourceIOTextureTreeNode):
+class SourceIOTextureResizeNode(_AutoKindNode, SourceIOTextureTreeNode):
     """Resample a texture or channel to exact pixel dimensions."""
     bl_idname = "SourceIOTextureResizeNode"
     bl_label = "Resize (Texture/Channel)"
@@ -885,42 +852,30 @@ class SourceIOTextureResizeNode(SourceIOTextureTreeNode):
         default='BILINEAR'
     )
 
-    _sync_io_visibility = SourceIOColorSpaceNode._sync_io_visibility
     # Generated textures render at the requested size instead of being resampled
     accepts_procedural = True
-    _resolve_kind = SourceIOColorSpaceNode._resolve_kind
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "filter", text="")
 
     def init(self, context):
-        self.inputs.new('SourceIOTextureSocket', "texture")
-        self.inputs.new('SourceIOTextureChannelSocket', "channel")
+        self._add_kind_sockets()
         for name in ("Width", "Height"):
             self.inputs.new('NodeSocketInt', name).default_value = 1024
-        self.outputs.new('SourceIOTextureSocket', "texture")
-        self.outputs.new('SourceIOTextureChannelSocket', "channel")
-        self._sync_io_visibility()
 
     def process(self, inputs: dict) -> dict | None:
-        if self.inputs["texture"].is_linked and self.inputs["channel"].is_linked:
-            raise ValueError("connect either texture or channel, not both")
-        kind = self._resolve_kind()
-        if kind is None:
-            return None
-        key = kind.lower()
-        src = inputs.get(key)
+        src = inputs.get("Input")
         width = _dimension(inputs.get("Width"), "Width")
         height = _dimension(inputs.get("Height"), "Height")
         if isinstance(src, ProceduralTexture):
             # A generated texture renders at the exact size, without resampling
-            return {key: src.bake((width, height))}
-        if not (_is_texture(src) if kind == 'TEXTURE' else _is_channel(src)):
+            return {"Result": src.bake((width, height))}
+        if not (_is_texture(src) or _is_channel(src)):
             return None
         if src.shape[:2] == (height, width):
-            return {key: ensure_f32(src)}
+            return {"Result": ensure_f32(src)}
         _check_output_size(src, width, height)
-        return {key: _resize(src, width, height, self.filter == 'NEAREST')}
+        return {"Result": _resize(src, width, height, self.filter == 'NEAREST')}
 
 
 class SourceIOTextureTileNode(SourceIOTextureTreeNode):
@@ -1078,29 +1033,34 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
         if not _is_texture(normal):
             return None
         shape = normal.shape[:2]
-        roughness, metalness, rim = (
-            _clamp01(_channel_like(self, inputs.get(label), normal, label))
-            for label in ("Roughness", "Metalness", "Rim mask"))
-        gloss = 1.0 - roughness
-        exponent = phong_exponent(roughness, self.exponent_mode,
-                                  self.max_exponent)
-        exponent_channel = (np.maximum(exponent * self.exponent_scale, 1.0)
-                            - 1.0) / 149.0
+        channels = [_channel_like(self, inputs.get(label), normal, label)
+                    for label in ("Roughness", "Metalness", "Rim mask")]
         phong = np.zeros((*shape, 4), np.float32)
-        phong[..., 0] = exponent_channel
-        phong[..., 1] = metalness
-        phong[..., 3] = rim
-        specular = (self.dielectric_mask
-                    + (1.0 - self.dielectric_mask) * metalness)
-        mask = specular * (gloss / self.mask_gloss_reference) ** self.mask_gloss_power
-        if self.energy_peak > 0.0:
-            mask = mask * (exponent + 2.0) / self.energy_peak
-        mask = _clamp01(mask).astype(np.float32)
         bump = np.empty((*shape, 4), np.float32)
-        bump[..., :3] = ensure_f32(normal[..., :3])
-        bump[..., 3] = mask
-        return {"Phong exponent": phong, "Normal": bump,
-                "Specular mask": mask}
+        specular_mask = np.empty(shape, np.float32)
+        # Node settings read here: the row workers must not touch Blender data
+        mode, max_exponent, scale = self.exponent_mode, self.max_exponent, self.exponent_scale
+        dielectric, reference, power = self.dielectric_mask, self.mask_gloss_reference, self.mask_gloss_power
+        peak = self.energy_peak
+
+        def work(rows):
+            roughness, metalness, rim = (_clamp01(channel[rows]) for channel in channels)
+            gloss = 1.0 - roughness
+            exponent = phong_exponent(roughness, mode, max_exponent)
+            phong[rows, :, 0] = (np.maximum(exponent * scale, 1.0) - 1.0) / 149.0
+            phong[rows, :, 1] = metalness
+            phong[rows, :, 3] = rim
+            specular = dielectric + (1.0 - dielectric) * metalness
+            mask = specular * (gloss / reference) ** power
+            if peak > 0.0:
+                mask = mask * (exponent + 2.0) / peak
+            mask = _clamp01(mask).astype(np.float32)
+            bump[rows, :, :3] = normal[rows, :, :3]
+            bump[rows, :, 3] = mask
+            specular_mask[rows] = mask
+
+        _by_rows(shape[0], shape[1] * 4, work)
+        return {"Phong exponent": phong, "Normal": bump, "Specular mask": specular_mask}
 
 
 class SourceIOSolidColorNode(SourceIOTextureTreeNode):

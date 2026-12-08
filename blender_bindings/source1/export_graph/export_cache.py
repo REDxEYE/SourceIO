@@ -5,7 +5,7 @@ produced it plus the size and modification time it had when written. An item
 is re-exported when its fingerprint changes, or when the output file is
 missing or was modified outside the exporter. Fingerprints cover:
 
-* exporter code (the model_export and export_nodes sources), so add-on
+* exporter code (the export_graph, model_export and export_nodes sources), so add-on
   updates invalidate everything;
 * textures: the VTF Output node and every node upstream of it (types,
   properties, socket defaults and links) plus cheap source markers:
@@ -20,20 +20,23 @@ shrinkwrap targets and the like) and vertex-animation clips, which are always
 exported. Disable "Use export cache" on the model output to force a full
 export.
 """
-
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import os
-from functools import lru_cache
 from pathlib import Path
 
 import bpy
 import numpy as np
 
+
 CACHE_VERSION = 1
+
+
 CACHE_SUFFIX = '.sourceio-cache.json'
+
 
 # Node RNA properties that do not affect the exported result (the last two are
 # diagnostics written while exporting).
@@ -70,7 +73,7 @@ def code_fingerprint() -> str:
     """Hash of the exporter sources; computed once per Blender session."""
     here = Path(__file__).resolve().parent
     library = here.parents[2] / 'library'
-    roots = (here, here.parent.parent / 'source1' / 'model_export',
+    roots = (here, here.parent / 'model_export', here.parents[1] / 'ui' / 'export_nodes',
              library / 'models' / 'smd')
     hasher = _Hasher().feed(CACHE_VERSION)
     for root in roots:
@@ -113,9 +116,18 @@ def _image_marker(image: bpy.types.Image):
     return settings + ('pixels', digest.hexdigest())
 
 
+def ramp_marker(texture: bpy.types.Texture):
+    """A Color Ramp node's ramp: its stops make the texture, not its name."""
+    ramp = texture.color_ramp
+    return ('ramp', texture.name_full, ramp.color_mode, ramp.interpolation, ramp.hue_interpolation,
+            tuple((element.position, tuple(element.color)) for element in ramp.elements))
+
+
 def _value(value):
     if isinstance(value, bpy.types.Image):
         return _image_marker(value)
+    if isinstance(value, bpy.types.Texture) and getattr(value, 'color_ramp', None) is not None:
+        return ramp_marker(value)
     if isinstance(value, bpy.types.Text):
         return ('text', value.name_full, value.as_string())
     if isinstance(value, bpy.types.ID):

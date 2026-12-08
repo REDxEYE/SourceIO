@@ -5,7 +5,7 @@ import unittest
 import bpy
 
 from SourceIO.blender_bindings.ui.export_nodes import register_nodes, unregister_nodes
-from SourceIO.blender_bindings.ui.export_nodes.flex_graph import repair_flex_groups
+from SourceIO.blender_bindings.source1.export_graph.flex_sync import repair_flex_groups
 
 
 class FlexLifecycleTests(unittest.TestCase):
@@ -99,7 +99,7 @@ class FlexLifecycleTests(unittest.TestCase):
     def test_refreshing_a_node_still_rebuilds_on_its_own_host(self):
         collector = self.collector()
         collector.use_drivers = True
-        from SourceIO.blender_bindings.ui.export_nodes.flex_drivers import apply_node_drivers
+        from SourceIO.blender_bindings.source1.export_graph.flex_drivers import apply_node_drivers
         apply_node_drivers(collector)
         self.assertEqual(collector.driver_error, '')
         self.assertTrue(collector.use_drivers)

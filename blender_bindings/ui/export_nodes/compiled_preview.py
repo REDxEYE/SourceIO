@@ -12,13 +12,15 @@ from pathlib import Path
 
 import bpy
 import gpu
-from mathutils import Matrix
 import numpy as np
-from gpu_extras.batch import batch_for_shader
 from bpy.app.handlers import persistent
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix
 
 from ...source1.model_export.compiler import builtin_studiomdl
 from ...source1.model_export.geometry_rig import resolve_geometry_rig
+from ...source1.model_export.procedural_bones import jiggle_rule_values
+from .nodes.base_node import tag_redraw
 
 
 def compiled_pose(bind, parents, rest, pose):
@@ -70,22 +72,32 @@ def _scaled(matrix, scale):
     return result
 
 
-def _viewer(plan):
-    """An HLMV offscreen viewer showing the plan's compiled model."""
-    # SFM's own shaders next to the mod folder of an SFM game root (game/<mod> -> game/platform)
+def _shader_dir(plan) -> Path:
+    """SFM's own shaders next to the mod folder of an SFM game root (game/<mod> -> game/platform)."""
     shaders = Path(plan.game_root).parent / 'platform' / 'shaders' / 'fxc'
+    if not (shaders / 'vertexlit_and_unlit_generic_vs30.vcs').is_file():
+        raise RuntimeError(f'The preview renders with SFM\'s shaders, which it needs in {shaders}')
+    return shaders
+
+
+def _viewer(plan, session, gpu_drawn):
+    """The renderer of the plan's compiled model: HLMV offscreen, or (experimental) Blender's GPU."""
     studiomdl = builtin_studiomdl()
+    shaders = _shader_dir(plan)
+    if gpu_drawn:
+        if not hasattr(studiomdl, 'load_material_shader'):
+            raise RuntimeError("This SourceIO build's studiomdl has no Blender GPU material shaders")
+        from .gpu_preview import GpuViewer
+        return GpuViewer(session, plan.game_root, shaders)
     if not hasattr(studiomdl, 'OffscreenViewer'):
         raise RuntimeError("This SourceIO build's studiomdl has no HLMV renderer")
-    if not (shaders / 'vertexlit_and_unlit_generic_vs30.vcs').is_file():
-        raise RuntimeError(f'The preview renders with HLMV, which needs the SFM shaders in {shaders}')
     viewer = studiomdl.OffscreenViewer(shader_dir=str(shaders))
     viewer.load_model(str(plan.model_file))
     return viewer
 
 
 class _Preview:
-    def __init__(self, tree: str, node: str, plan, session):
+    def __init__(self, tree: str, node: str, plan, session, gpu_drawn=False):
         self.tree, self.node = tree, node
         self.session = session
         self.scale = plan.model.scale
@@ -103,10 +115,13 @@ class _Preview:
         self.bind = np.zeros((len(self.parents), 4, 4))
         self.bind[:, :3, :] = session.bind_pose
         self.bind[:, 3, 3] = 1
-        self.viewer = _viewer(plan)
+        self.gpu_drawn = gpu_drawn
+        self.viewer = _viewer(plan, session, gpu_drawn)
         self.frames = {}
         self.revision = 0
-        self.graph_vmts = {}  # material index -> VMT text from the export graph sent to HLMV
+        self.graph_vmts = {}  # material index -> (VMT text, VMT node signature) from the export graph sent to HLMV
+        self.textures = {}  # texture name -> ((signature, srgb), Texture) made in memory (live_textures)
+        self.baseline = {}  # texture name -> signature the compiled VTF matches (live_textures.texture_baseline)
         self.graph_jiggles = {}  # bone index -> jiggle fields from the export graph sent to HLMV
         self.state = None
         self.jiggle = False
@@ -185,13 +200,28 @@ def _draw():
         return
     try:
         for preview in _previews.values():
-            _draw_hlmv(preview, region)
+            if preview.gpu_drawn:
+                _draw_gpu(preview, region)
+            else:
+                _draw_hlmv(preview, region)
             _draw_bones(preview)
     finally:
         gpu.state.blend_set('NONE')
         gpu.state.face_culling_set('NONE')
         gpu.state.depth_mask_set(False)
         gpu.state.depth_test_set('NONE')
+
+
+def _bone_hidden(pose_bone):
+    bone = pose_bone.bone
+    return pose_bone.hide or bone.hide or bool(
+        bone.collections and not any(item.is_visible for item in bone.collections))
+
+
+def _bone_color(pose_bone, active, theme):
+    if pose_bone.bone == active:
+        return tuple(theme.bone_pose_active)
+    return tuple(theme.bone_pose) if pose_bone.select else (0.8, 0.8, 0.8)
 
 
 def _draw_bones(preview):
@@ -206,12 +236,10 @@ def _draw_bones(preview):
     groups = {}
     active = rig.data.bones.active
     for pose_bone in rig.pose.bones:
-        bone = pose_bone.bone
-        if pose_bone.hide or bone.hide or (bone.collections and not any(item.is_visible for item in bone.collections)):
+        if _bone_hidden(pose_bone):
             continue
-        color = (tuple(theme.bone_pose_active) if bone == active else tuple(theme.bone_pose) if pose_bone.select
-                 else (0.8, 0.8, 0.8))
-        groups.setdefault(color, []).extend((rig.matrix_world @ pose_bone.head, rig.matrix_world @ pose_bone.tail))
+        groups.setdefault(_bone_color(pose_bone, active, theme), []).extend(
+            (rig.matrix_world @ pose_bone.head, rig.matrix_world @ pose_bone.tail))
     shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
     gpu.state.depth_test_set('NONE')
     gpu.state.depth_mask_set(False)
@@ -248,7 +276,8 @@ def hlmv_lights(matrix, scale):
         if obj.data.type == 'SUN':
             # Blender's diffuse radiance of an E W/m² sun is E / pi per albedo; Source's has no 1 / pi
             color = np.array(obj.data.color) * obj.data.energy / np.pi
-            light = ('directional', tuple(inverse[:3, :3] @ -np.array(obj.matrix_world.col[2][:3])), tuple(color), 0.0)
+            direction = inverse[:3, :3] @ -np.array(obj.matrix_world.col[2][:3])  # model scale stretches it
+            light = ('directional', tuple(direction / np.linalg.norm(direction)), tuple(color), 0.0)
             brightness = color.sum()
         else:
             # Blender's diffuse lighting of a P watt point light is P / (4 pi^2 d^2) per albedo, d in Blender units;
@@ -329,96 +358,66 @@ def _draw_hlmv(preview, region_3d):
     batch.draw(shader)
 
 
-# HLMV material editor: the 3D view sidebar edits the VMT parameters of the first preview's materials live
-_syncing = False
-_material_state = {}
-_material_error = ''
-_material_items = []
+def _draw_gpu(preview, region_3d):
+    """Draw the compiled model with Blender's GPU and SFM's shaders, depth-tested against the scene."""
+    lights, ambient = hlmv_lights(preview.matrix, preview.scale)
+    preview.viewer.draw(region_3d, preview.matrix, lights, ambient)
 
 
-def _hlmv_preview():
+def hlmv_preview():
+    """The first preview, which the sidebar edits."""
     return next(iter(_previews.values()), None)
 
 
-def _material_enum(self, context):
-    global _material_items
-    preview = _hlmv_preview()
-    # Blender needs the item strings kept alive
-    _material_items = ([(str(index), state['name'], state['vmt'] or '')
-                        for index, state in enumerate(preview.viewer.materials())] if preview else [])
-    return _material_items or [('-1', 'No HLMV preview', '')]
-
-
-def _show_state(wm, state):
-    """Mirror a material slot into the sidebar's parameter rows: its bound Material's top level parameters."""
-    global _syncing
-    _material_state.clear()
-    _material_state.update(state)
-    _syncing = True
-    try:
-        wm.sourceio_hlmv_params.clear()
-        for key, value in sorted(state['material'].items()):
-            if isinstance(value, dict):
-                continue  # nested blocks (Proxies, >=DX90) round-trip but aren't edited here
-            item = wm.sourceio_hlmv_params.add()
-            item.key = key
-            item.value = value.name if hasattr(value, 'kind') else _vmt_value(value)
-    finally:
-        _syncing = False
-
-
-def _vmt_value(value) -> str:
-    if isinstance(value, (list, tuple)):
-        return '[' + ' '.join(f'{item:g}' for item in value) + ']'
-    return str(value)
-
-
-def _material_index(wm):
-    try:
-        return int(wm.sourceio_hlmv_material)
-    except (TypeError, ValueError):
-        return -1
-
-
-def _sync_material(wm):
-    preview = _hlmv_preview()
-    index = _material_index(wm)
-    if preview is None or index < 0:
-        _material_state.clear()
-        return
-    materials = preview.viewer.materials()
-    if index >= len(materials):
-        wm.sourceio_hlmv_material = '0'
-        return
-    _show_state(wm, materials[index])
+def hlmv_output():
+    """The output node of the first preview."""
+    return preview_output(next(iter(_previews)))
 
 
 def _jiggle_fields(recipe) -> dict:
     """HLMV's JiggleParams fields (camelCase, angles in radians) studiomdl would compile a jiggle recipe to."""
-    from ...source1.model_export.procedural_bones import jiggle_rule_values
     return {re.sub(r'_(\w)', lambda match: match.group(1).upper(), key): float(value) if key != 'flags' else value
             for key, value in jiggle_rule_values(recipe).items()}
 
 
-def sync_graph(preview, output) -> bool:
-    """Give the HLMV preview the export graph's VMT texts (matched by VMT filename) and jiggle bone settings
-    (matched by bone) without recompiling; True when something changed. Graph errors go to the output node."""
-    from .build_graph import GraphBuildError, graph_jiggles, graph_vmts
-    error = ''
-    try:
-        texts, jiggles = graph_vmts(output), graph_jiggles(output)
-    except GraphBuildError as exc:
-        texts, jiggles, error = {}, (), f'Graph sync: {exc}'
-    changed = False
+def _sync_materials(preview, vmts):
+    """Update the HLMV materials (matched by VMT filename) whose graph VMT changed, with the textures the compiled
+    files don't match made in memory. Returns whether one changed and the first error."""
+    from SourceIO.blender_bindings.source1.export_graph.live_textures import live_textures, material_changes, node_signature
+    from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, link_index
+    from . import compiled_preview_ui
+    error, changed, links = '', False, None
     for index, state in enumerate(preview.viewer.materials()):
-        text = texts.get(state['name'].replace('\\', '/').rsplit('/', 1)[-1].casefold())
-        if text is not None and text != preview.graph_vmts.get(index):
-            preview.viewer.set_material(index, builtin_studiomdl().Material.from_vmt(
-                text, name=state['name'], path=state['vmt'] or None))
-            preview.graph_vmts[index] = text
-            changed = True
+        stem = state['name'].replace('\\', '/').rsplit('/', 1)[-1].casefold()
+        if stem not in vmts:
+            continue
+        node, text = vmts[stem]
+        links = links if links is not None else link_index(node.id_data)
+        sent = (text, node_signature(node, links))  # the node's signature covers its textures' nodes
+        if sent == preview.graph_vmts.get(index):
+            continue
+        studiomdl = builtin_studiomdl()
+        material = preview.viewer.material(index)
+        try:
+            wanted = studiomdl.Material.from_vmt(text, name=state['name'], path=state['vmt'] or None)
+            material.update(material_changes(
+                material, wanted, live_textures(node, wanted, studiomdl, preview.textures, preview.baseline)))
+        except (GraphBuildError, ValueError, TypeError, RuntimeError) as exc:
+            error = error or f'Graph sync: material {stem}: {exc}'
+            continue
+        preview.graph_vmts[index] = sent
+        changed = True
     if changed:
-        _sync_material(bpy.context.window_manager)
+        compiled_preview_ui.sync_material(bpy.context.window_manager)
+    return changed, error
+
+
+def _sync_jiggles(preview, jiggles):
+    """Send the graph's jiggle bone rules (matched by bone) that differ to HLMV. Returns whether one changed and the
+    first error."""
+    from . import compiled_preview_ui
+    wm = bpy.context.window_manager
+    error, changed = '', False
     compiled = preview.viewer.jiggles()
     for recipe in jiggles:
         bone = preview.blender_bones.index(recipe.bone) if recipe.bone in preview.blender_bones else -1
@@ -432,8 +431,27 @@ def sync_graph(preview, output) -> bool:
             continue
         preview.graph_jiggles[bone] = fields
         changed = True
-        if bone == _jiggle_bone(bpy.context.window_manager):
-            _sync_jiggle(bpy.context.window_manager)
+        if bone == compiled_preview_ui.jiggle_bone(wm):
+            compiled_preview_ui.sync_jiggle(wm)
+    return changed, error
+
+
+def sync_graph(preview, output) -> bool:
+    """Bring the HLMV preview's materials (matched by VMT filename) in step with the export graph's VMTs, changing
+    only the parameters that differ, with the textures the compiled files don't match made in memory; and its
+    jiggle bones (matched by bone). No recompile; True when something changed. Graph errors go to the output
+    node."""
+    from SourceIO.blender_bindings.source1.export_graph.plan import graph_jiggles, graph_vmt_nodes
+    from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError
+    error = ''
+    try:
+        vmts, jiggles = graph_vmt_nodes(output), graph_jiggles(output)
+    except GraphBuildError as exc:
+        vmts, jiggles, error = {}, (), f'Graph sync: {exc}'
+    materials_changed, material_error = _sync_materials(preview, vmts)
+    jiggles_changed, jiggle_error = _sync_jiggles(preview, jiggles)
+    error = error or material_error or jiggle_error
+    changed = materials_changed or jiggles_changed
     # Writing the node tags its tree, which runs this handler again: write only changes
     if error != output.compiled_preview_error and (error or output.compiled_preview_error.startswith('Graph sync')):
         output.compiled_preview_error = error
@@ -450,140 +468,12 @@ def poll_graph():
     their property edits send no update)."""
     changed = False
     for key, preview in list(_previews.items()):
-        output = _output(key)
+        output = preview_output(key)
         if output is not None:
             changed |= sync_graph(preview, output)
     if changed:
-        _redraw()
-    return _GRAPH_POLL if _hlmv_preview() is not None else None
-
-
-def edit_material(wm, params):
-    """Change parameters of the selected HLMV material in place (None removes one); the next frame shows them."""
-    global _material_error
-    preview = _hlmv_preview()
-    index = _material_index(wm)
-    if preview is None or index < 0:
-        return
-    try:
-        preview.viewer.material(index).update(params)
-        _material_error = ''
-    except (ValueError, TypeError) as exc:
-        _material_error = str(exc)
-    _sync_material(wm)
-    preview.revision += 1
-    _redraw()
-
-
-def reset_material(wm):
-    """Give the selected material back its VMT file; the export graph's version returns on the next sync."""
-    preview = _hlmv_preview()
-    index = _material_index(wm)
-    if preview is None or index < 0:
-        return
-    preview.viewer.set_material(index, None)
-    preview.graph_vmts.pop(index, None)
-    _sync_material(wm)
-    preview.revision += 1
-    _redraw()
-
-
-def _param_changed(item, context):
-    if not _syncing:
-        edit_material(context.window_manager, {item.key: item.value})
-
-
-class SourceIOHLMVParam(bpy.types.PropertyGroup):
-    key: bpy.props.StringProperty()
-    value: bpy.props.StringProperty(update=_param_changed)
-
-
-class SOURCEIO_OT_hlmv_material_edit(bpy.types.Operator):
-    """Add, remove or reset VMT parameters of the selected HLMV material"""
-    bl_idname = 'sourceio.hlmv_material_edit'
-    bl_label = 'Edit HLMV material'
-    bl_options = {'INTERNAL'}
-    action: bpy.props.EnumProperty(items=(('ADD', 'Add', ''), ('REMOVE', 'Remove', ''), ('RESET', 'Reset', '')))
-    key: bpy.props.StringProperty()
-
-    def execute(self, context):
-        wm = context.window_manager
-        if self.action == 'ADD':
-            key = wm.sourceio_hlmv_new_key.strip()
-            if not key:
-                self.report({'WARNING'}, 'Enter a parameter name')
-                return {'CANCELLED'}
-            edit_material(wm, {key: wm.sourceio_hlmv_new_value})
-        elif self.action == 'REMOVE':
-            edit_material(wm, {self.key: None})
-        else:
-            reset_material(wm)
-        return {'FINISHED'}
-
-
-class SOURCEIO_OT_hlmv_material_save(bpy.types.Operator):
-    """Write the selected HLMV material into its VMT file"""
-    bl_idname = 'sourceio.hlmv_material_save'
-    bl_label = 'Save VMT'
-    bl_options = {'INTERNAL'}
-
-    def invoke(self, context, event):
-        return context.window_manager.invoke_confirm(self, event, message=f'Overwrite {_material_state.get("vmt")}?')
-
-    def execute(self, context):
-        preview = _hlmv_preview()
-        index = _material_index(context.window_manager)
-        if preview is None or index < 0:
-            return {'CANCELLED'}
-        material = preview.viewer.material(index)
-        if material.path is None:
-            self.report({'ERROR'}, f'{material.name} has no VMT file')
-            return {'CANCELLED'}
-        try:
-            material.save()
-        except (OSError, RuntimeError, ValueError) as exc:
-            self.report({'ERROR'}, str(exc))
-            return {'CANCELLED'}
-        self.report({'INFO'}, f'Saved {material.path}')
-        return {'FINISHED'}
-
-
-class SOURCEIO_PT_hlmv_materials(bpy.types.Panel):
-    bl_label = 'HLMV materials'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'SourceIO'
-
-    @classmethod
-    def poll(cls, context):
-        return _hlmv_preview() is not None
-
-    def draw(self, context):
-        wm = context.window_manager
-        layout = self.layout
-        layout.prop(wm, 'sourceio_hlmv_material', text='')
-        state = _material_state
-        if not state:
-            return
-        layout.label(text=f'{state.get("shader", "")}: {state.get("vmt", "")}')
-        for error in (_material_error, state.get('error')):
-            if error:
-                layout.label(text=error, icon='ERROR')
-        if state.get('ignored'):
-            layout.label(text='Ignored: ' + ', '.join(state['ignored']), icon='INFO')
-        for item in wm.sourceio_hlmv_params:
-            row = layout.row(align=True)
-            row.label(text=item.key)
-            row.prop(item, 'value', text='')
-            remove = row.operator(SOURCEIO_OT_hlmv_material_edit.bl_idname, text='', icon='X')
-            remove.action, remove.key = 'REMOVE', item.key
-        row = layout.row(align=True)
-        row.prop(wm, 'sourceio_hlmv_new_key', text='')
-        row.prop(wm, 'sourceio_hlmv_new_value', text='')
-        row.operator(SOURCEIO_OT_hlmv_material_edit.bl_idname, text='', icon='ADD').action = 'ADD'
-        row = layout.row(align=True)
-        row.operator(SOURCEIO_OT_hlmv_material_edit.bl_idname, text='Reset', icon='LOOP_BACK').action = 'RESET'
-        row.operator(SOURCEIO_OT_hlmv_material_save.bl_idname, icon='FILE_TICK')
+        redraw_views()
+    return _GRAPH_POLL if hlmv_preview() is not None else None
 
 
 # Jiggle bones: HLMV simulates them on top of the Blender pose, stepped in real time by one timer
@@ -600,13 +490,26 @@ def set_jiggle(preview, enabled: bool):
     preview.revision += 1
     if enabled and not bpy.app.timers.is_registered(step_jiggle):
         bpy.app.timers.register(step_jiggle, persistent=True)
-    _redraw()
+    redraw_views()
 
 
 def jiggle_toggled(output, context):
     preview = _previews.get((output.id_data.name, output.name))
     if preview is not None:
         set_jiggle(preview, output.compiled_preview_jiggle)
+
+
+def set_eye_look(preview, enabled: bool):
+    """Aim the preview's eyes at the view camera, or (off) as the model sets them."""
+    preview.viewer.set_eye_look(enabled)
+    preview.revision += 1
+    redraw_views()
+
+
+def eye_look_toggled(output, context):
+    preview = _previews.get((output.id_data.name, output.name))
+    if preview is not None:
+        set_eye_look(preview, output.compiled_preview_eye_look)
 
 
 def step_jiggle():
@@ -622,155 +525,16 @@ def step_jiggle():
         _jiggle_clock = None
         return None
     _jiggle_clock = now
-    _redraw()
+    redraw_views()
     return _JIGGLE_STEP
 
 
-# Editor of the loaded jiggle rules: JiggleParams fields, angles in radians, flags as a bitmask
-_JIGGLE_FLAGS = (('FLEXIBLE', 'Flexible', 1), ('RIGID', 'Rigid', 2), ('YAW', 'Yaw limit', 4),
-                 ('PITCH', 'Pitch limit', 8), ('ANGLE', 'Angle limit', 16), ('LENGTH', 'Length limit', 32),
-                 ('BASE', 'Base spring', 64))
-_jiggle_items = []
+def redraw_views():
+    tag_redraw('VIEW_3D')
 
 
-def _jiggle_enum(self, context):
-    global _jiggle_items
-    preview = _hlmv_preview()
-    _jiggle_items = ([(str(bone), preview.session.bone_names[bone], '') for bone in sorted(preview.viewer.jiggles())]
-                     if preview else [])
-    return _jiggle_items or [('-1', 'No jiggle bones', '')]
-
-
-_jiggle_error = ''
-
-
-def _jiggle_bone(wm) -> int:
-    try:
-        return int(wm.sourceio_hlmv_jiggle_bone)
-    except (TypeError, ValueError):
-        return -1
-
-
-def _sync_jiggle(wm):
-    """Mirror the selected jiggle bone's rule into the sidebar."""
-    global _syncing
-    preview = _hlmv_preview()
-    params = preview.viewer.jiggles().get(_jiggle_bone(wm)) if preview else None
-    _syncing = True
-    try:
-        wm.sourceio_hlmv_jiggle_params.clear()
-        if params is None:
-            return
-        wm.sourceio_hlmv_jiggle_flags = {name for name, _, bit in _JIGGLE_FLAGS if params['flags'] & bit}
-        for key, value in params.items():
-            if key != 'flags':
-                item = wm.sourceio_hlmv_jiggle_params.add()
-                item.key, item.value = key, value
-    finally:
-        _syncing = False
-
-
-def _edit_jiggle(wm, params):
-    """Patch fields of the selected jiggle bone's rule (None restores the loaded rule); a rejected edit puts the
-    previous values back in the sidebar and shows why."""
-    global _jiggle_error
-    preview = _hlmv_preview()
-    bone = _jiggle_bone(wm)
-    if _syncing or preview is None or bone < 0:
-        return
-    try:
-        preview.viewer.set_jiggle(bone, params)
-        _jiggle_error = ''
-    except (ValueError, IndexError, RuntimeError) as exc:
-        _jiggle_error = str(exc)
-        _sync_jiggle(wm)
-        return
-    if params is None:
-        _sync_jiggle(wm)
-    preview.revision += 1
-    _redraw()
-
-
-def _jiggle_flags_changed(wm):
-    """Send the flag toggles; Flexible and Rigid exclude each other, so the one just turned on wins."""
-    global _syncing
-    if _syncing:
-        return
-    flags = set(wm.sourceio_hlmv_jiggle_flags)
-    if {'FLEXIBLE', 'RIGID'} <= flags:
-        preview = _hlmv_preview()
-        previous = preview.viewer.jiggles()[_jiggle_bone(wm)]['flags'] if preview else 0
-        flags.discard('RIGID' if previous & 2 else 'FLEXIBLE')
-        _syncing = True
-        try:
-            wm.sourceio_hlmv_jiggle_flags = flags
-        finally:
-            _syncing = False
-    _edit_jiggle(wm, {'flags': sum(bit for name, _, bit in _JIGGLE_FLAGS if name in flags)})
-
-
-def _jiggle_value_changed(item, context):
-    _edit_jiggle(context.window_manager, {item.key: item.value})
-
-
-class SourceIOHLMVJiggleParam(bpy.types.PropertyGroup):
-    # Annotations are strings under postponed evaluation: a lambda here wouldn't see the module's names
-    key: bpy.props.StringProperty()
-    value: bpy.props.FloatProperty(update=_jiggle_value_changed)
-
-
-class SOURCEIO_OT_hlmv_jiggle_reset(bpy.types.Operator):
-    """Restore the selected jiggle bone's rule from the compiled model"""
-    bl_idname = 'sourceio.hlmv_jiggle_reset'
-    bl_label = 'Reset'
-    bl_options = {'INTERNAL'}
-
-    def execute(self, context):
-        _edit_jiggle(context.window_manager, None)
-        return {'FINISHED'}
-
-
-class SOURCEIO_PT_hlmv_jiggle(bpy.types.Panel):
-    bl_label = 'HLMV jiggle bones'
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = 'SourceIO'
-
-    @classmethod
-    def poll(cls, context):
-        return _hlmv_preview() is not None
-
-    def draw(self, context):
-        wm = context.window_manager
-        layout = self.layout
-        output = _output(next(iter(_previews)))
-        if output is not None:
-            layout.prop(output, 'compiled_preview_jiggle')
-        layout.prop(wm, 'sourceio_hlmv_jiggle_bone', text='')
-        if not wm.sourceio_hlmv_jiggle_params:
-            return
-        layout.prop(wm, 'sourceio_hlmv_jiggle_flags')
-        if _jiggle_error:
-            layout.label(text=_jiggle_error, icon='ERROR')
-        for item in wm.sourceio_hlmv_jiggle_params:
-            layout.prop(item, 'value', text=item.key)
-        layout.operator(SOURCEIO_OT_hlmv_jiggle_reset.bl_idname, icon='LOOP_BACK')
-        layout.label(text='Edits last until the model reloads', icon='INFO')
-
-
-_CLASSES = (SourceIOHLMVParam, SOURCEIO_OT_hlmv_material_edit, SOURCEIO_OT_hlmv_material_save,
-            SOURCEIO_PT_hlmv_materials, SourceIOHLMVJiggleParam, SOURCEIO_OT_hlmv_jiggle_reset,
-            SOURCEIO_PT_hlmv_jiggle)
-
-
-def _redraw():
-    for window in getattr(bpy.context.window_manager, 'windows', ()):
-        for area in window.screen.areas:
-            if area.type == 'VIEW_3D':
-                area.tag_redraw()
-
-
-def _output(key):
+def preview_output(key):
+    """The output node of a preview key, while its preview is on."""
     tree = bpy.data.node_groups.get(key[0])
     node = tree.nodes.get(key[1]) if tree is not None else None
     return node if getattr(node, 'show_compiled_preview', False) else None
@@ -806,34 +570,51 @@ def _drop(key):
         if obj is not None and obj.get(_HIDDEN) is not None and not any(
                 name in other.meshes for other in _previews.values()):
             _show_source(obj)
+    if preview.gpu_drawn:
+        preview.viewer.free()
+    if preview.gpu_drawn and not any(other.gpu_drawn for other in _previews.values()):
+        from .gpu_preview import release
+        release()  # GPU objects left to interpreter exit outlive Blender's GPU context
+
+
+def _load_preview(plan, key, gpu_drawn=False):
+    """The loaded and posed preview of the plan's compiled model."""
+    studiomdl = builtin_studiomdl()
+    if not hasattr(studiomdl, 'CompiledPreview'):
+        raise RuntimeError("This SourceIO build's studiomdl has no compiled preview")
+    if not plan.model_file.is_file():
+        raise RuntimeError(f'Compile the model first: {plan.model_file} does not exist')
+    preview = _Preview(*key, plan, studiomdl.CompiledPreview(str(plan.model_file)), gpu_drawn)
+    preview.update(bpy.context.evaluated_depsgraph_get())
+    return preview
 
 
 def show_compiled_preview(output, plan) -> None:
-    """(Re)load the compiled model of plan for the output node; errors go to the node."""
+    """(Re)load the compiled model of plan for the output node with its chosen renderer; errors go to the node."""
+    from SourceIO.blender_bindings.source1.export_graph.live_textures import texture_baseline
+    from . import compiled_preview_ui
     key = (output.id_data.name, output.name)
     _drop(key)
     try:
-        studiomdl = builtin_studiomdl()
-        if not hasattr(studiomdl, 'CompiledPreview'):
-            raise RuntimeError("This SourceIO build's studiomdl has no compiled preview")
-        if not plan.model_file.is_file():
-            raise RuntimeError(f'Compile the model first: {plan.model_file} does not exist')
-        preview = _Preview(*key, plan, studiomdl.CompiledPreview(str(plan.model_file)))
-        preview.update(bpy.context.evaluated_depsgraph_get())
+        preview = _load_preview(plan, key, output.compiled_preview_mode == 'GPU')
     except Exception as exc:
         output.compiled_preview_error = str(exc)
         _set_draw_handler()
-        _redraw()
+        redraw_views()
         return
     output.compiled_preview_error = ''
     _previews[key] = preview
+    preview.baseline = texture_baseline(output)
     sync_graph(preview, output)
-    _sync_material(bpy.context.window_manager)
+    wm = bpy.context.window_manager
+    compiled_preview_ui.sync_material(wm)
     if not bpy.app.timers.is_registered(poll_graph):
         bpy.app.timers.register(poll_graph, first_interval=_GRAPH_POLL, persistent=True)
     if output.compiled_preview_jiggle:
         set_jiggle(preview, True)
-    _sync_jiggle(bpy.context.window_manager)
+    if output.compiled_preview_eye_look:
+        set_eye_look(preview, True)
+    compiled_preview_ui.sync_jiggle(wm)
     # The compiled mesh sits exactly where the Blender meshes are: drawing both z-fights
     for name in preview.meshes:
         obj = bpy.data.objects.get(name)
@@ -841,27 +622,33 @@ def show_compiled_preview(output, plan) -> None:
             obj[_HIDDEN] = True
             obj.hide_set(True)
     _set_draw_handler()
-    _redraw()
+    redraw_views()
 
 
 def hide_compiled_preview(output) -> None:
     _drop((output.id_data.name, output.name))
     output.compiled_preview_error = ''
     _set_draw_handler()
-    _redraw()
+    redraw_views()
 
 
 def preview_toggled(output, context) -> None:
     if not output.show_compiled_preview:
         hide_compiled_preview(output)
         return
-    from .build_graph import GraphBuildError, plan_model
+    from SourceIO.blender_bindings.source1.export_graph.plan import plan_model
+    from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError
     try:
         plan = plan_model(output, encode_textures=False)
     except (GraphBuildError, OSError, RuntimeError, ValueError) as exc:
         output.compiled_preview_error = str(exc)
         return
     show_compiled_preview(output, plan)
+
+
+def _light_changed(update):
+    return (isinstance(update.id, (bpy.types.Light, bpy.types.World))
+            or (isinstance(update.id, bpy.types.Object) and update.id.type == 'LIGHT'))
 
 
 @persistent
@@ -871,7 +658,7 @@ def _update(scene, depsgraph=None):
     depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
     changed = False
     for key, preview in list(_previews.items()):
-        output = _output(key)
+        output = preview_output(key)
         if output is None:
             _drop(key)
             changed = True
@@ -883,12 +670,10 @@ def _update(scene, depsgraph=None):
             output.compiled_preview_error = str(exc)
             changed = True
     # Lighting the SFM shader reads from the scene: the view must redraw though no pose changed
-    changed |= any(isinstance(update.id, (bpy.types.Light, bpy.types.World))
-                   or (isinstance(update.id, bpy.types.Object) and update.id.type == 'LIGHT')
-                   for update in depsgraph.updates)
+    changed |= any(_light_changed(update) for update in depsgraph.updates)
     if changed:
         _set_draw_handler()
-        _redraw()
+        redraw_views()
 
 
 @persistent
@@ -911,20 +696,6 @@ _HANDLERS = ((bpy.app.handlers.depsgraph_update_post, _update), (bpy.app.handler
 
 
 def register_compiled_preview():
-    for cls in _CLASSES:
-        bpy.utils.register_class(cls)
-    wm = bpy.types.WindowManager
-    wm.sourceio_hlmv_material = bpy.props.EnumProperty(
-        name='Material', items=_material_enum, update=lambda self, context: _sync_material(self))
-    wm.sourceio_hlmv_params = bpy.props.CollectionProperty(type=SourceIOHLMVParam)
-    wm.sourceio_hlmv_new_key = bpy.props.StringProperty(name='Parameter', description='New VMT parameter, e.g. $phong')
-    wm.sourceio_hlmv_new_value = bpy.props.StringProperty(name='Value')
-    wm.sourceio_hlmv_jiggle_bone = bpy.props.EnumProperty(
-        name='Jiggle bone', items=_jiggle_enum, update=lambda self, context: _sync_jiggle(self))
-    wm.sourceio_hlmv_jiggle_params = bpy.props.CollectionProperty(type=SourceIOHLMVJiggleParam)
-    wm.sourceio_hlmv_jiggle_flags = bpy.props.EnumProperty(
-        name='Flags', items=[(name, label, '', bit) for name, label, bit in _JIGGLE_FLAGS], options={'ENUM_FLAG'},
-        update=lambda self, context: _jiggle_flags_changed(self))
     for handlers, function in _HANDLERS:
         if function not in handlers:
             handlers.append(function)
@@ -935,9 +706,3 @@ def unregister_compiled_preview():
         if function in handlers:
             handlers.remove(function)
     _clear()
-    wm = bpy.types.WindowManager
-    for name in ('sourceio_hlmv_material', 'sourceio_hlmv_params', 'sourceio_hlmv_new_key', 'sourceio_hlmv_new_value',
-                 'sourceio_hlmv_jiggle_bone', 'sourceio_hlmv_jiggle_params', 'sourceio_hlmv_jiggle_flags'):
-        delattr(wm, name)
-    for cls in reversed(_CLASSES):
-        bpy.utils.unregister_class(cls)

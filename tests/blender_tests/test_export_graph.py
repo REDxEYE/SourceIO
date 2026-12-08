@@ -1,5 +1,7 @@
 """Behavioral Source 1 export graph checks run inside Blender's Python."""
 
+import os
+import shutil
 import tempfile
 import unittest
 from math import radians
@@ -14,12 +16,15 @@ from mathutils import Euler, Matrix, Vector
 from SourceIO.blender_bindings.source1.model_export import procedural_bones
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import detect_biped
 from SourceIO.blender_bindings.ui.export_nodes import model_tree_nodes
-from SourceIO.blender_bindings.ui.export_nodes.nodes import (procedural_bone_nodes, prop_nodes, sfm_rig_nodes)
+from SourceIO.blender_bindings.source1.export_graph import procedural_graph, rig_graph
+from SourceIO.blender_bindings.source1.export_graph import scene_objects
 from SourceIO.blender_bindings.ui.export_nodes import register_nodes, unregister_nodes
 from SourceIO.blender_bindings.source1.model_export.bst_bridge import SourceToolsError
-from SourceIO.blender_bindings.ui.export_nodes.build_graph import (
-    GraphBuildError, GraphResolver, _GraphAction, compile_plan, export_materials, export_plan, model_cache, plan_model,
-    store_direct_issues, write_compile_log)
+from SourceIO.blender_bindings.source1.export_graph.compile import compile_plan, write_compile_log
+from SourceIO.blender_bindings.source1.export_graph.plan import model_cache, plan_model, store_direct_issues
+from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, GraphResolver, socket_kind
+from SourceIO.blender_bindings.source1.export_graph.write import export_materials, export_plan
+from SourceIO.blender_bindings.ui.export_nodes.export_ui import _GraphAction
 from SourceIO.blender_bindings.source1.model_export.compiler import CompilationError, direct_command
 from SourceIO.blender_bindings.source1.model_export import compiler as export_compiler
 from SourceIO.blender_bindings.source1.model_export.material_assets import texture_pixels
@@ -145,6 +150,73 @@ class ExportGraphTests(unittest.TestCase):
         geometry.obj.data.shape_keys.key_blocks['frown.R'].mute = True
         unmatched.left_shape = 'frown.L'
         self.assertEqual(unmatched.right_shape, '')
+
+    def test_loading_gives_old_vmt_nodes_the_texture_inputs_added_since(self):
+        from SourceIO.blender_bindings.source1.export_graph import flex_sync
+        vmt = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
+        expected = [socket.name for socket in vmt.inputs]
+        source = self.tree.nodes.new('SourceIOExternalVTFNode')
+        self.tree.links.new(source.outputs['VTF'], vmt.inputs['Normal texture'])
+        for label in ('Light warp texture', 'Phong warp texture', 'Phong exponent texture'):
+            vmt.inputs.remove(vmt.inputs[label])  # as saved by an older SourceIO
+        flex_sync.restore_graph_nodes()  # the load_post handler
+        self.assertEqual([socket.name for socket in vmt.inputs], expected)
+        self.assertEqual(vmt.inputs['Normal texture'].links[0].from_node, source)  # links kept
+
+    def test_live_textures_are_the_ones_the_compiled_files_dont_match(self):
+        from SourceIO.blender_bindings.source1.export_graph.export_cache import node_fingerprint
+        from SourceIO.blender_bindings.source1.export_graph.live_textures import (
+            live_textures, material_changes, texture_baseline)
+        root = Path(tempfile.mkdtemp(prefix='sio_live_textures_'))
+        self.addCleanup(shutil.rmtree, root)
+        image = bpy.data.images.new('live_base', width=2, height=2)
+        self.images.append(image)
+        image.filepath_raw, image.file_format = str(root / 'base.png'), 'PNG'
+        image.save()
+        vmt = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
+        source = self.tree.nodes.new('SourceIOImageSourceNode')
+        source.image = image
+        nodes = {}
+        for label, name in (('Base texture', 'base'), ('Normal texture', 'normal')):
+            vtf = nodes[name] = self.tree.nodes.new('SourceIOVTFOutputNode')
+            vtf.vtf_name, vtf.linear_space, vtf.is_normal = f'models/t/{name}.vtf', True, name == 'normal'
+            self.tree.links.new(source.outputs['Texture'], vtf.inputs['Texture'])
+            self.tree.links.new(vtf.outputs['VTF'], vmt.inputs[label])
+        ramp = self.tree.nodes.new('SourceIOColorRampNode')
+        warp = self.tree.nodes.new('SourceIOVTFOutputNode')
+        warp.vtf_name = 'models/t/warp.vtf'
+        self.tree.links.new(ramp.outputs['texture'], warp.inputs['Texture'])
+        self.tree.links.new(warp.outputs['VTF'], vmt.inputs['Light warp texture'])
+        (root / 'materials' / 'models' / 't').mkdir(parents=True)
+        for name in (*nodes, 'warp'):
+            (root / 'materials' / 'models' / 't' / f'{name}.vtf').write_bytes(b'')
+        os.utime(root / 'base.png', (0, 0))  # the image is older than both compiled files
+        self.output.game_root, self.output.content_root = str(root), str(root / 'content')
+        self.output.model_path, self.output.use_export_cache = 'models/t/live.mdl', True
+        # Made by nodes alone: no file time to compare, so the export cache's fingerprint decides
+        self.assertIsNone(texture_baseline(self.output)['models/t/warp'])  # nothing recorded yet
+        cache = model_cache(self.output)
+        cache.record(root / 'materials' / 'models' / 't' / 'warp.vtf', node_fingerprint(warp))
+        cache.save()
+        self.assertIsNotNone(texture_baseline(self.output)['models/t/warp'])  # as the compile wrote it
+        ramp.ramp.color_ramp.elements[0].color = (1.0, 0.0, 0.0, 1.0)
+        self.assertIsNone(texture_baseline(self.output)['models/t/warp'])  # the ramp changed since
+        ramp.ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+        made = lambda data, **flags: SimpleNamespace(**flags)
+        studiomdl = SimpleNamespace(Texture=SimpleNamespace(from_pixels=made, from_vtf_bytes=made))
+        material = {'$basetexture': 'models/t/base', '$bumpmap': 'models/t/normal'}
+        baseline = texture_baseline(self.output)
+        self.assertEqual(live_textures(vmt, material, studiomdl, {}, baseline), {})  # all from the files
+        nodes['normal'].mip_filter = 'BOX' if nodes['normal'].mip_filter != 'BOX' else 'CATROM'
+        made_live = live_textures(vmt, material, studiomdl, {}, baseline)
+        self.assertEqual(list(made_live), ['$bumpmap'])  # its nodes changed since the preview started
+        self.assertFalse(made_live['$bumpmap'].srgb)
+        os.utime(root / 'base.png')  # the image file saved after the compile
+        made_live = live_textures(vmt, material, studiomdl, {}, texture_baseline(self.output))
+        self.assertTrue(made_live['$basetexture'].srgb)  # HLMV decodes base textures from sRGB
+        changes = material_changes(SimpleNamespace(items=lambda: [('$a', '1'), ('$b', '2')]),
+                                   {'$a': '1', '$c': '3'}, {'$d': made_live['$basetexture']})
+        self.assertEqual(changes, {'$c': '3', '$d': made_live['$basetexture'], '$b': None})
 
     def test_vmt_path_autofills_on_connection_or_material_pick(self):
         material = bpy.data.materials.new('autofill')
@@ -792,8 +864,99 @@ class ExportGraphTests(unittest.TestCase):
         np.testing.assert_allclose(sorted(map(tuple, np.round(drawn, 4))), sorted(map(tuple, np.round(expected, 4))),
                                    atol=2e-3)
 
-    def test_hlmv_preview_follows_pose_scene_light_and_material_edits(self):
+    def test_gpu_preview_draws_the_compiled_model_with_graph_material_edits(self):
+        import gpu
+        from types import SimpleNamespace
         from SourceIO.blender_bindings.ui.export_nodes import compiled_preview
+        shaders = Path('/mnt/games/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/shaders/fxc')
+        try:
+            studiomdl = export_compiler.builtin_studiomdl()
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        if not hasattr(studiomdl, 'load_material_shader') or not shaders.is_dir():
+            self.skipTest('needs pylib.studiomdl.load_material_shader and SFM shaders')
+        if bpy.app.background:
+            try:
+                gpu.init()
+            except Exception as exc:
+                self.skipTest(f'no GPU: {exc}')
+        (self.root / 'platform' / 'shaders').mkdir(parents=True)
+        (self.root / 'platform' / 'shaders' / 'fxc').symlink_to(shaders)
+        geometry = self._flex_object('gpu_face', {})
+        material = bpy.data.materials.new('gpu_mat')
+        self.addCleanup(bpy.data.materials.remove, material)
+        geometry.obj.data.materials.append(material)
+        vmt = self.material_node(material, 'gpu_mat')
+        self.tree.links.new(vmt.outputs[0], self.output.inputs['Materials'])
+        self.model_entry(geometry)
+        self.output.compiler_backend = 'DIRECT'
+        compile_plan(plan_model(self.output, encode_textures=False))
+        self.output.compiled_preview_mode = 'GPU'
+        self.output.show_compiled_preview = True
+        self.addCleanup(setattr, self.output, 'show_compiled_preview', False)
+        self.assertEqual(self.output.compiled_preview_error, '')
+        preview = compiled_preview.hlmv_preview()
+        self.assertTrue(preview.gpu_drawn)
+        near, far, f = .1, 100.0, 1 / np.tan(np.radians(25))
+        region = SimpleNamespace(view_matrix=Matrix.Translation((0, 1, 6)).inverted(), window_matrix=Matrix((
+            (f, 0, 0, 0), (0, f, 0, 0), (0, 0, (far + near) / (near - far), 2 * far * near / (near - far)), (0, 0, -1, 0))))
+        offscreen = gpu.types.GPUOffScreen(96, 96)
+        self.addCleanup(offscreen.free)
+
+        def frame():
+            with offscreen.bind():
+                framebuffer = gpu.state.active_framebuffer_get()
+                framebuffer.clear(color=(0, 0, 0, 0), depth=1.0)
+                gpu.state.depth_test_set('LESS_EQUAL')
+                compiled_preview._draw_gpu(preview, region)
+                rgba = np.array(framebuffer.read_color(0, 0, 96, 96, 4, 0, 'UBYTE').to_list(), np.uint8)
+            gpu.state.depth_test_set('NONE')
+            gpu.state.face_culling_set('NONE')
+            covered = rgba.reshape(-1, 4)[:, 3] > 0
+            self.assertGreater(covered.sum(), 500)  # the compiled triangles, from either side
+            return rgba.reshape(-1, 4)[covered][:, :3].mean(axis=0)
+
+        before = frame()
+        vmt.color = (0, 1, 0)  # $color2: graph edits reach the GPU preview without recompiling
+        compiled_preview.poll_graph()
+        green = frame()
+        self.assertGreater(green[1], 20)
+        self.assertLess(green[0], before[0] / 2)
+
+    def test_aim_constraint_at_an_unweighted_bone_compiles_with_both_backends(self):
+        try:
+            studiomdl = export_compiler.builtin_studiomdl()
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        data = bpy.data.armatures.new('aim_rig')
+        rig = bpy.data.objects.new('aim_rig', data)
+        bpy.context.scene.collection.objects.link(rig)
+        self.addCleanup(lambda: (bpy.data.objects.remove(rig, do_unlink=True), bpy.data.armatures.remove(data)))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        root = data.edit_bones.new('Root')
+        root.head, root.tail = (0, 0, 0), (0, 1, 0)
+        for name, head in (('Eye', (0, 1, 1)), ('Eye_target', (0, 4, 1))):
+            bone = data.edit_bones.new(name)
+            bone.head, bone.tail, bone.parent = head, (head[0], head[1] + 0.5, head[2]), root
+        bpy.ops.object.mode_set(mode='OBJECT')
+        geometry = self._flex_object('aim_face', {})
+        geometry.obj.parent = rig
+        geometry.obj.modifiers.new('Armature', 'ARMATURE').object = rig
+        geometry.obj.vertex_groups.new(name='Root').add(list(range(9)), 1.0, 'REPLACE')  # Eye_target: no weights
+        aim = self.tree.nodes.new('SourceIOAimConstraintNode')
+        aim.bone, aim.parent_bone, aim.target = 'Eye', 'Root', 'Eye_target'
+        self.tree.links.new(aim.outputs[0], self.output.inputs['Procedural bones'])
+        self.model_entry(geometry)
+        for backend in ('DIRECT', 'BUILTIN'):
+            with self.subTest(backend=backend):
+                self.output.compiler_backend = backend
+                plan = plan_model(self.output, encode_textures=False)
+                compile_plan(plan)  # studiomdl failed: "can't find aim bone" once it culled Eye_target
+                self.assertIn('Eye_target', studiomdl.CompiledPreview(str(plan.model_file)).bone_names)
+
+    def test_hlmv_preview_follows_pose_scene_light_and_material_edits(self):
+        from SourceIO.blender_bindings.ui.export_nodes import compiled_preview, compiled_preview_ui
         shaders = Path('/mnt/games/SteamLibrary/steamapps/common/SourceFilmmaker/game/platform/shaders/fxc')
         try:
             studiomdl = export_compiler.builtin_studiomdl()
@@ -840,7 +1003,7 @@ class ExportGraphTests(unittest.TestCase):
         self.output.show_compiled_preview = True
         self.addCleanup(setattr, self.output, 'show_compiled_preview', False)
         self.assertEqual(self.output.compiled_preview_error, '')
-        preview = compiled_preview._hlmv_preview()
+        preview = compiled_preview.hlmv_preview()
         # The sun (pointing down: -Z in Blender and in Source model space here) outshines the factory point light
         (directional, point), _ = compiled_preview.hlmv_lights(preview.matrix, preview.scale)
         self.assertEqual(directional[0], 'directional')
@@ -874,7 +1037,7 @@ class ExportGraphTests(unittest.TestCase):
         wm = bpy.context.window_manager
         self.assertEqual(wm.sourceio_hlmv_material, '0')
         before = rgba[covered][:, :3].mean(axis=0)
-        compiled_preview.edit_material(wm, {'$color': '[1 0 0]'})
+        compiled_preview_ui.edit_material(wm, {'$color': '[1 0 0]'})
         self.assertEqual(preview.viewer.material(0)['$color'], '[1 0 0]')
         self.assertIn('$color', [item.key for item in wm.sourceio_hlmv_params])
         rgba, depth = frame()
@@ -882,7 +1045,7 @@ class ExportGraphTests(unittest.TestCase):
         self.assertGreater(after[0], 100)
         self.assertLess(after[1], before[1] / 4)
         # Graph edits reach HLMV without recompiling
-        compiled_preview.reset_material(wm)
+        compiled_preview_ui.reset_material(wm)
         self.assertNotIn('$color', preview.viewer.material(0))
         vmt.color = (0, 1, 0)
         compiled_preview.poll_graph()  # the timer, which background Blender doesn't run
@@ -895,7 +1058,7 @@ class ExportGraphTests(unittest.TestCase):
         self.assertGreater(green[1], 100)
         self.assertLess(green[0], green[1] / 4)
         # Jiggle bones spring on top of the Blender pose, stepped by real time
-        self.assertEqual(compiled_preview._jiggle_enum(None, None), [('1', 'Arm', '')])
+        self.assertEqual(compiled_preview_ui.jiggle_enum(None, None), [('1', 'Arm', '')])
         wm.sourceio_hlmv_jiggle_bone = '1'
         self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'FLEXIBLE', 'LENGTH'})
         self.output.compiled_preview_jiggle = True
@@ -925,7 +1088,7 @@ class ExportGraphTests(unittest.TestCase):
         mass.value = float('nan')
         mass = next(item for item in wm.sourceio_hlmv_jiggle_params if item.key == 'tipMass')
         self.assertEqual(mass.value, before_mass)
-        self.assertTrue(compiled_preview._jiggle_error)
+        self.assertTrue(compiled_preview_ui._jiggle_error)
         wm.sourceio_hlmv_jiggle_flags = set()
         self.assertEqual(preview.viewer.jiggles()[1]['flags'], 0)
         bpy.ops.sourceio.hlmv_jiggle_reset()
@@ -949,7 +1112,7 @@ class ExportGraphTests(unittest.TestCase):
         self.model_entry(geometry)
         plan = plan_model(self.output, encode_textures=False)
         preview = SimpleNamespace(meshes=(geometry.obj.name,), update=lambda depsgraph: True, graph_vmts={},
-                                  viewer=SimpleNamespace(materials=lambda: [], jiggles=lambda: {}))
+                                  gpu_drawn=False, viewer=SimpleNamespace(materials=lambda: [], jiggles=lambda: {}))
         with patch.object(compiled_preview, '_Preview', return_value=preview), \
                 patch.object(compiled_preview, 'builtin_studiomdl',
                              return_value=SimpleNamespace(CompiledPreview=lambda path: None)), \
@@ -971,7 +1134,8 @@ class ExportGraphTests(unittest.TestCase):
         # Float32 matrices put an upright bone a hair off straight up (cos(pitch) ~ 3e-4), where Euler angles split
         # the turn between yaw and roll at random (here -90 0 -90): still written as QC authors do
         noisy = Euler((radians(-90), radians(-90) + 3e-4, 0.0), 'XYZ').to_matrix().to_4x4()
-        _, angles = prop_nodes._bone_space(None, 'Head', noisy, 'test')
+        from SourceIO.blender_bindings.source1.export_graph.model import bone_space
+        _, angles = bone_space(None, 'Head', noisy, 'test')
         for value, wanted in zip(angles, (-90, -90, 0)):
             self.assertAlmostEqual(value, wanted, places=1)
 
@@ -1012,7 +1176,7 @@ class ExportGraphTests(unittest.TestCase):
 
     def test_place_then_bake_eye_position(self):
         self._eyes_model()
-        empty = prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)
+        empty = scene_objects.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)
         name = empty.name
         self.objects.append(name)
         bpy.context.view_layer.update()
@@ -1021,7 +1185,7 @@ class ExportGraphTests(unittest.TestCase):
         self.assertFalse(self.output.use_eye_position)  # only once stored: deleting the empty leaves none set
         empty.location = (0.0, -2.0, 12.0)  # the user moves it
         bpy.context.view_layer.update()
-        self.assertIsNone(prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene))
+        self.assertIsNone(scene_objects.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene))
         self.assertNotIn(name, bpy.data.objects)  # baked: the empty is gone
         self.assertIsNone(self.output.eye_position_empty)
         self.assertTrue(self.output.use_eye_position)
@@ -1035,7 +1199,7 @@ class ExportGraphTests(unittest.TestCase):
         own.location = (0.0, -2.0, 12.0)
         bpy.context.view_layer.update()
         self.output.use_eye_position, self.output.eye_position_empty = True, own
-        empty = prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)  # places, from its position
+        empty = scene_objects.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)  # places, from its position
         self.objects.append(empty.name)
         self.assertIn(own.name, bpy.data.objects)
         bpy.context.view_layer.update()
@@ -1051,7 +1215,7 @@ class ExportGraphTests(unittest.TestCase):
         eye = self.tree.nodes.new('SourceIOEyeballNode')
         eye.eyeball_name, eye.bone, eye.material, eye.position = 'righteye', 'Head', material, (50.0, 0.0, 10.0)
         self.tree.links.new(eye.outputs['Eyeball'], entry.inputs['Eyeballs'])
-        empty = prop_nodes.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)
+        empty = scene_objects.toggle_eye_position_empty(self.tree, self.output, bpy.context.scene)
         self.objects.append(empty.name)
         bpy.context.view_layer.update()
         np.testing.assert_allclose(empty.matrix_world.translation, (0, 0, 10), atol=1e-5)
@@ -1532,30 +1696,31 @@ class ExportGraphTests(unittest.TestCase):
 
         channel_first = self.tree.nodes.new('SourceIOTextureMathNode')
         channel_first.operation = 'MUL'
-        self.tree.links.new(split.outputs['R'], channel_first.inputs['A channel'])
-        self.assertFalse(channel_first.inputs['B texture'].hide)
-        self.tree.links.new(source.outputs['Texture'], channel_first.inputs['B texture'])
-        self.assertFalse(channel_first.outputs['texture'].hide)
-        self.assertTrue(channel_first.outputs['channel'].hide)
-        np.testing.assert_allclose(GraphResolver()(channel_first.outputs['texture']),
+        self.tree.links.new(split.outputs['R'], channel_first.inputs['A'])
+        self.assertEqual(socket_kind(channel_first.outputs['Result']), 'CHANNEL')
+        self.tree.links.new(source.outputs['Texture'], channel_first.inputs['B'])
+        self.assertEqual(socket_kind(channel_first.outputs['Result']), 'TEXTURE')
+        np.testing.assert_allclose(GraphResolver()(channel_first.outputs['Result']),
                                    pixels * red[..., None], rtol=1e-6)
 
         image_first = self.tree.nodes.new('SourceIOTextureMathNode')
         image_first.operation = 'SUB'
-        self.tree.links.new(source.outputs['Texture'], image_first.inputs['A texture'])
-        self.tree.links.new(split.outputs['R'], image_first.inputs['B channel'])
-        np.testing.assert_allclose(GraphResolver()(image_first.outputs['texture']), pixels - red[..., None], rtol=1e-6)
+        self.tree.links.new(source.outputs['Texture'], image_first.inputs['A'])
+        self.tree.links.new(split.outputs['R'], image_first.inputs['B'])
+        np.testing.assert_allclose(GraphResolver()(image_first.outputs['Result']), pixels - red[..., None], rtol=1e-6)
 
-        channel_first.operation = 'INV'
-        inverted = GraphResolver()(channel_first.outputs['texture'])
-        np.testing.assert_allclose(inverted, np.broadcast_to(1 - red[..., None], pixels.shape), rtol=1e-6)
+        channel_first.operation = 'INV'  # one operand: B (still linked to a texture) is hidden and ignored
+        self.assertFalse(channel_first.inputs[1].enabled)
+        self.assertEqual(socket_kind(channel_first.outputs['Result']), 'CHANNEL')
+        np.testing.assert_allclose(GraphResolver()(channel_first.outputs['Result']), 1 - red, rtol=1e-6)
+        channel_first.operation = 'LERP'
+        self.assertTrue(channel_first.inputs['B'].enabled)
 
         both_channels = self.tree.nodes.new('SourceIOTextureMathNode')
-        self.tree.links.new(split.outputs['R'], both_channels.inputs['A channel'])
-        self.tree.links.new(split.outputs['G'], both_channels.inputs['B channel'])
-        self.assertTrue(both_channels.outputs['texture'].hide)
-        self.assertFalse(both_channels.outputs['channel'].hide)
-        np.testing.assert_allclose(GraphResolver()(both_channels.outputs['channel']), red + pixels[..., 1], rtol=1e-6)
+        self.tree.links.new(split.outputs['R'], both_channels.inputs['A'])
+        self.tree.links.new(split.outputs['G'], both_channels.inputs['B'])
+        self.assertEqual(socket_kind(both_channels.outputs['Result']), 'CHANNEL')
+        np.testing.assert_allclose(GraphResolver()(both_channels.outputs['Result']), red + pixels[..., 1], rtol=1e-6)
         current = np.empty(pixels.size, np.float32)
         image.pixels.foreach_get(current)
         np.testing.assert_array_equal(current.reshape(pixels.shape), pixels)
@@ -1565,7 +1730,7 @@ class ExportGraphTests(unittest.TestCase):
         node.operation = 'DIV'
         numerator = np.full((1, 4), 0.5, np.float32)
         denominator = np.array([[-0.5, 0.5, -0.0, 0.0]], np.float32)
-        result = node.process({'A channel': numerator, 'B channel': denominator})['channel']
+        result = node.process({'A': numerator, 'B': denominator})['Result']
         np.testing.assert_allclose(result, [[-1.0, 1.0, -500000.0, 500000.0]])
         np.testing.assert_array_equal(denominator, [[-0.5, 0.5, -0.0, 0.0]])
 
@@ -1575,8 +1740,8 @@ class ExportGraphTests(unittest.TestCase):
         node = self.tree.nodes.new('SourceIOTextureMathNode')
         node.operation = 'MUL'
         for a, b in ((rgb, rgba), (rgba, rgb)):
-            result = node.process({'A texture': a, 'B texture': b})
-            np.testing.assert_allclose(result['texture'], [[[0.02, 0.04, 0.08, 0.5]]], rtol=1e-6)
+            result = node.process({'A': a, 'B': b})
+            np.testing.assert_allclose(result['Result'], [[[0.02, 0.04, 0.08, 0.5]]], rtol=1e-6)
         self.assertEqual(rgb.shape, (1, 1, 3))
 
     def test_rgb_split_invert_and_combine_preserve_source_and_default_opaque_alpha(self):
@@ -1608,7 +1773,7 @@ class ExportGraphTests(unittest.TestCase):
         np.testing.assert_array_equal(result[..., :3], original[..., :3])
         np.testing.assert_array_equal(result[..., 3], np.ones((1, 2), np.float32))
 
-    def test_brightness_mode_and_color_space_follow_visible_input_kind(self):
+    def test_brightness_and_color_space_follow_the_linked_kind(self):
         image = bpy.data.images.new('kind_selection_source', width=2, height=1)
         image.pixels[:] = [0.2, 0.4, 0.8, 0.6, 0.7, 0.3, 0.1, 0.25]
         self.images.append(image)
@@ -1618,29 +1783,86 @@ class ExportGraphTests(unittest.TestCase):
         self.tree.links.new(source.outputs['Texture'], split.inputs['texture'])
         pixels = texture_pixels(GraphResolver()(source.outputs['Texture']))
         contrast = self.tree.nodes.new('SourceIOTextureBrightnessContrastNode')
-        contrast.input_mode = 'TEXTURE'
         contrast.brightness = 0.1
-        self.tree.links.new(split.outputs['R'], contrast.inputs['channel'])
-        self.assertFalse(contrast.inputs['channel'].hide)
-        self.assertTrue(contrast.outputs['channel'].hide)
-        self.assertIsNone(contrast.process({'channel': pixels[..., 0]}))
-        contrast.input_mode = 'AUTO'
-        self.assertTrue(contrast.outputs['texture'].hide)
-        np.testing.assert_allclose(GraphResolver()(contrast.outputs['channel']), pixels[..., 0] + 0.1, rtol=1e-6)
+        self.assertIsNone(socket_kind(contrast.outputs['Result']))
+        self.tree.links.new(split.outputs['R'], contrast.inputs['Input'])
+        self.assertEqual(socket_kind(contrast.outputs['Result']), 'CHANNEL')
+        np.testing.assert_allclose(GraphResolver()(contrast.outputs['Result']), pixels[..., 0] + 0.1, rtol=1e-6)
 
         color = self.tree.nodes.new('SourceIOColorSpaceNode')
-        channel_link = self.tree.links.new(split.outputs['R'], color.inputs['channel'])
-        self.assertTrue(color.outputs['texture'].hide)
-        self.assertFalse(color.outputs['channel'].hide)
-        linear_channel = GraphResolver()(color.outputs['channel'])
+        self.tree.links.new(split.outputs['R'], color.inputs['Input'])
+        linear_channel = GraphResolver()(color.outputs['Result'])
+        self.assertEqual(linear_channel.shape, (1, 2))
         self.assertLess(linear_channel[0, 0], pixels[0, 0, 0])
-        self.tree.links.remove(channel_link)
-        self.tree.links.new(source.outputs['Texture'], color.inputs['texture'])
-        self.assertFalse(color.outputs['texture'].hide)
-        self.assertTrue(color.outputs['channel'].hide)
-        linear_image = GraphResolver()(color.outputs['texture'])
+        self.tree.links.new(source.outputs['Texture'], color.inputs['Input'])  # replaces the channel link
+        self.assertEqual(socket_kind(color.outputs['Result']), 'TEXTURE')
+        linear_image = GraphResolver()(color.outputs['Result'])
         np.testing.assert_array_equal(linear_image[..., 3], pixels[..., 3])
         np.testing.assert_array_equal(texture_pixels(GraphResolver()(source.outputs['Texture'])), pixels)
+
+    def test_texture_or_channel_results_rejected_by_inputs_of_the_other_kind(self):
+        source = self.image_source('kind_reject', [[[0.2, 0.4, 0.8, 1.0]]])
+        split = self.tree.nodes.new('SourceIOTextureSplitChannelsNode')
+        self.tree.links.new(source.outputs['Texture'], split.inputs['texture'])
+        contrast = self.tree.nodes.new('SourceIOTextureBrightnessContrastNode')
+        combine = self.tree.nodes.new('SourceIOTextureCombineChannelsNode')
+        self.tree.links.new(split.outputs['R'], contrast.inputs['Input'])
+        into_channel = self.tree.links.new(contrast.outputs['Result'], combine.inputs['R'])
+        self.tree.update()
+        self.assertTrue(into_channel.is_valid)
+        self.assertEqual(GraphResolver()(combine.outputs['texture']).shape, (1, 1, 4))
+        # A texture upstream turns the Result into a texture: the channel input shows the link red and rejects it
+        self.tree.links.new(source.outputs['Texture'], contrast.inputs['Input'])
+        self.tree.update()
+        self.assertFalse(combine.inputs['R'].links[0].is_valid)
+        with self.assertRaisesRegex(GraphBuildError, f'^{combine.name}: R needs a channel, not a texture$'):
+            GraphResolver()(combine.outputs['texture'])
+        # A texture straight into a channel input is still dropped when made
+        self.tree.links.new(source.outputs['Texture'], combine.inputs['G'])
+        self.tree.update()
+        self.assertFalse(combine.inputs['G'].is_linked)
+
+    def test_texture_or_channel_nodes_get_one_result_and_fold_an_extra_one(self):
+        for node_type in ('SourceIOTextureMathNode', 'SourceIOTextureBrightnessContrastNode',
+                          'SourceIOColorSpaceNode', 'SourceIOTextureResizeNode'):
+            node = self.tree.nodes.new(node_type)
+            self.assertEqual([socket.name for socket in node.outputs], ['Result'], node_type)
+        combine = self.tree.nodes.new('SourceIOTextureCombineChannelsNode')
+        with model_tree_nodes.paused_updates(self.tree):  # as an earlier SourceIO left it
+            extra = node.outputs.new('SourceIOTextureOrChannelSocket', 'Result')
+            self.tree.links.new(extra, combine.inputs['R'])
+        self.assertEqual(len(node.outputs), 1)
+        self.assertEqual(combine.inputs['R'].links[0].from_socket, node.outputs['Result'])
+
+    def test_texture_ops_saved_with_separate_texture_and_channel_sockets_merge_them(self):
+        channel = self.channel_output('kind_legacy', [[0.25, 0.5]])
+        with model_tree_nodes.paused_updates(self.tree):  # the tree's update merges the sockets once they're all in
+            math = self.tree.nodes.new('SourceIOTextureMathNode')
+            resize = self.resize_node(4, 1)
+            for node in (math, resize):
+                for socket in [item for item in node.inputs if item.bl_idname == 'SourceIOTextureOrChannelSocket']:
+                    node.inputs.remove(socket)
+                node.outputs.clear()
+            for name in ('A texture', 'A channel', 'B texture', 'B channel'):
+                math.inputs.new('SourceIOTexture' + ('ChannelSocket' if 'channel' in name else 'Socket'), name)
+            resize.inputs.new('SourceIOTextureSocket', 'texture')
+            resize.inputs.new('SourceIOTextureChannelSocket', 'channel')
+            resize.inputs.move(2, 0)
+            resize.inputs.move(3, 1)
+            for node in (math, resize):
+                node.outputs.new('SourceIOTextureSocket', 'texture')
+                node.outputs.new('SourceIOTextureChannelSocket', 'channel')
+            self.tree.links.new(channel, math.inputs['A channel'])
+            math.inputs['B channel'].default_value = 0.5
+            self.tree.links.new(math.outputs['channel'], resize.inputs['channel'])
+            combine = self.tree.nodes.new('SourceIOTextureCombineChannelsNode')
+            self.tree.links.new(resize.outputs['channel'], combine.inputs['R'])
+        self.assertEqual([socket.name for socket in math.inputs], ['A', 'B'])
+        self.assertEqual([socket.name for socket in resize.inputs], ['Input', 'Width', 'Height'])
+        self.assertEqual(math.inputs['B'].default_value, 0.5)
+        self.assertEqual(combine.inputs['R'].links[0].from_socket, resize.outputs['Result'])
+        np.testing.assert_allclose(GraphResolver()(combine.outputs['texture'])[..., 0],
+                                   [[0.75, 0.8125, 0.9375, 1.0]], rtol=1e-6)
 
     def image_source(self, name, rgba):
         """An Image Source node holding the HxWx4 float pixels ``rgba``."""
@@ -1722,8 +1944,8 @@ class ExportGraphTests(unittest.TestCase):
         np.testing.assert_allclose(GraphResolver()(mix.outputs['texture']),
                                    np.tile(np.float32((1.0, 0.5, 0.25, 1.0)), (3, 2, 1)))
         resize = self.resize_node(5, 7)
-        self.tree.links.new(solid.outputs['texture'], resize.inputs['texture'])
-        self.assertEqual(GraphResolver()(resize.outputs['texture']).shape, (7, 5, 4))
+        self.tree.links.new(solid.outputs['texture'], resize.inputs['Input'])
+        self.assertEqual(GraphResolver()(resize.outputs['Result']).shape, (7, 5, 4))
 
     def test_color_ramp_samples_texel_centres_at_its_size_or_the_size_it_meets(self):
         ramp = self.tree.nodes.new('SourceIOColorRampNode')
@@ -1792,10 +2014,9 @@ class ExportGraphTests(unittest.TestCase):
         channel = self.channel_output('resize_square', [[0.0, 0.2], [0.6, 1.0]])
         source = GraphResolver()(channel)
         resize = self.resize_node(3, 3)
-        self.tree.links.new(channel, resize.inputs['channel'])
-        self.assertTrue(resize.outputs['texture'].hide)
-        self.assertFalse(resize.outputs['channel'].hide)
-        result = GraphResolver()(resize.outputs['channel'])
+        self.tree.links.new(channel, resize.inputs['Input'])
+        self.assertEqual(socket_kind(resize.outputs['Result']), 'CHANNEL')
+        result = GraphResolver()(resize.outputs['Result'])
         self.assertEqual(result.shape, (3, 3))
         self.assertEqual(result.dtype, np.float32)
         self.assertAlmostEqual(result[1, 1], source.mean(), places=6)
@@ -1807,50 +2028,46 @@ class ExportGraphTests(unittest.TestCase):
         channel = self.channel_output('resize_tall', np.arange(6).reshape(3, 2) / 10)
         source = GraphResolver()(channel)
         resize = self.resize_node(4, 2, 'NEAREST')
-        self.tree.links.new(channel, resize.inputs['channel'])
-        np.testing.assert_array_equal(GraphResolver()(resize.outputs['channel']), source[[0, 2]][:, [0, 0, 1, 1]])
+        self.tree.links.new(channel, resize.inputs['Input'])
+        np.testing.assert_array_equal(GraphResolver()(resize.outputs['Result']), source[[0, 2]][:, [0, 0, 1, 1]])
         resize.filter = 'BILINEAR'
         rows = np.array([0.75 * source[0] + 0.25 * source[1], 0.25 * source[1] + 0.75 * source[2]])
         t = np.array([0.0, 0.25, 0.75, 1.0])
-        np.testing.assert_allclose(GraphResolver()(resize.outputs['channel']),
+        np.testing.assert_allclose(GraphResolver()(resize.outputs['Result']),
                                    rows[:, [0]] * (1 - t) + rows[:, [1]] * t, rtol=1e-6, atol=1e-7)
 
     def test_resize_texture_keeps_channels_and_reports_invalid_setup(self):
         resize = self.resize_node(3, 1)
         source = self.image_source('resize_texture', np.ones((1, 1, 4)))
-        self.tree.links.new(source.outputs['Texture'], resize.inputs['texture'])
-        self.assertTrue(resize.outputs['channel'].hide)
+        self.tree.links.new(source.outputs['Texture'], resize.inputs['Input'])
+        self.assertEqual(socket_kind(resize.outputs['Result']), 'TEXTURE')
         rgb = np.array([[[0.0, 0.0, 0.0], [1.0, 0.5, 0.25]]], np.float32)
         rgba = np.array([[[0.0, 0.0, 0.0, 0.0], [1.0, 0.5, 0.25, 1.0]]], np.float32)
         for pixels in (rgb, rgba):
             unchanged = pixels.copy()
-            result = resize.process({'texture': pixels, 'Width': 3, 'Height': 1})['texture']
+            result = resize.process({'Input': pixels, 'Width': 3, 'Height': 1})['Result']
             self.assertEqual(result.shape, (1, 3, pixels.shape[-1]))
             self.assertEqual(result.dtype, np.float32)
             np.testing.assert_allclose(result[0, 1], pixels[0].mean(axis=0), rtol=1e-6)
             np.testing.assert_array_equal(pixels, unchanged)
-        np.testing.assert_allclose(resize.process({'texture': rgba, 'Width': 3, 'Height': 1})['texture'][..., 3],
+        np.testing.assert_allclose(resize.process({'Input': rgba, 'Width': 3, 'Height': 1})['Result'][..., 3],
                                    [[0.0, 0.5, 1.0]], rtol=1e-6)
-        self.assertIs(resize.process({'texture': rgba, 'Width': 2, 'Height': 1})['texture'], rgba)
+        self.assertIs(resize.process({'Input': rgba, 'Width': 2, 'Height': 1})['Result'], rgba)
 
         for width, message in ((0, 'Width must be greater than 0'), (-1, 'Width must be greater than 0'),
                                (2.5, 'Width needs a positive integer, got float'),
                                (True, 'Width needs a positive integer, got bool'),
                                (rgba, 'Width needs a positive integer, got ndarray')):
             with self.assertRaisesRegex(ValueError, message):
-                resize.process({'texture': rgba, 'Width': width, 'Height': 1})
+                resize.process({'Input': rgba, 'Width': width, 'Height': 1})
         with self.assertRaisesRegex(ValueError, 'GiB limit'):
-            resize.process({'texture': rgba, 'Width': 100000, 'Height': 100000})
+            resize.process({'Input': rgba, 'Width': 100000, 'Height': 100000})
         resize.inputs['Height'].default_value = 0
         with self.assertRaisesRegex(GraphBuildError, 'Resize .*: Height must be greater than 0'):
-            GraphResolver()(resize.outputs['texture'])
-        resize.inputs['Height'].default_value = 1
-        self.tree.links.new(self.channel_output('resize_both', [[0.5]]), resize.inputs['channel'])
-        with self.assertRaisesRegex(GraphBuildError, 'either texture or channel, not both'):
-            GraphResolver()(resize.outputs['texture'])
+            GraphResolver()(resize.outputs['Result'])
         unlinked = self.resize_node(4, 4)
-        with self.assertRaisesRegex(GraphBuildError, 'output texture is unavailable'):
-            GraphResolver()(unlinked.outputs['texture'])
+        with self.assertRaisesRegex(GraphBuildError, 'output Result is unavailable'):
+            GraphResolver()(unlinked.outputs['Result'])
 
     def test_pbr_to_phong_size_mismatch_names_input_and_resize_fixes_it(self):
         normal = self.image_source('pbr_normal', np.full((2, 4, 4), 0.5))
@@ -1868,8 +2085,8 @@ class ExportGraphTests(unittest.TestCase):
 
         self.tree.links.remove(link)
         resize = self.resize_node(4, 2)
-        self.tree.links.new(roughness, resize.inputs['channel'])
-        self.tree.links.new(resize.outputs['channel'], pbr.inputs['Roughness'])
+        self.tree.links.new(roughness, resize.inputs['Input'])
+        self.tree.links.new(resize.outputs['Result'], pbr.inputs['Roughness'])
         self.assertEqual(GraphResolver()(pbr.outputs['Phong exponent']).shape, (2, 4, 4))
         self.assertEqual(pbr.size_error, '')
 
@@ -1962,8 +2179,8 @@ class ExportGraphTests(unittest.TestCase):
         math = self.tree.nodes.new('SourceIOTextureMathNode')
         texture = np.full((2, 4, 4), 0.5, np.float32)
         with self.assertRaisesRegex(ValueError, r'^B channel is 2×2, A texture is 4×2\. .* Width=4 Height=2\.$'):
-            math.process({'A texture': texture, 'B channel': small})
-        self.assertEqual(math.process({'A texture': texture, 'B channel': wide})['texture'].shape, (2, 4, 4))
+            math.process({'A': texture, 'B': small})
+        self.assertEqual(math.process({'A': texture, 'B': wide})['Result'].shape, (2, 4, 4))
         self.assertEqual(math.size_error, '')
 
         blend = self.tree.nodes.new('SourceIONormalBlendNode')
@@ -2203,8 +2420,8 @@ class ExportGraphTests(unittest.TestCase):
         invert = self.tree.nodes.new('SourceIOTextureInvertChannelsNode')
         for node in (split, invert):
             self.tree.links.new(source.outputs['Texture'], node.inputs['texture'])
-        from SourceIO.blender_bindings.ui.export_nodes import build_graph
-        with patch.object(build_graph, 'texture_pixels', wraps=texture_pixels) as decode:
+        from SourceIO.blender_bindings.source1.export_graph import resolver
+        with patch.object(resolver, 'texture_pixels', wraps=texture_pixels) as decode:
             resolver = GraphResolver()
             resolver(split.outputs['R'])
             resolver(invert.outputs['texture'])
@@ -2936,7 +3153,7 @@ class ExportGraphTests(unittest.TestCase):
                 plan_model(self.output)
 
     def test_extended_range_factor_scales_shape_stereo_and_sequence_weights(self):
-        from SourceIO.blender_bindings.ui.export_nodes.flex_drivers import _shape_targets
+        from SourceIO.blender_bindings.source1.export_graph.flex_drivers import shape_targets
 
         mesh = self._flex_object('ranged', {'open': {0: .2}, 'close': {1: .2}})
         keys = mesh.obj.data.shape_keys.key_blocks
@@ -2961,7 +3178,7 @@ class ExportGraphTests(unittest.TestCase):
                     self.tree.links.new(control.outputs['Controller'], collector.inputs['Controllers'])
                 self.tree.links.new(rule.outputs['Rule'], collector.inputs['Rules'])
                 recipe = GraphResolver()(collector.outputs['Flex Rules'])
-                expression = _shape_targets(recipe.rules)[(mesh.obj.name, 'open')]
+                expression = shape_targets(recipe.rules)[(mesh.obj.name, 'open')]
                 namespace = {'__builtins__': {}, 'min': min, 'max': max}
                 forward, reverse = (1 / 3, 0) if node_type == 'Sequence' else (2, -2)
                 for extra, positive, negative in ((0, 1, 0), (0.5, 1.5, -1), (1, 2, -2)):
@@ -3316,8 +3533,9 @@ class ExportGraphTests(unittest.TestCase):
         rig = self._biped()
         node = self.tree.nodes.new('SourceIOSfmIkRigNode')
         self.tree.links.new(node.outputs['SFM rig'], self.output.inputs['SFM rig'])
-        self.assertIs(sfm_rig_nodes._connected_armature(self.tree, node), rig)
-        created, found, missing = sfm_rig_nodes.detect_rig_bones(self.tree, node, rig)
+        from SourceIO.blender_bindings.source1.export_graph.model import connected_armature
+        self.assertIs(connected_armature(self.tree, node), rig)
+        created, found, missing = rig_graph.detect_rig_bones(self.tree, node, rig)
         self.assertEqual((len(created), found, missing), (4, 4, []))
         self.assertEqual((node.pelvis, node.chest, node.head), ('Hips', 'Chest', 'Head'))
         chains = {(item.kind, item.chain_name): item for item in created}
@@ -3327,7 +3545,7 @@ class ExportGraphTests(unittest.TestCase):
             ('Left arm', 'Shoulder.L', 'UpperArm.L', 'Hand.L'))
         self.assertEqual((leg.start_bone, leg.end_bone, leg.toe_bone), ('Thigh.R', 'Foot.R', 'Toe.R'))
         # Detecting again adds nothing.
-        self.assertEqual(sfm_rig_nodes.detect_rig_bones(self.tree, node, rig), ([], 4, []))
+        self.assertEqual(rig_graph.detect_rig_bones(self.tree, node, rig), ([], 4, []))
         chain = self.tree.nodes.new('SourceIOSfmIkChainNode')
         chain.chain_name = 'spare'
         chain.start_bone, chain.end_bone = 'Shin.L', 'Toe.L'
@@ -3428,7 +3646,7 @@ class ExportGraphTests(unittest.TestCase):
         """
         node = self.tree.nodes.new('SourceIOSfmIkRigNode')
         self.tree.links.new(node.outputs['SFM rig'], self.output.inputs['SFM rig'])
-        created, _, _ = sfm_rig_nodes.detect_rig_bones(self.tree, node, rig)
+        created, _, _ = rig_graph.detect_rig_bones(self.tree, node, rig)
         chains = {(item.kind, item.chain_name): item for item in created}
         leg = chains['LEG', 'R']
         leg.chain_name, leg.heel_attachment = 'R2', 'heel_x'
@@ -3466,7 +3684,7 @@ class ExportGraphTests(unittest.TestCase):
         self.output.model_scale = 2.0
         self.assertEqual(self._pole_offsets(rig), {})
 
-        made, _, skipped = sfm_rig_nodes.create_pole_targets(node, rig, bpy.context.scene)
+        made, _, skipped = rig_graph.create_pole_targets(node, rig, bpy.context.scene)
         empties = [chain.pole_target for chain in chains.values()]
         self.objects.extend(empty.name for empty in empties)
         self.assertEqual((made, skipped), (4, []))
@@ -3504,7 +3722,7 @@ class ExportGraphTests(unittest.TestCase):
         # Existing markers are kept; only the cleared one is made again.
         chains['ARM', 'R'].end_bone = 'Head'
         self.assertEqual(
-            sfm_rig_nodes.create_pole_targets(node, rig, bpy.context.scene),
+            rig_graph.create_pole_targets(node, rig, bpy.context.scene),
             (1, 2, ["Right arm: 'Head' must be the grandchild of "
                     "'UpperArm.R'"]))
         self.objects.append(chains['LEG', 'L'].pole_target.name)
@@ -3523,7 +3741,7 @@ class ExportGraphTests(unittest.TestCase):
         leg = chains['LEG', 'R']
 
         scene = bpy.context.scene
-        self.assertEqual(sfm_rig_nodes.create_heel_attachments(self.tree, node, rig, scene), (2, 0, []))
+        self.assertEqual(rig_graph.create_heel_attachments(self.tree, node, rig, scene), (2, 0, []))
         heels = {link.from_node.attachment_name: link.from_node for link in self.output.inputs['Attachments'].links}
         self.objects.extend(heel.empty.name for heel in heels.values())
         # The chain node names its own heel attachment.
@@ -3540,14 +3758,14 @@ class ExportGraphTests(unittest.TestCase):
             self.assertAlmostEqual(value, wanted, places=4)
         self.assertIn('"rig_toe_R2", "rig_foot_R2", "Leg_R2", "heel_x")', self._script())
 
-        self.assertEqual(sfm_rig_nodes.create_heel_attachments(self.tree, node, rig, scene), (0, 2, []))
+        self.assertEqual(rig_graph.create_heel_attachments(self.tree, node, rig, scene), (0, 2, []))
         self.assertEqual(len(self.output.inputs['Attachments'].links), 2)
 
         # Legs that cannot be used are named with the reason; arms are not the heel button's business.
         leg.chain_name = ''
         chains['LEG', 'L'].toe_bone = ''
         chains['ARM', 'R'].end_bone = 'Head'
-        self.assertEqual(sfm_rig_nodes.create_heel_attachments(
+        self.assertEqual(rig_graph.create_heel_attachments(
             self.tree, node, rig, scene), (0, 0, [
                 'Right leg: IK chain name may only contain letters, '
                 'digits and underscores',
@@ -3579,7 +3797,7 @@ class ExportGraphTests(unittest.TestCase):
         stored['knee_pole_l'] = marker
 
         self.tree.update()
-        chains = {(item.kind, item.chain_name): item for item in sfm_rig_nodes._chain_nodes(node)}
+        chains = {(item.kind, item.chain_name): item for item in rig_graph.chain_nodes(node)}
         # The right leg had no foot and the left arm has its own chain.
         self.assertEqual(set(chains), {('ARM', 'mine'), ('ARM', 'R'), ('LEG', 'L')})
         self.assertEqual(chains['ARM', 'R'].collar_bone, 'Shoulder.R')
@@ -3594,7 +3812,7 @@ class ExportGraphTests(unittest.TestCase):
         # Converted once: a removed chain does not come back.
         self.tree.nodes.remove(chains['ARM', 'R'])
         self.tree.update()
-        self.assertEqual(len(sfm_rig_nodes._chain_nodes(node)), 2)
+        self.assertEqual(len(rig_graph.chain_nodes(node)), 2)
 
     def test_sfm_finger_node_reaches_the_script(self):
         self._biped()
@@ -3625,7 +3843,7 @@ class ExportGraphTests(unittest.TestCase):
         # As saved while fingers had their own input and socket type; built with the migration off, since every socket
         # change updates the tree.
         from unittest.mock import patch
-        with patch.object(sfm_rig_nodes, 'migrate_rig_nodes'):
+        with patch.object(rig_graph, 'migrate_rig_nodes'):
             self.tree.links.remove(finger.outputs[0].links[0])
             finger.outputs.remove(finger.outputs[0])
             old = finger.outputs.new('SourceIOSfmFkChainSocket', 'Finger')
@@ -3663,7 +3881,7 @@ class ExportGraphTests(unittest.TestCase):
         self.assert_attachment('eyes', 'Head', typed)
 
         # The empty starts where the typed values put the attachment.
-        empty = prop_nodes.spawn_attachment_empty(self.tree, node, bpy.context.scene)
+        empty = scene_objects.spawn_attachment_empty(self.tree, node, bpy.context.scene)
         self.objects.append(empty.name)
         self.assertIs(node.empty, empty)
         self.assertIs(node.armature, rig)
@@ -3716,7 +3934,7 @@ class ExportGraphTests(unittest.TestCase):
         node.attachment_name, node.bone = 'muzzle', 'static_prop'
         node.position = (5.0, 6.0, 7.0)
         self.tree.links.new(node.outputs['Attachment'], self.output.inputs['Attachments'])
-        empty = prop_nodes.spawn_attachment_empty(self.tree, node, bpy.context.scene)
+        empty = scene_objects.spawn_attachment_empty(self.tree, node, bpy.context.scene)
         self.objects.append(empty.name)
         self.assertIsNone(empty.parent)
         node.armature = None
@@ -3784,8 +4002,8 @@ class ExportGraphTests(unittest.TestCase):
 
     def test_helper_bone_triggers_are_captured_poses_written_to_a_vrd(self):
         rig, node = self._helper_rig()
-        self.assertIs(procedural_bone_nodes._helper_armature(node), rig)
-        procedural_bone_nodes.capture_trigger(node, node.triggers.add(), rig)
+        self.assertIs(procedural_graph.helper_armature(node), rig)
+        procedural_graph.capture_trigger(node, node.triggers.add(), rig)
         hand, twist = rig.pose.bones['hand.R'], rig.pose.bones['twist']
         hand.rotation_mode = twist.rotation_mode = 'XYZ'
         hand.rotation_euler = (0, radians(90), radians(10))
@@ -3794,7 +4012,7 @@ class ExportGraphTests(unittest.TestCase):
         bpy.context.view_layer.update()
         posed = node.triggers.add()
         posed.tolerance = 60
-        procedural_bone_nodes.capture_trigger(node, posed, rig)
+        procedural_graph.capture_trigger(node, posed, rig)
         arm = rig.pose.bones['arm'].matrix
         hand_local = np.array(arm.inverted() @ hand.matrix)
         twist_local = np.array(arm.inverted() @ twist.matrix)
@@ -3827,7 +4045,7 @@ class ExportGraphTests(unittest.TestCase):
 
         for bone in rig.pose.bones:
             bone.matrix_basis = Matrix.Identity(4)
-        procedural_bone_nodes.pose_trigger(node, posed, rig)
+        procedural_graph.pose_trigger(node, posed, rig)
         bpy.context.view_layer.update()
         np.testing.assert_allclose(np.array(arm.inverted() @ hand.matrix), hand_local, atol=1e-5)
         np.testing.assert_allclose(np.array(arm.inverted() @ twist.matrix), twist_local, atol=1e-5)
@@ -3835,7 +4053,7 @@ class ExportGraphTests(unittest.TestCase):
         fields = ('control_rotation', 'helper_rotation', 'helper_location')
         recorded = {field: tuple(getattr(posed, field)) for field in fields}
         self.tree.nodes.remove(node)
-        (imported,) = procedural_bone_nodes.import_vrd(self.output, text)
+        (imported,) = procedural_graph.import_vrd(self.output, text)
         self.assertIs(imported.armature, rig)
         self.assertEqual((imported.bone, imported.control_bone), ('twist', 'hand.R'))
         self.assertEqual(len(imported.triggers), 2)
@@ -3851,12 +4069,12 @@ class ExportGraphTests(unittest.TestCase):
     def test_live_preview_poses_the_helper_from_the_control(self):
         rig, node = self._helper_rig()
         hand, twist = rig.pose.bones['hand.R'], rig.pose.bones['twist']
-        procedural_bone_nodes.capture_trigger(node, node.triggers.add(), rig)
+        procedural_graph.capture_trigger(node, node.triggers.add(), rig)
         hand.rotation_mode = twist.rotation_mode = 'XYZ'
         hand.rotation_euler = (0, radians(90), 0)
         twist.rotation_euler = (0, radians(40), 0)
         bpy.context.view_layer.update()
-        procedural_bone_nodes.capture_trigger(node, node.triggers.add(), rig)
+        procedural_graph.capture_trigger(node, node.triggers.add(), rig)
         for bone in (hand, twist):
             bone.matrix_basis = Matrix.Identity(4)
 
@@ -3865,13 +4083,13 @@ class ExportGraphTests(unittest.TestCase):
         bpy.context.view_layer.update()  # the update handler poses the helper
         bpy.context.view_layer.update()
         self.assertAlmostEqual(twist.matrix_basis.to_euler('XYZ').y, radians(20), places=3)
-        shares, error = procedural_bone_nodes._preview_state[node.as_pointer()]
+        shares, error = procedural_graph.preview_state[node.as_pointer()]
         self.assertIsNone(error)
         np.testing.assert_allclose(shares, (0.5, 0.5), atol=1e-4)
 
         node.control_bone = 'missing'
-        procedural_bone_nodes.update_previews()
-        self.assertIn('Set the helper and control bones', procedural_bone_nodes._preview_state[node.as_pointer()][1])
+        procedural_graph.update_previews()
+        self.assertIn('Set the helper and control bones', procedural_graph.preview_state[node.as_pointer()][1])
         node.control_bone = 'hand.R'
         node.live_preview = False
         self.assertEqual(twist.matrix_basis, Matrix.Identity(4))
@@ -3883,12 +4101,13 @@ class ExportGraphTests(unittest.TestCase):
                 '<trigger> 90 0 0 0 0 0 0 0 0 0\n'
                 '<helper> hand.R arm root arm\n'
                 '<trigger> 90 0 0 0 0 0 0 0 0 0\n')
-        created = procedural_bone_nodes.import_vrd(self.output, text)
+        created = procedural_graph.import_vrd(self.output, text)
         self.assertEqual([item.bone for item in created], ['twist', 'hand.R'])
-        model = prop_nodes.collect_model(self.output, GraphResolver())
+        from SourceIO.blender_bindings.source1.export_graph.model import collect_model
+        model = collect_model(self.output, GraphResolver())
         self.assertEqual([item.bone for item in model.procedural_bones], ['twist', 'hand.R'])
         with self.assertRaisesRegex(ValueError, "'thumb' is not in the armature"):
-            procedural_bone_nodes.import_vrd(
+            procedural_graph.import_vrd(
                 self.output, '<helper> thumb arm arm hand.R\n<trigger> 90 0 0 0 0 0 0 0 0 0\n')
 
     def _compiled_summary(self, plan):
@@ -4100,7 +4319,7 @@ class ExportGraphTests(unittest.TestCase):
         except ImportError:
             self.skipTest('this build has no built-in studiomdl')
         rig, helper = self._helper_rig()
-        procedural_bone_nodes.capture_trigger(helper, helper.triggers.add(), rig)
+        procedural_graph.capture_trigger(helper, helper.triggers.add(), rig)
         table = bpy.data.texts.new('direct_renames')
         self.texts.append(table)
         table.write('hand.R = hand_R\n')

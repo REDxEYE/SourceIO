@@ -5,7 +5,8 @@ import unittest
 import bpy
 
 from SourceIO.blender_bindings.ui.export_nodes import register_nodes, unregister_nodes
-from SourceIO.blender_bindings.ui.export_nodes.build_graph import GraphBuildError, plan_model
+from SourceIO.blender_bindings.source1.export_graph.plan import plan_model
+from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError
 
 
 class CollisionJointsSharingTests(unittest.TestCase):
