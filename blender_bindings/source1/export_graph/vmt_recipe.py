@@ -152,13 +152,13 @@ VERTEX_LIT_PARAMS = (
     Param('$phongfresnelranges', 'phong_fresnel_ranges', vector, when=fresnel_enabled),
     Param('$phongalbedotint', 'phong_albedo_tint', flag, False, phong_exponent_linked, _check_albedo_tint),
     Param('$blendtintbybasealpha', 'blend_tint_by_base_alpha', flag, False, check=_check_blend_tint),
-    Param('$normalmapalphaenvmapmask', 'normal_alpha_envmap_mask', flag, False, envmap_set,
-          _check_normal_alpha_mask),
     Param('$rimlight', 'rimlight', flag, False, phong_enabled),
     Param('$rimlightboost', 'rimlight_boost', when=rimlight_enabled),
     Param('$rimlightexponent', 'rimlight_exponent', when=rimlight_enabled),
     Param('$rimmask', 'rim_mask', flag, False, rim_mask_available),
 )
+NORMAL_ALPHA_MASK = Param('$normalmapalphaenvmapmask', 'normal_alpha_envmap_mask', flag, False,
+                          check=_check_normal_alpha_mask)
 UNLIT_PARAMS = (
     Param('$additive', 'additive', flag, False),
     Param('$vertexcolor', 'vertex_color', flag, False),
@@ -208,7 +208,12 @@ def material_recipe(node, resolve):
     if any(not isinstance(pair.value, tuple) for pair in proxies):
         raise ValueError('Each Proxies entry must be a named KeyValues block')
     params = _material_parameters(node)
-    typed = tuple(pair for row in node.vmt_params if (pair := row.pair(node)) is not None)
+    # Keep raw mask choices on existing materials unless the node control was explicitly set.
+    raw_mask = (NORMAL_ALPHA_MASK.prop not in node and any(
+        pair.key.casefold() in (NORMAL_ALPHA_MASK.key, '$basemapalphaphongmask', '$normalmapalphaphongmask')
+        for pair in raw))
+    typed = tuple(pair for row in node.vmt_params if not (row is NORMAL_ALPHA_MASK and raw_mask)
+                  if (pair := row.pair(node)) is not None)
     shader = node.shader_name.strip() if node.shader_editable else node.vmt_shader
     return render_material(node.mat, node.vmt_path, shader, params, textures=textures,
                            typed_pairs=typed, raw_pairs=raw, proxies=proxies)

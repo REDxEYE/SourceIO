@@ -2126,6 +2126,41 @@ class ExportGraphTests(unittest.TestCase):
         # (gloss / 0.5)²: past the reference clamps to 1, at it 1, half of it a quarter.
         self.assertEqual([round(float(v), 5) for v in mask[0]], [1.0, 1.0, 0.25])
 
+    def test_bumpmap_alpha_mask_exports_without_an_envmap_and_can_be_overridden(self):
+        material = bpy.data.materials.new('masked_normal')
+        self.materials.append(material)
+        raw = bpy.data.texts.new('raw alpha mask')
+        self.texts.append(raw)
+        raw.write('"$normalmapalphaenvmapmask" "0"')
+        for node_type in ('SourceIOVertexLitGenericVMTNode', 'SourceIOGenericVMTNode'):
+            with self.subTest(node_type=node_type):
+                vmt = self.tree.nodes.new(node_type)
+                vmt.mat = material
+                normal = self.tree.nodes.new('SourceIOExternalVTFNode')
+                normal.vtf_name = 'models/props/masked_normal.vtf'
+                key = '"$normalmapalphaenvmapmask"'
+                enabled = f'{key} "1"'
+
+                def text():
+                    return GraphResolver()(vmt.outputs['Material']).vmt_text
+
+                vmt.phong = True
+                self.assertNotIn(key, text())
+                self.tree.links.new(normal.outputs['VTF'], vmt.inputs['Normal texture'])
+                self.assertIn(enabled, text())
+                vmt.raw_parameters = raw
+                self.assertIn(f'{key} "0"', text())
+                self.assertNotIn(enabled, text())
+                vmt.raw_parameters = None
+                link = self.tree.links.new(normal.outputs['VTF'], vmt.inputs['Environment mask'])
+                self.assertNotIn(key, text())
+                self.tree.links.remove(link)
+                vmt.normal_alpha_envmap_mask = False
+                self.assertNotIn(key, text())
+                vmt.phong = False
+                vmt.normal_alpha_envmap_mask = True
+                self.assertIn(enabled, text())
+
     def test_vertexlit_blend_tint_rim_mask_and_albedo_tint_rules(self):
         material = bpy.data.materials.new('metal')
         self.materials.append(material)

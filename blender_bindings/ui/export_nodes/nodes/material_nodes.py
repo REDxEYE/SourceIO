@@ -7,9 +7,9 @@ import bpy
 from bpy.types import Node
 
 from SourceIO.blender_bindings.source1.export_graph.vmt_recipe import (
-    DETAIL_PARAMS, ENVMAP_PARAMS, PHONG_TINT_PARAMS, RNA_DEFAULT, UNLIT_PARAMS, UV_SLOTS, VERTEX_LIT_PARAMS, Param,
-    autofill_vmt_path, fresnel_enabled, linked_recipe, material_recipe, phong_enabled, phong_exponent_linked,
-    rim_mask_available, rimlight_enabled, uv_params, vector)
+    DETAIL_PARAMS, ENVMAP_PARAMS, NORMAL_ALPHA_MASK, PHONG_TINT_PARAMS, RNA_DEFAULT, UNLIT_PARAMS, UV_SLOTS,
+    VERTEX_LIT_PARAMS, Param, autofill_vmt_path, fresnel_enabled, linked_recipe, material_recipe, phong_enabled,
+    phong_exponent_linked, rim_mask_available, rimlight_enabled, uv_params, vector)
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
     BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe, VTFRecipe, material_asset_path, render_vtf)
 from .base_node import SourceIOModelTreeNode
@@ -243,9 +243,22 @@ class _VMTNodeMixin:
         description='Apply $color2 only where the base texture alpha is '
                     'white; the phong albedo tint still reads the untinted '
                     'base')
+
+    def _normal_alpha_envmap_mask(self):
+        if 'normal_alpha_envmap_mask' in self:
+            return bool(self['normal_alpha_envmap_mask'])
+        shader = self.shader_name.strip() if self.shader_editable else self.vmt_shader
+        normal = self.inputs.get('Normal texture')
+        env_mask = self.inputs.get('Environment mask')
+        return (shader.casefold() == 'vertexlitgeneric' and self.phong
+                and normal is not None and normal.is_linked and not (env_mask and env_mask.is_linked))
+
     normal_alpha_envmap_mask: bpy.props.BoolProperty(
         name='$normalmapalphaenvmapmask',
-        description='Use the normal map alpha as the envmap mask')
+        description='Use bumpmap alpha as the environment mask. Automatically enabled for '
+                    'VertexLitGeneric Phong with a linked normal and no separate environment mask',
+        get=_normal_alpha_envmap_mask,
+        set=lambda self, value: self.__setitem__('normal_alpha_envmap_mask', value))
     envmap: bpy.props.StringProperty(name='$envmap')
     envmap_tint: bpy.props.FloatVectorProperty(
         name='$envmaptint', size=3, default=(1, 1, 1), min=0,
@@ -437,10 +450,11 @@ class SourceIOVertexLitGenericVMTNode(_VMTNodeMixin, Node,
                         ('phong', 'Light warp texture', '$lightwarptexture'),
                         ('phong', 'Phong warp texture', '$phongwarptexture'))
                      + _ENV_MASK + _SELFILLUM_MASK)
-    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI + _VERTEX_LIT_SURFACE_UI, 'normal': (),
-              'phong': _VERTEX_LIT_PHONG_UI, 'uv': uv_ui(UV_SLOTS),
-              'environment': _ENV_UI + shows('normal_alpha_envmap_mask'), 'raw': _RAW_UI}
-    vmt_params = (DETAIL_PARAMS + PHONG_TINT_PARAMS + VERTEX_LIT_PARAMS + ENVMAP_PARAMS + uv_params(UV_SLOTS))
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI + _VERTEX_LIT_SURFACE_UI,
+              'normal': shows('normal_alpha_envmap_mask'), 'phong': _VERTEX_LIT_PHONG_UI, 'uv': uv_ui(UV_SLOTS),
+              'environment': _ENV_UI, 'raw': _RAW_UI}
+    vmt_params = (DETAIL_PARAMS + PHONG_TINT_PARAMS + VERTEX_LIT_PARAMS + (NORMAL_ALPHA_MASK,)
+                  + ENVMAP_PARAMS + uv_params(UV_SLOTS))
 
 
 class SourceIOUnlitGenericVMTNode(_VMTNodeMixin, Node,
@@ -529,9 +543,9 @@ class SourceIOGenericVMTNode(_VMTNodeMixin, Node, SourceIOModelTreeNode):
                                           default='VertexLitGeneric')
     shader_editable = True
     texture_slots = _BASE_DETAIL + _NORMAL + _ENV_MASK
-    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI, 'normal': (), 'phong': _PHONG_UI,
-              'uv': uv_ui(UV_SLOTS), 'environment': _ENV_UI, 'raw': _RAW_UI}
-    vmt_params = DETAIL_PARAMS + PHONG_TINT_PARAMS + ENVMAP_PARAMS + uv_params(UV_SLOTS)
+    vmt_ui = {'textures': _DETAIL_UI, 'surface': _SURFACE_UI, 'normal': shows('normal_alpha_envmap_mask'),
+              'phong': _PHONG_UI, 'uv': uv_ui(UV_SLOTS), 'environment': _ENV_UI, 'raw': _RAW_UI}
+    vmt_params = DETAIL_PARAMS + PHONG_TINT_PARAMS + (NORMAL_ALPHA_MASK,) + ENVMAP_PARAMS + uv_params(UV_SLOTS)
 
 
 VMT_NODE_TYPES = (SourceIOVertexLitGenericVMTNode, SourceIOUnlitGenericVMTNode,
