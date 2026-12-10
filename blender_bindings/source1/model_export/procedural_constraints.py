@@ -76,18 +76,11 @@ def add_axis_interp(model, rule, names, scale):
         interp.set_orientation(index, _scaled(position, scale), rotation)
 
 
-def aim_target_attachments(rules, names) -> tuple[tuple[str, str], ...]:
-    """(attachment name, bone) to add for the aim constraints that target a bone, both the bone's exported name:
-    studiomdl's <aimconstraint> aims at an attachment of that name, and the attachment keeps the bone from being
-    culled. Each bone once."""
-    targets = (names.get(rule.target, rule.target) for rule in rules if not rule.attachment)
-    return tuple((name, name) for name in dict.fromkeys(targets))
-
-
 def add_aim(model, rule, names, scale):
     bone, parent = names.get(rule.bone, rule.bone), names.get(rule.parent, rule.parent)
-    # a bone target is aimed at through the attachment aim_target_attachments adds
-    target = rule.target if rule.attachment else names.get(rule.target, rule.target)
-    aim = model.add_aim_constraint(bone, parent, aim_attachment=target)
+    if rule.attachment:
+        aim = model.add_aim_constraint(bone, parent, aim_attachment=rule.target)
+    else:
+        aim = model.add_aim_constraint(bone, parent, aim_bone=names.get(rule.target, rule.target))
     aim.aim_vector, aim.up_vector = rule.aim, rule.up
     aim.base_position = _scaled(rule.position, scale)

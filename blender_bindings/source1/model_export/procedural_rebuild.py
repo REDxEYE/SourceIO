@@ -183,8 +183,6 @@ def rebuild_procedural(bones: Sequence, rest_bones: RestBones, scale: float, bon
             elif kind in (ProceduralBoneType.AIMATBONE, ProceduralBoneType.AIMATATTACH) and isinstance(rule, AimAtRule):
                 aims.append(_aim(_indexed_name(names, index), names, rule, scale, attachments,
                                  kind == ProceduralBoneType.AIMATATTACH))
-                if kind == ProceduralBoneType.AIMATBONE:
-                    warnings.append(f"{label}: rebuilt, but bundled StudioMDL cannot compile bone-target aims")
             elif kind in _RULE_NAMES:
                 raise ValueError(f"the {_RULE_NAMES[kind]} rule data could not be read")
             else:

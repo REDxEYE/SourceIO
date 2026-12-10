@@ -13,7 +13,7 @@ import re
 from typing import Any, Mapping, Sequence
 from .dmx_types import VertexAnimationRange
 from .procedural_bones import HelperBoneRecipe, JiggleBoneRecipe, render_jiggle
-from .procedural_constraints import AimRecipe, AxisInterpRecipe, aim_target_attachments
+from .procedural_constraints import AimRecipe, AxisInterpRecipe
 
 
 def _text(value: str, label: str) -> str:
@@ -818,8 +818,6 @@ def render_qc(recipe: ModelRecipe, material_dirs: tuple[str, ...] | list[str],
                      f'{_quote(bones.get(item.bone, item.bone), "attachment bone")} '
                      f'{_vector(scaled(item.position), "attachment position")} '
                      f'rotate {_vector(item.rotation, "attachment rotation")}')
-    for name, bone in aim_target_attachments(recipe.aim_constraints, bones):
-        lines.append(f'$attachment {_quote(name, "attachment name")} {_quote(bone, "attachment bone")} 0 0 0')
     for item in recipe.hitboxes:
         lines.append(f'$hbox {item.group} {_quote(bones.get(item.bone, item.bone), "hitbox bone")} '
                      f'{_vector(scaled(item.minimum), "hitbox minimum")} {_vector(scaled(item.maximum), "hitbox maximum")}')
