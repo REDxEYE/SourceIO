@@ -10,7 +10,7 @@ import bpy
 from SourceIO.blender_bindings.source1.export_graph.export_cache import ExportCache, cache_path
 from SourceIO.blender_bindings.source1.export_graph.flex_rules import geometry_objects
 from SourceIO.blender_bindings.source1.export_graph.model import collect_model
-from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, GraphResolver
+from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, GraphResolver, many_inputs
 from SourceIO.blender_bindings.source1.export_graph.textures import (
     cached_textures, linked_materials, material_artifacts, protect_source_textures, stub_textures)
 from SourceIO.blender_bindings.source1.model_export.direct_build import (
@@ -22,7 +22,7 @@ from SourceIO.blender_bindings.source1.model_export.material_assets import Mater
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import JiggleBoneRecipe, render_vrd
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import render_aims, render_axis_interp
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
-    FlexControllerRecipe, GeometryRecipe, ModelRecipe, eyes_attachment_aim, render_qc)
+    EyeballRecipe, FlexControllerRecipe, GeometryRecipe, ModelEntryRecipe, ModelRecipe, eyes_attachment_aim, render_qc)
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import SCRIPT_DIRECTORY, render_sfm_rig, script_name
 from SourceIO.blender_bindings.ui.export_nodes.nodes.material_nodes import VMT_NODE_TYPES
 from SourceIO.blender_bindings.source1.export_graph.procedural_graph import armature_rest_bones
@@ -749,6 +749,15 @@ def graph_jiggles(output: SourceIOPropModelNode) -> tuple[JiggleBoneRecipe, ...]
     except (ValueError, KeyError, TypeError) as exc:
         raise GraphBuildError(str(exc)) from exc
     return tuple(item for item in recipes if isinstance(item, JiggleBoneRecipe))
+
+
+def graph_eyeballs(output: SourceIOPropModelNode) -> tuple[EyeballRecipe, ...]:
+    """Eyeball recipes of the output's $model entries, in the order studiomdl stores them."""
+    try:
+        models = many_inputs(output, "Models", GraphResolver(), ModelEntryRecipe)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GraphBuildError(str(exc)) from exc
+    return tuple(eye for entry in models for eye in entry.eyeballs)
 
 
 # DMX binary encoding and model format written for the built-in studiomdl (the newest SourceIO writes)

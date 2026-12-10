@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import time
+from math import cos, radians
 from pathlib import Path
 
 import bpy
@@ -123,6 +124,9 @@ class _Preview:
         self.textures = {}  # texture name -> ((signature, srgb), Texture) made in memory (live_textures)
         self.baseline = {}  # texture name -> signature the compiled VTF matches (live_textures.texture_baseline)
         self.graph_jiggles = {}  # bone index -> jiggle fields from the export graph sent to HLMV
+        self.graph_eyes = {}  # compiled eyeball index -> set_eyeball arguments sent from the export graph
+        self.graph_deflection = None  # max eye deflection cosine from the export graph
+        self.up_axis = plan.up_axis
         self.state = None
         self.jiggle = False
         self.matrix = np.diag((1 / self.scale,) * 3 + (1,))
@@ -436,22 +440,55 @@ def _sync_jiggles(preview, jiggles):
     return changed, error
 
 
+def _sync_eyes(preview, eyeballs, deflection):
+    """Send the graph's eyeballs (in $model order, as studiomdl stores them) and max eye deflection that differ to the
+    viewer. Returns whether one changed and the first error."""
+    from SourceIO.blender_bindings.source1.model_export.prop_qc import eyeball_origin
+    error, changed, scale = '', False, preview.scale
+    compiled = len(preview.session.eyes())
+    if len(eyeballs) != compiled:
+        error = f'Graph sync: {len(eyeballs)} eyeballs in the graph, {compiled} compiled: recompile'
+    for index, recipe in enumerate(eyeballs[:compiled]):
+        if recipe.bone not in preview.blender_bones:
+            error = error or f'Graph sync: eyeball {recipe.name!r}: bone {recipe.bone!r} needs a recompile'
+            continue
+        args = (index, preview.blender_bones.index(recipe.bone), eyeball_origin(recipe.position, scale, preview.up_axis),
+                recipe.diameter * scale, recipe.z_angle, recipe.iris_width * scale)
+        if args == preview.graph_eyes.get(index):
+            continue
+        try:
+            preview.viewer.set_eyeball(*args)
+        except (ValueError, IndexError, RuntimeError) as exc:
+            error = error or f'Graph sync: eyeball {recipe.name!r}: {exc}'
+            continue
+        preview.graph_eyes[index] = args
+        changed = True
+    if deflection != preview.graph_deflection:
+        preview.viewer.set_max_eye_deflection(deflection)
+        preview.graph_deflection = deflection
+        changed = True
+    return changed, error
+
+
 def sync_graph(preview, output) -> bool:
     """Bring the HLMV preview's materials (matched by VMT filename) in step with the export graph's VMTs, changing
-    only the parameters that differ, with the textures the compiled files don't match made in memory; and its
-    jiggle bones (matched by bone). No recompile; True when something changed. Graph errors go to the output
-    node."""
-    from SourceIO.blender_bindings.source1.export_graph.plan import graph_jiggles, graph_vmt_nodes
+    only the parameters that differ, with the textures the compiled files don't match made in memory; its jiggle
+    bones (matched by bone); and its eyeballs (in $model order) and max eye deflection. No recompile; True when
+    something changed. Graph errors go to the output node."""
+    from SourceIO.blender_bindings.source1.export_graph.plan import graph_eyeballs, graph_jiggles, graph_vmt_nodes
     from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError
-    error = ''
+    error, eyeballs = '', ()
     try:
-        vmts, jiggles = graph_vmt_nodes(output), graph_jiggles(output)
+        vmts, jiggles, eyeballs = graph_vmt_nodes(output), graph_jiggles(output), graph_eyeballs(output)
     except GraphBuildError as exc:
         vmts, jiggles, error = {}, (), f'Graph sync: {exc}'
     materials_changed, material_error = _sync_materials(preview, vmts)
     jiggles_changed, jiggle_error = _sync_jiggles(preview, jiggles)
-    error = error or material_error or jiggle_error
-    changed = materials_changed or jiggles_changed
+    # studiomdl stores $maxeyedeflection's cosine, 0 without one (the engine's 30 degrees)
+    deflection = cos(radians(output.max_eye_deflection)) if output.use_max_eye_deflection else 0.0
+    eyes_changed, eye_error = _sync_eyes(preview, eyeballs, deflection) if eyeballs else (False, '')
+    error = error or material_error or jiggle_error or eye_error
+    changed = materials_changed or jiggles_changed or eyes_changed
     # Writing the node tags its tree, which runs this handler again: write only changes
     if error != output.compiled_preview_error and (error or output.compiled_preview_error.startswith('Graph sync')):
         output.compiled_preview_error = error

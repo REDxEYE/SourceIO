@@ -10,6 +10,7 @@ Textures decode on worker threads; until one arrives its material samples the pl
 """
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,12 +21,15 @@ from mathutils import Matrix
 
 from ....library.shared.content_manager import ContentManager
 from ....library.source1.vmt import VMT
-from ....library.utils import TinyPath
+from ....library.utils import TinyPath, kv1
 from ....library.utils.pylib.vtf import load_vtf_texture
 from ...source1.model_export.compiler import builtin_studiomdl
 from .nodes.base_node import tag_redraw
 
 _VTF_ALPHA_FLAGS = 0x1000 | 0x2000  # ONEBITALPHA | EIGHTBITALPHA: HLMV's VtfHasAlpha
+_CLAMP_S, _CLAMP_T = 0x4, 0x8  # VTF CLAMPS and CLAMPT
+_NATIVE_WRAP = hasattr(gpu.types.GPUTexture, 'extend_mode_x')
+_TEXTURE_CALL = re.compile(r'\b(texture|textureLod|textureProj)\(\s*(sampler\d+)\s*,')
 _VC, _PC = 256, 224  # register rows of the 'sfm' uniform block
 _COMPONENTS = {'FLOAT': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
 # Source blend modes (planner names) as Blender blend states
@@ -38,6 +42,53 @@ _waiting: set = set()  # viewers with decodes in flight or images to make
 def release():
     """Free the cached GPU programs (the previews' own buffers and textures go with them)."""
     _programs.clear()
+
+
+def _legacy_fragment(fragment, samplers):
+    # Before Blender 5.1, image textures always repeat. Clamp at the texel centers of each sampled mip,
+    # keeping the original UV derivatives so minification does not turn into magnification at the edge.
+    units = {name: unit for unit, kind, name in samplers if kind == 'FLOAT_2D'}
+
+    def wrap(match):
+        call, name = match.groups()
+        return f'sio_{call}({units[name]}, {name},' if name in units else match[0]
+
+    return '''
+vec2 sio_edge(int unit, sampler2D tex, vec2 uv, int level) {
+    vec2 half_texel = 0.5 / vec2(textureSize(tex, level));
+    bvec2 clamp_axis = notEqual(sio_clamp & ivec2(1 << unit), ivec2(0));
+    return mix(uv, clamp(uv, half_texel, 1.0 - half_texel), clamp_axis);
+}
+vec4 sio_textureLod(int unit, sampler2D tex, vec2 uv, float lod) {
+    if (((sio_clamp.x | sio_clamp.y) & (1 << unit)) == 0) {
+        return textureLod(tex, uv, lod);
+    }
+    ivec2 size = textureSize(tex, 0);
+    float last = floor(log2(float(max(size.x, size.y))));
+    lod = clamp(lod, 0.0, last);
+    int lo = int(lod), hi = min(lo + 1, int(last));
+    return mix(textureLod(tex, sio_edge(unit, tex, uv, lo), float(lo)),
+               textureLod(tex, sio_edge(unit, tex, uv, hi), float(hi)), fract(lod));
+}
+vec4 sio_texture(int unit, sampler2D tex, vec2 uv, float bias) {
+    if (((sio_clamp.x | sio_clamp.y) & (1 << unit)) == 0) {
+        return texture(tex, uv, bias);
+    }
+    vec2 size = vec2(textureSize(tex, 0));
+    vec2 dx = dFdx(uv) * size, dy = dFdy(uv) * size;
+    float lod = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)) + bias;
+    return sio_textureLod(unit, tex, uv, lod);
+}
+vec4 sio_texture(int unit, sampler2D tex, vec2 uv) {
+    return sio_texture(unit, tex, uv, 0.0);
+}
+vec4 sio_textureProj(int unit, sampler2D tex, vec3 uv) {
+    return sio_texture(unit, tex, uv.xy / uv.z);
+}
+vec4 sio_textureProj(int unit, sampler2D tex, vec4 uv) {
+    return sio_texture(unit, tex, uv.xy / uv.w);
+}
+''' + _TEXTURE_CALL.sub(wrap, fragment)
 
 
 def _program(plan) -> gpu.types.GPUShader:
@@ -65,7 +116,11 @@ def _program(plan) -> gpu.types.GPUShader:
     info.push_constant('FLOAT', 'sio_alpha_ref')
     info.fragment_out(*plan['fragment_output'])
     info.vertex_source(plan['vertex'])
-    info.fragment_source(plan['fragment'].replace('void main()', 'void sfm_fragment_main()', 1) +
+    fragment = plan['fragment']
+    if not _NATIVE_WRAP and any(kind == 'FLOAT_2D' for _, kind, _ in plan['samplers']):
+        info.push_constant('IVEC2', 'sio_clamp')
+        fragment = _legacy_fragment(fragment, plan['samplers'])
+    info.fragment_source(fragment.replace('void main()', 'void sfm_fragment_main()', 1) +
                          '\nvoid main() {\n\tsfm_fragment_main();\n'
                          '\tif (sio_alpha_test != 0 && !(fragColor.a >= sio_alpha_ref)) discard;\n}\n')
     program = _programs[plan['shader_key']] = gpu.shader.create_from_info(info)
@@ -73,7 +128,7 @@ def _program(plan) -> gpu.types.GPUShader:
 
 
 def _decode(read, cube: bool):
-    """Worker thread: (pixels, is_float, VTF alpha flag) of the VTF bytes ``read()`` returns (first frame and mip,
+    """Worker thread: (pixels, is_float, VTF flags) of the VTF bytes ``read()`` returns (first frame and mip,
     top row first like HLMV's upload: the UVs expect it; uint8 unless the VTF holds floats), or None without bytes."""
     data = read()
     if not data:
@@ -82,8 +137,7 @@ def _decode(read, cube: bool):
     for face in range(6 if cube else 1):
         raw, width, height, is_float = load_vtf_texture(data, 0, face, 0)
         faces.append(np.frombuffer(raw, np.float32 if is_float else np.uint8).reshape(height, width, 4))
-    alpha = len(data) >= 24 and bool(int.from_bytes(data[20:24], 'little') & _VTF_ALPHA_FLAGS)
-    return np.stack(faces), is_float, alpha
+    return np.stack(faces), is_float, int.from_bytes(data[20:24], 'little')
 
 
 def _floats(pixels, is_float):
@@ -158,7 +212,7 @@ class GpuViewer:
         if not any(Path(str(child.root)).resolve() == root for child in self.content.children):
             self.content.scan_for_content(TinyPath(game_root))
         self.sources = {}  # id -> attached Texture objects whose id() keys a decode
-        self.decoded = {}  # source key -> ((faces, H, W, 4) uint8 pixels, float32 for float VTFs, is float, alpha)
+        self.decoded = {}  # source key -> ((faces, H, W, 4) pixels, is float, VTF flags)
         self.pending = {}  # source key -> Future of _decode
         self.gpu_textures = {}  # (source key, srgb, cube, opaque) of cube maps or (fallback, srgb, cube) -> GPUTexture
         self.images = {}  # (source key, srgb, False, opaque) -> hidden bpy Image of a 2D texture
@@ -198,6 +252,12 @@ class GpuViewer:
     def advance(self, step):
         pass
 
+    def set_eyeball(self, *args, **kwargs):
+        self.session.set_eyeball(*args, **kwargs)
+
+    def set_max_eye_deflection(self, cosine):
+        self.session.set_max_eye_deflection(cosine)
+
     def _load_material(self, name):
         """(VMT path, Material) of a compiled material name through $cdmaterials and the mounted game, Patch and
         conditional blocks resolved by SourceIO's VMT reader; a plain VertexLitGeneric when it isn't found."""
@@ -207,7 +267,10 @@ class GpuViewer:
             buffer = self.content.find_file(path)
             if buffer is not None:
                 vmt = VMT(buffer, str(path), self.content)
-                return str(path), studiomdl.Material(vmt.shader, vmt.data.to_dict(), name=name)
+                # Mapping conversion turns repeated parameters/proxies into non-numeric lists.
+                root = kv1.KV1Block()
+                root.append(vmt.shader, vmt.data)
+                return str(path), studiomdl.Material.from_vmt(kv1.dumps(root), name=name)
         return None, studiomdl.Material('VertexLitGeneric', {}, name=name)
 
     def _groups(self):
@@ -260,7 +323,14 @@ class GpuViewer:
         image = self.images.get(variant)
         if image is not None:
             try:
-                return gpu.texture.from_image(image)
+                texture = gpu.texture.from_image(image)
+                if _NATIVE_WRAP:
+                    flags = self.decoded[key][2]
+                    if flags & _CLAMP_S:
+                        texture.extend_mode_x('EXTEND')
+                    if flags & _CLAMP_T:
+                        texture.extend_mode_y('EXTEND')
+                return texture
             except ReferenceError:  # purged with the other orphan data
                 del self.images[variant]
         texture = self.gpu_textures.get(variant)
@@ -314,7 +384,7 @@ class GpuViewer:
         key, read = self._source(None if named else base, base if named else getattr(base, 'name', ''))
         self._request(key, read, False)
         decoded = self.decoded.get(key)
-        return bool(decoded and decoded[2])
+        return bool(decoded and decoded[2] & _VTF_ALPHA_FLAGS)
 
     def _plan(self, slot, light_count: int):
         """(Re)plan a slot whose material, light count or base texture alpha changed; an error leaves it undrawn."""
@@ -409,10 +479,12 @@ class GpuViewer:
         for slot in self.slots:
             self._plan(slot, light_count)
         frame = self._frame(region_3d, matrix, lights, ambient)
-        # Eye look: at the camera; else rest forward. shortcut: HLMV looks 32 units along the "eyes" attachment
-        # then (at the camera without one), which needs CompiledPreview to expose attachments
-        target = np.array([frame[1]], np.float32) if self.eye_look else None
-        eyes = self.session.eyes(self.pose, target) if any(eyeball >= 0 for _, eyeball, _ in self.groups) else None
+        # HLMV's view target: along the "eyes" attachment (at the camera with eye look), turned by the eye look
+        # controllers of the last deform and clamped to the max eye deflection
+        eyes = None
+        if any(eyeball >= 0 for _, eyeball, _ in self.groups):
+            self._deform()
+            eyes = self.session.eyes(self.pose, np.array([frame[1]], np.float32), self.eye_look)
         drawn = [(self.slots[texture], eyeball, indices) for texture, eyeball, indices in self.groups
                  if self.slots[texture].plan is not None]
         # studiorender: opaque meshes first, then the translucent ones in mesh order
@@ -451,9 +523,18 @@ class GpuViewer:
         program.uniform_int('sio_alpha_test', int(plan['alpha_test'] is not None))
         program.uniform_float('sio_alpha_ref', plan['alpha_test'] or 0.0)
         samplers = {unit: name for unit, _, name in plan['samplers']}
+        clamp_s = clamp_t = 0
         for unit, key, srgb, cube, opaque, fallback in slot.textures:
             if unit in samplers:
                 program.uniform_sampler(samplers[unit], self._texture(key, srgb, cube, opaque, fallback))
+                if not _NATIVE_WRAP and not cube and (decoded := self.decoded.get(key)) is not None:
+                    flags = decoded[2]
+                    if flags & _CLAMP_S:
+                        clamp_s |= 1 << unit
+                    if flags & _CLAMP_T:
+                        clamp_t |= 1 << unit
+        if not _NATIVE_WRAP and any(kind == 'FLOAT_2D' for _, kind, _ in plan['samplers']):
+            program.uniform_int('sio_clamp', (clamp_s, clamp_t))
         gpu.state.blend_set(_BLEND.get(plan['blend'], 'ALPHA'))
         gpu.state.depth_test_set('NONE' if plan['ignore_z'] else 'LESS_EQUAL')
         gpu.state.depth_mask_set(plan['blend'] == 'NONE')

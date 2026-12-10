@@ -681,6 +681,7 @@ class CompiledPreview:
     @property
     def positions(self) -> NDArray: ...
 
+
     @property
     def range_eyeballs(self) -> tuple[int, ...]: ...
 
@@ -705,9 +706,21 @@ class CompiledPreview:
         """
         ...
 
-    def eyes(self, bone_to_model: NDArray | None = None, target: NDArray | None = None) -> NDArray:
+    def eyes(self, bone_to_model: NDArray | None = None, camera: NDArray | None = None, eye_look: bool = False) -> NDArray:
         """
-        Return (eyeballs, 4, 4) eye shader rows (origin, up, iris U, iris V) in model space, looking at target (shape (1, 3)) or along each eyeball's rest forward.
+        Return (eyeballs, 4, 4) eye shader rows (origin, up, iris U, iris V) in model space. With the model-space camera (shape (1, 3)) the eyes aim like HLMV: 32 units along the eyes attachment (at the camera with eye_look, or without the attachment), turned by the eyes_rightleft / eyes_updown values of the last deform and clamped to the max eye deflection. Without a camera: along each eyeball's rest forward.
+        """
+        ...
+
+    def set_eyeball(self, eyeball: int, bone: int, position: Vec3, diameter: float, z_angle: float = 0.0, pupil_scale: float = 1.0) -> None:
+        """
+        Replace an eyeball (model order) in memory as studiomdl's `eyeball` compiles it: compiled bone index, model-space center, diameter, iris angle in degrees and pupil scale.
+        """
+        ...
+
+    def set_max_eye_deflection(self, cosine: float) -> None:
+        """
+        Set the eyes' max deflection cosine in memory ($maxeyedeflection's stored value; 0: the engine's 30 degrees).
         """
         ...
 
@@ -2027,6 +2040,18 @@ class OffscreenViewer:
     def set_eye_look(self, enabled: bool) -> None:
         """
         Eyes aim at the camera.
+        """
+        ...
+
+    def set_eyeball(self, eyeball: int, bone: int, position: Vec3, diameter: float, z_angle: float = 0.0, pupil_scale: float = 1.0) -> None:
+        """
+        Replace an eyeball (model order) of the loaded MDL in memory as studiomdl's `eyeball` compiles it: compiled bone index, model-space center, diameter, iris angle in degrees and pupil scale.
+        """
+        ...
+
+    def set_max_eye_deflection(self, cosine: float) -> None:
+        """
+        Set the loaded MDL's max eye deflection cosine in memory (0: the engine's 30 degrees).
         """
         ...
 
