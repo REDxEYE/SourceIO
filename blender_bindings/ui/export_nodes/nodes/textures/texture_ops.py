@@ -298,11 +298,13 @@ class _AutoKindNode:
 class SourceIOTextureInvertChannelsNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureInvertChannelsNode"
     bl_label = "Invert Channels"
+    bl_description = "Invert (1 - value) the ticked channels of a texture"
 
-    invert_r: bpy.props.BoolProperty(name="Invert R", default=False)
-    invert_b: bpy.props.BoolProperty(name="Invert B", default=False)
-    invert_g: bpy.props.BoolProperty(name="Invert G", default=False)
-    invert_a: bpy.props.BoolProperty(name="Invert A", default=False)
+    invert_r: bpy.props.BoolProperty(name="Invert R", default=False, description="Invert the red channel")
+    invert_b: bpy.props.BoolProperty(name="Invert B", default=False, description="Invert the blue channel")
+    invert_g: bpy.props.BoolProperty(name="Invert G", default=False, description="Invert the green channel")
+    invert_a: bpy.props.BoolProperty(name="Invert A", default=False,
+                                     description="Invert the alpha channel (an RGB texture counts as fully opaque)")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "invert_r")
@@ -337,6 +339,7 @@ class SourceIOTextureInvertChannelsNode(SourceIOTextureTreeNode):
 class SourceIOTextureSplitChannelsNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureSplitChannelsNode"
     bl_label = "Split Channels"
+    bl_description = "Split a texture into separate R, G, B and A channels"
 
     def init(self, context):
         self.inputs.new('SourceIOTextureSocket', "texture")
@@ -364,8 +367,10 @@ class SourceIOTextureSplitChannelsNode(SourceIOTextureTreeNode):
 class SourceIOTextureCombineChannelsNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureCombineChannelsNode"
     bl_label = "Combine Channels"
+    bl_description = "Build a texture from separate R, G, B and A channels; an unlinked channel uses its own value"
 
-    size_error: bpy.props.StringProperty(options={'HIDDEN'})
+    size_error: bpy.props.StringProperty(options={'HIDDEN'},
+                                         description="Last channel size mismatch, shown on the node")
 
     def init(self, context):
         for channel in "RGBA":
@@ -399,13 +404,17 @@ class SourceIOTextureCombineChannelsNode(SourceIOTextureTreeNode):
 class SourceIOTextureBrightnessContrastNode(_AutoKindNode, SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureBrightnessContrastNode"
     bl_label = "Brightness/Contrast"
+    bl_description = "Change the brightness and contrast of a texture or channel"
 
-    brightness: bpy.props.FloatProperty(name="Brightness", default=0.0,
-                                        soft_min=-1.0, soft_max=1.0)
-    contrast: bpy.props.FloatProperty(name="Contrast", default=0.0,
-                                      soft_min=-1.0, soft_max=1.0)
-    affect_alpha: bpy.props.BoolProperty(name="Affect Alpha", default=False)
-    clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=True)
+    brightness: bpy.props.FloatProperty(name="Brightness", default=0.0, soft_min=-1.0, soft_max=1.0,
+                                        description="Value added to every pixel after the contrast step")
+    contrast: bpy.props.FloatProperty(name="Contrast", default=0.0, soft_min=-1.0, soft_max=1.0,
+                                      description="Stretch values away from mid-grey: 0 leaves them as is, "
+                                                  "-1 flattens to grey")
+    affect_alpha: bpy.props.BoolProperty(name="Affect Alpha", default=False,
+                                         description="Also change the alpha channel of a texture; otherwise only RGB")
+    clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=True,
+                                         description="Limit the result to the 0..1 range")
 
     def draw_buttons(self, context, layout):
         """Draw UI."""
@@ -436,23 +445,27 @@ class SourceIOTextureBrightnessContrastNode(_AutoKindNode, SourceIOTextureTreeNo
 class SourceIOTextureMathNode(_AutoKindNode, SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureMathNode"
     bl_label = "Math"
+    bl_description = "Combine two textures or channels per pixel with a math operation"
 
     operation: bpy.props.EnumProperty(
         name="Operation",
+        description="Math operation applied per pixel; Abs, Negate and Invert use only A",
         items=[
-            ('ADD', 'Add', ''), ('SUB', 'Subtract', ''),
-            ('MUL', 'Multiply', ''), ('DIV', 'Divide', ''),
-            ('POW', 'Power', ''), ('MIN', 'Min', ''), ('MAX', 'Max', ''),
-            ('ABS', 'Abs', ''), ('NEG', 'Negate', ''), ('INV', 'Invert', ''),
-            ('LERP', 'Lerp', ''),
+            ('ADD', 'Add', 'A + B'), ('SUB', 'Subtract', 'A - B'),
+            ('MUL', 'Multiply', 'A × B'), ('DIV', 'Divide', 'A / B; a divisor near zero is nudged away from zero'),
+            ('POW', 'Power', 'A raised to B; negative A counts as 0'),
+            ('MIN', 'Min', 'The smaller of A and B'), ('MAX', 'Max', 'The larger of A and B'),
+            ('ABS', 'Abs', 'Absolute value of A'), ('NEG', 'Negate', '-A'), ('INV', 'Invert', '1 - A'),
+            ('LERP', 'Lerp', 'Blend from A to B by Factor'),
         ],
         default='ADD',
         update=lambda self, context: self.update_operands()
     )
-    factor: bpy.props.FloatProperty(name="Factor", default=0.5,
-                                    min=0.0, max=1.0)
-    clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=False)
-    size_error: bpy.props.StringProperty(options={'HIDDEN'})
+    factor: bpy.props.FloatProperty(name="Factor", default=0.5, min=0.0, max=1.0,
+                                    description="Lerp blend amount: 0 gives A, 1 gives B")
+    clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=False,
+                                         description="Limit the result to the 0..1 range")
+    size_error: bpy.props.StringProperty(options={'HIDDEN'}, description="Last size mismatch, shown on the node")
 
     _merged_inputs = (("A", ("A texture", "A channel")), ("B", ("B texture", "B channel")))
 
@@ -529,7 +542,7 @@ class SourceIOTextureMixNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureMixNode"
     bl_label = "Mix Textures"
 
-    size_error: bpy.props.StringProperty(options={'HIDDEN'})
+    size_error: bpy.props.StringProperty(options={'HIDDEN'}, description="Last size mismatch, shown on the node")
 
     def init(self, context):
         for name in ("A", "B"):
@@ -573,27 +586,31 @@ class SourceIOTextureMixNode(SourceIOTextureTreeNode):
 class SourceIOChannelRemapNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOChannelRemapNode"
     bl_label = "Remap (Channel)"
+    bl_description = "Map a channel from an input range to an output range, with gamma and an optional smooth curve"
 
-    in_min: bpy.props.FloatProperty(name="In Min", default=0.0,
-                                    soft_min=-10.0, soft_max=10.0)
-    in_max: bpy.props.FloatProperty(name="In Max", default=1.0,
-                                    soft_min=-10.0, soft_max=10.0)
-    out_min: bpy.props.FloatProperty(name="Out Min", default=0.0,
-                                     soft_min=-10.0, soft_max=10.0)
-    out_max: bpy.props.FloatProperty(name="Out Max", default=1.0,
-                                     soft_min=-10.0, soft_max=10.0)
-    gamma: bpy.props.FloatProperty(name="Gamma", default=1.0, min=1e-6,
-                                   soft_min=0.1, soft_max=4.0)
+    in_min: bpy.props.FloatProperty(name="In Min", default=0.0, soft_min=-10.0, soft_max=10.0,
+                                    description="Input value that maps to Out Min; above In Max reverses the channel")
+    in_max: bpy.props.FloatProperty(name="In Max", default=1.0, soft_min=-10.0, soft_max=10.0,
+                                    description="Input value that maps to Out Max")
+    out_min: bpy.props.FloatProperty(name="Out Min", default=0.0, soft_min=-10.0, soft_max=10.0,
+                                     description="Output value for an input at In Min")
+    out_max: bpy.props.FloatProperty(name="Out Max", default=1.0, soft_min=-10.0, soft_max=10.0,
+                                     description="Output value for an input at In Max")
+    gamma: bpy.props.FloatProperty(name="Gamma", default=1.0, min=1e-6, soft_min=0.1, soft_max=4.0,
+                                   description="Gamma of the value between the ranges; above 1 brightens the "
+                                               "midtones")
     curve: bpy.props.EnumProperty(
         name="Curve",
-        items=[('LINEAR', 'Linear', ''), ('SMOOTHSTEP', 'Smoothstep', ''),
-               ('SMOOTHER', 'Smootherstep', '')],
+        description="Shape of the transition from the output minimum to the maximum",
+        items=[('LINEAR', 'Linear', 'Straight line'),
+               ('SMOOTHSTEP', 'Smoothstep', 'Ease in and out'),
+               ('SMOOTHER', 'Smootherstep', 'Ease in and out more gently')],
         default='LINEAR'
     )
-    clamp_input: bpy.props.BoolProperty(name="Clamp Input 0..1",
-                                        default=True)
-    clamp_result: bpy.props.BoolProperty(name="Clamp Result 0..1",
-                                         default=False)
+    clamp_input: bpy.props.BoolProperty(name="Clamp Input 0..1", default=True,
+                                        description="Limit the input to the In Min to In Max range before remapping")
+    clamp_result: bpy.props.BoolProperty(name="Clamp Result 0..1", default=False,
+                                         description="Limit the result to the 0..1 range")
 
     def draw_buttons(self, context, layout):
         """Draw the node UI."""
@@ -645,12 +662,17 @@ class SourceIOChannelRemapNode(SourceIOTextureTreeNode):
 class SourceIONormalOpsNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIONormalOpsNode"
     bl_label = "Normal Map Ops"
+    bl_description = "Fix up a normal map: flip green, swap red and green, rebuild Z and renormalize"
 
-    flip_green: bpy.props.BoolProperty(name="Flip Green (DX/GL)",
-                                       default=False)
-    swap_rg: bpy.props.BoolProperty(name="Swap R/G", default=False)
-    renormalize: bpy.props.BoolProperty(name="Renormalize", default=True)
-    rebuild_z: bpy.props.BoolProperty(name="Rebuild Z", default=False)
+    flip_green: bpy.props.BoolProperty(name="Flip Green (DX/GL)", default=False,
+                                       description="Invert the green channel to convert between DirectX and OpenGL "
+                                                   "normal maps")
+    swap_rg: bpy.props.BoolProperty(name="Swap R/G", default=False,
+                                    description="Swap the red and green channels")
+    renormalize: bpy.props.BoolProperty(name="Renormalize", default=True,
+                                        description="Rescale every normal to unit length")
+    rebuild_z: bpy.props.BoolProperty(name="Rebuild Z", default=False,
+                                      description="Recompute blue (Z) from red and green, for two-channel normal maps")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "flip_green")
@@ -697,12 +719,15 @@ class SourceIONormalOpsNode(SourceIOTextureTreeNode):
 class SourceIOHeightToNormalNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOHeightToNormalNode"
     bl_label = "Height → Normal"
+    bl_description = "Generate a normal map from a height channel"
 
-    strength: bpy.props.FloatProperty(name="Strength", default=1.0,
-                                      soft_min=0.0, soft_max=10.0)
-    invert_y: bpy.props.BoolProperty(name="Invert Y", default=False)
-    preserve_scale: bpy.props.BoolProperty(name="Preserve Scale",
-                                           default=True)
+    strength: bpy.props.FloatProperty(name="Strength", default=1.0, soft_min=0.0, soft_max=10.0,
+                                      description="Slope multiplier; higher values give a steeper normal map")
+    invert_y: bpy.props.BoolProperty(name="Invert Y", default=False,
+                                     description="Invert the green (Y) channel of the result")
+    preserve_scale: bpy.props.BoolProperty(name="Preserve Scale", default=True,
+                                           description="Normalize the normals to unit length; off keeps the raw "
+                                                       "slope vectors")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "strength")
@@ -733,21 +758,24 @@ class SourceIOHeightToNormalNode(SourceIOTextureTreeNode):
 class SourceIONormalBlendNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIONormalBlendNode"
     bl_label = "Blend Normals"
+    bl_description = "Combine a detail normal map into a base normal map"
 
     method: bpy.props.EnumProperty(
         name="Method",
+        description="How the base and detail normals are combined",
         items=[
-            ('WHITEOUT', 'Whiteout', ''),
-            ('OVERLAY', 'Overlay', ''),
-            ('LATLONG', 'Lat/Long', '')
+            ('WHITEOUT', 'Whiteout', 'Add the X and Y of both normals and multiply their Z'),
+            ('OVERLAY', 'Overlay', 'Overlay-style blend of the two normals'),
+            ('LATLONG', 'Lat/Long', 'Blend the latitude and longitude angles of the two normals')
         ],
         default='WHITEOUT'
     )
 
-    factor: bpy.props.FloatProperty(name="Factor", default=1.0,
-                                    min=0.0, max=1.0)
-    renormalize: bpy.props.BoolProperty(name="Renormalize", default=True)
-    size_error: bpy.props.StringProperty(options={'HIDDEN'})
+    factor: bpy.props.FloatProperty(name="Factor", default=1.0, min=0.0, max=1.0,
+                                    description="How much of the detail normal map is applied; 0 keeps the base")
+    renormalize: bpy.props.BoolProperty(name="Renormalize", default=True,
+                                        description="Rescale every blended normal to unit length")
+    size_error: bpy.props.StringProperty(options={'HIDDEN'}, description="Last size mismatch, shown on the node")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "method", text="")
@@ -787,14 +815,17 @@ class SourceIONormalBlendNode(SourceIOTextureTreeNode):
 class SourceIOColorSpaceNode(_AutoKindNode, SourceIOTextureTreeNode):
     bl_idname = "SourceIOColorSpaceNode"
     bl_label = "Color Space"
+    bl_description = "Convert a texture or channel between sRGB and linear colour"
 
     direction: bpy.props.EnumProperty(
         name="Direction",
-        items=[('SRGB2LIN', 'sRGB → Linear', ''),
-               ('LIN2SRGB', 'Linear → sRGB', '')],
+        description="Conversion direction; the alpha of a texture is left unchanged",
+        items=[('SRGB2LIN', 'sRGB → Linear', 'Decode sRGB values to linear'),
+               ('LIN2SRGB', 'Linear → sRGB', 'Encode linear values as sRGB')],
         default='SRGB2LIN'
     )
-    clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=True)
+    clamp_result: bpy.props.BoolProperty(name="Clamp 0..1", default=True,
+                                         description="Limit the result to the 0..1 range")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "direction", text="")
@@ -846,6 +877,7 @@ class SourceIOTextureResizeNode(_AutoKindNode, SourceIOTextureTreeNode):
 
     filter: bpy.props.EnumProperty(
         name="Filter",
+        description="Resampling method used to reach the new size",
         items=[('NEAREST', 'Nearest', 'Copy the nearest source pixel'),
                ('BILINEAR', 'Bilinear',
                 'Interpolate the four nearest source pixels')],
@@ -883,12 +915,14 @@ class SourceIOTextureTileNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTextureTileNode"
     bl_label = "Tile Texture"
 
-    tiles_x: bpy.props.IntProperty(name="Tiles X", default=1, min=1)
-    tiles_y: bpy.props.IntProperty(name="Tiles Y", default=1, min=1)
+    tiles_x: bpy.props.IntProperty(name="Tiles X", default=1, min=1, description="Copies across the width")
+    tiles_y: bpy.props.IntProperty(name="Tiles Y", default=1, min=1, description="Copies down the height")
     resample: bpy.props.BoolProperty(
         name="Resize Output", description="Bilinearly resample to an exact resolution")
-    output_width: bpy.props.IntProperty(name="Width", default=1024, min=1)
-    output_height: bpy.props.IntProperty(name="Height", default=1024, min=1)
+    output_width: bpy.props.IntProperty(name="Width", default=1024, min=1,
+                                        description="Width in pixels of the resampled output")
+    output_height: bpy.props.IntProperty(name="Height", default=1024, min=1,
+                                         description="Height in pixels of the resampled output")
 
     def init(self, context):
         self.inputs.new('SourceIOTextureSocket', "texture")
@@ -971,13 +1005,15 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
     """
     bl_idname = "SourceIOPBRToPhongNode"
     bl_label = "PBR to Phong"
+    bl_description = ("Turn roughness, metalness and a normal map into a $phongexponenttexture and a $bumpmap "
+                      "carrying the specular mask")
 
     exponent_mode: bpy.props.EnumProperty(name="Exponent", items=(
         ("PHYSICAL", "GGX matched",
          "Phong exponent matching GGX: n = (2 / roughness^4 - 2) / 4 "
          "(Source raises R.L, not N.H, so the Blinn exponent is divided by 4)"),
         ("LINEAR", "Linear gloss", "Exponent channel = 1 - roughness"),
-    ), default="PHYSICAL")
+    ), default="PHYSICAL", description="How roughness becomes the Phong exponent in the red channel")
     max_exponent: bpy.props.FloatProperty(
         name="Max exponent", default=150.0, min=1.0, max=150.0,
         description="Exponent written for perfectly smooth texels")
@@ -1001,7 +1037,7 @@ class SourceIOPBRToPhongNode(SourceIOTextureTreeNode):
         name="Mask gloss reference", default=1.0, min=0.001, max=1.0,
         description="Gloss (1 - roughness) at which that factor reaches 1; glossier "
                     "texels clamp at 1")
-    size_error: bpy.props.StringProperty(options={'HIDDEN'})
+    size_error: bpy.props.StringProperty(options={'HIDDEN'}, description="Last size mismatch, shown on the node")
 
     def init(self, context):
         self.width = 200
@@ -1068,9 +1104,11 @@ class SourceIOSolidColorNode(SourceIOTextureTreeNode):
     straight into VTF Output. The colour is stored as shown (like an 8-bit image)."""
     bl_idname = "SourceIOSolidColorNode"
     bl_label = "Solid Color"
+    bl_description = "A single-colour texture that takes the size of the textures it is combined with"
 
     color: bpy.props.FloatVectorProperty(name="Color", subtype='COLOR_GAMMA', size=4, min=0.0, max=1.0,
-                                         default=(1.0, 1.0, 1.0, 1.0))
+                                         default=(1.0, 1.0, 1.0, 1.0),
+                                         description="Colour and alpha, stored as shown like an 8-bit image")
 
     def init(self, context):
         self.outputs.new('SourceIOTextureSocket', "texture")
@@ -1098,11 +1136,16 @@ class SourceIOColorRampNode(SourceIOTextureTreeNode):
     elsewhere. Sampled at texel centres; set Clamp S/T on the VTF Output of a lookup texture."""
     bl_idname = "SourceIOColorRampNode"
     bl_label = "Color Ramp"
+    bl_description = "Generate a horizontal colour-ramp texture, such as a $lightwarptexture"
 
-    ramp: bpy.props.PointerProperty(type=bpy.types.Texture, options={'HIDDEN'})
-    texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192)
-    texture_height: bpy.props.IntProperty(name="Height", default=16, min=1, max=8192)
-    color_space: bpy.props.EnumProperty(name="Store", items=(
+    ramp: bpy.props.PointerProperty(type=bpy.types.Texture, options={'HIDDEN'},
+                                    description="Hidden texture that stores this node's colour ramp")
+    texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192,
+                                         description="Width of the generated texture in pixels")
+    texture_height: bpy.props.IntProperty(name="Height", default=16, min=1, max=8192,
+                                          description="Height of the generated texture in pixels; every row is "
+                                                      "the same")
+    color_space: bpy.props.EnumProperty(name="Store", description="How the ramp values are written", items=(
         ('LINEAR', "Linear values",
          "Write the ramp's values unchanged: Source reads warp textures without sRGB decoding"),
         ('SRGB', "As shown", "Encode the ramp to sRGB like the widget shows it, for colour textures"),
@@ -1190,12 +1233,16 @@ class SourceIOPhongWarpNode(SourceIOTextureTreeNode):
     (or any texture: its middle row); set Clamp S/T on the VTF Output."""
     bl_idname = "SourceIOPhongWarpNode"
     bl_label = "Phong Warp"
+    bl_description = "Build a $phongwarptexture from colour ramps placed at $phongfresnelranges values"
     # Ramps render at this node's width instead of their own size
     accepts_procedural = True
 
-    ramp_count: bpy.props.IntProperty(name="Ramps", default=2, min=1, max=16, update=_sync_ramp_inputs)
-    texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192)
-    texture_height: bpy.props.IntProperty(name="Height", default=256, min=1, max=8192)
+    ramp_count: bpy.props.IntProperty(name="Ramps", default=2, min=1, max=16, update=_sync_ramp_inputs,
+                                      description="Number of Ramp and Fresnel input pairs blended down the texture")
+    texture_width: bpy.props.IntProperty(name="Width", default=256, min=1, max=8192,
+                                         description="Width of the generated texture in pixels (the highlight axis)")
+    texture_height: bpy.props.IntProperty(name="Height", default=256, min=1, max=8192,
+                                          description="Height of the generated texture in pixels (the Fresnel axis)")
 
     def init(self, context):
         self.width = 200

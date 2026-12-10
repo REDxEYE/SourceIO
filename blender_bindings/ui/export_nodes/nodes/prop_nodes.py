@@ -28,6 +28,8 @@ from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import SourceIOMo
 
 
 class PropSocket(NodeSocket):
+    """Base socket of the model export graph."""
+
     bl_label = "Model socket"
     color = (0.35, 0.55, 0.75, 1.0)
 
@@ -39,41 +41,57 @@ class PropSocket(NodeSocket):
 
 
 class SourceIOModelEntrySocket(PropSocket):
+    """A $model/$body entry sent to the model output."""
+
     bl_idname = "SourceIOModelEntrySocket"
     bl_label = "Model entry"
 
 
 class SourceIOPropLodSocket(PropSocket):
+    """A $lod replacement sent to the model output."""
+
     bl_idname = "SourceIOPropLodSocket"
     bl_label = "LOD"
 
 
 class SourceIOPropCollisionSocket(PropSocket):
+    """A $collisionmodel/$collisionjoints block sent to the model output."""
+
     bl_idname = "SourceIOPropCollisionSocket"
     bl_label = "Collision"
 
 
 class SourceIOPropAttachmentSocket(PropSocket):
+    """A $attachment sent to the model output."""
+
     bl_idname = "SourceIOPropAttachmentSocket"
     bl_label = "Attachment"
 
 
 class SourceIOPropHitboxSocket(PropSocket):
+    """A $hbox hitbox sent to the model output."""
+
     bl_idname = "SourceIOPropHitboxSocket"
     bl_label = "Hitbox"
 
 
 class SourceIOPropIdleSocket(PropSocket):
+    """The idle $sequence sent to the model output."""
+
     bl_idname = "SourceIOPropIdleSocket"
     bl_label = "Idle sequence"
 
 
 class SourceIOPropRawQcSocket(PropSocket):
+    """Raw QC lines sent to the model output."""
+
     bl_idname = "SourceIOPropRawQcSocket"
     bl_label = "Raw QC"
 
 
 class SourceIOEyeballSocket(PropSocket):
+    """An eyeball sent to a model entry."""
+
     bl_idname = "SourceIOEyeballSocket"
     bl_label = "Eyeball"
 
@@ -81,26 +99,34 @@ class SourceIOEyeballSocket(PropSocket):
 class SourceIOPropGeometryNode(_PropNode, Node):
     bl_idname = "SourceIOPropGeometryNode"
     bl_label = "Geometry"
+    bl_description = "Mesh object or collection to export as DMX/SMD geometry for a model entry, bodygroup or LOD"
 
     source_type: bpy.props.EnumProperty(name="Source", items=(
         ("OBJECT", "Object", ""), ("COLLECTION", "Collection", "")),
+        description="Export a single object or all meshes of a collection as this geometry",
         update=lambda self, context: self._autofill_rig())
     obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object,
                                    poll=lambda self, obj: obj.type in {'MESH', 'CURVE'},
+                                   description="Mesh or curve object to export",
                                    update=lambda self, context: self._autofill_rig())
     collection: bpy.props.PointerProperty(name="Mesh collection", type=bpy.types.Collection,
+                                          description="Collection whose mesh and curve objects are exported",
                                           update=lambda self, context: self._autofill_rig())
     rig: bpy.props.PointerProperty(
         name="Rig",
         description="Armature for weighted meshes without an armature "
                     "parent or modifier",
         type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE")
-    auto_rig: bpy.props.PointerProperty(type=bpy.types.Object, options={'HIDDEN'})
+    auto_rig: bpy.props.PointerProperty(
+        type=bpy.types.Object, options={'HIDDEN'},
+        description="Armature found automatically from the mesh's armature modifier")
     basename: bpy.props.StringProperty(
         name="Export basename",
         description="Leave blank to use the selected object or collection "
                     "name")
-    subdir: bpy.props.StringProperty(name="Export subdirectory")
+    subdir: bpy.props.StringProperty(
+        name="Export subdirectory",
+        description="Folder under the model's mesh folder where the geometry file is written")
     auto_merge: bpy.props.BoolProperty(
         name="Auto-merge collection",
         description="Combine collection meshes into one DMX mesh",
@@ -109,13 +135,15 @@ class SourceIOPropGeometryNode(_PropNode, Node):
         name="Stereo balance groups",
         description="One object_name=vertex_group per line")
     stereo_balance_groups_text: bpy.props.PointerProperty(
-        name="Stereo groups Text", type=bpy.types.Text)
+        name="Stereo groups Text", type=bpy.types.Text,
+        description="Text block with stereo balance lines, used instead of the field above")
     vertex_animation_ranges: bpy.props.StringProperty(
         name="Vertex animation ranges",
         description="One clip start end [sequence] per line; end is "
                     "exclusive")
     vertex_animation_ranges_text: bpy.props.PointerProperty(
-        name="Vertex animation Text", type=bpy.types.Text)
+        name="Vertex animation Text", type=bpy.types.Text,
+        description="Text block with vertex animation lines, used instead of the field above")
 
     def _autofill_rig(self):
         if self.rig is not None and self.rig != self.auto_rig:
@@ -240,36 +268,47 @@ class SourceIOPropGeometryNode(_PropNode, Node):
 
 
 class SourceIO_PG_FlexController(PropertyGroup):
-    raw_name: bpy.props.StringProperty(name="Shape key")
-    second_raw_name: bpy.props.StringProperty(name="Second shape key")
+    """One flex controller of a model entry, built from shape keys."""
+
+    raw_name: bpy.props.StringProperty(name="Shape key", description="Shape key driven by this controller")
+    second_raw_name: bpy.props.StringProperty(
+        name="Second shape key", description="Optional second shape key, for a multi-shape controller")
     stereo: bpy.props.BoolProperty(
         name="Stereo",
         description="Split the controller using DMX balance values")
     eyelid: bpy.props.BoolProperty(name="Eyelid",
                                    description="Enable eyelid tracking")
-    minimum: bpy.props.FloatProperty(name="Minimum", default=0.0)
-    maximum: bpy.props.FloatProperty(name="Maximum", default=1.0)
-    wrinkle_scale: bpy.props.FloatProperty(name="Wrinkle scale", default=0.0)
+    minimum: bpy.props.FloatProperty(
+        name="Minimum", default=0.0, description="Lowest value of the flex controller slider (flexMin)")
+    maximum: bpy.props.FloatProperty(
+        name="Maximum", default=1.0, description="Highest value of the flex controller slider (flexMax)")
+    wrinkle_scale: bpy.props.FloatProperty(
+        name="Wrinkle scale", default=0.0, description="Scale of the wrinkle delta written for the shape key")
     second_wrinkle_scale: bpy.props.FloatProperty(
-        name="Second wrinkle scale", default=0.0)
+        name="Second wrinkle scale", default=0.0,
+        description="Scale of the wrinkle delta written for the second shape key")
 
 
 class SourceIOModelEntryNode(_PropNode, Node):
     bl_idname = "SourceIOModelEntryNode"
     bl_label = "Model entry"
+    bl_description = "One $model or $body line of the QC, with its geometry, eyeballs and flex rules"
 
-    entry_name: bpy.props.StringProperty(name="Entry name", default="studio")
+    entry_name: bpy.props.StringProperty(
+        name="Entry name", default="studio", description="Name written after $model or $body in the QC")
     directive: bpy.props.EnumProperty(name="Directive", items=(
         ("MODEL", "$model", "Model entry"),
         ("BODY", "$body", "Shortcut model entry"),
-    ), default="MODEL")
+    ), default="MODEL", description="QC directive used for this entry")
     flex_controller_text: bpy.props.PointerProperty(
         name="DMX flex controllers",
         description="Advanced KeyValues2 flex controller/rule Text",
         type=bpy.types.Text)
     flex_controllers: bpy.props.CollectionProperty(
-        type=SourceIO_PG_FlexController)
-    flex_controller_index: bpy.props.IntProperty(default=0, min=0)
+        type=SourceIO_PG_FlexController,
+        description="Flex controllers built directly from shape keys; unused when Flex Rules is linked")
+    flex_controller_index: bpy.props.IntProperty(
+        default=0, min=0, description="Index of the active flex controller")
 
     def init(self, context):
         self.width = 200
@@ -316,8 +355,10 @@ class SourceIOModelEntryNode(_PropNode, Node):
 class SourceIOEyeballNode(_PropNode, Node):
     bl_idname = "SourceIOEyeballNode"
     bl_label = "Eyeball"
+    bl_description = "Eyeball of a $model entry, written as a QC eyeball line"
 
-    eyeball_name: bpy.props.StringProperty(name="Name", default="righteye")
+    eyeball_name: bpy.props.StringProperty(
+        name="Name", default="righteye", description="Name written after eyeball in the QC")
     armature: bpy.props.PointerProperty(
         name="Armature", type=bpy.types.Object,
         poll=lambda self, obj: obj.type == "ARMATURE",
@@ -388,6 +429,7 @@ class SourceIOEyeballNode(_PropNode, Node):
 class SourceIOPropBlankNode(_PropNode, Node):
     bl_idname = "SourceIOPropBlankNode"
     bl_label = "Blank bodygroup choice"
+    bl_description = "Bodygroup choice that shows nothing (QC blank)"
 
     def init(self, context):
         self.outputs.new("SourceIOObjectSocket", "Blank")
@@ -402,8 +444,10 @@ class SourceIOPropBlankNode(_PropNode, Node):
 class SourceIOPropBodygroupNode(_PropNode, Node):
     bl_idname = "SourceIOPropBodygroupNode"
     bl_label = "Bodygroup"
+    bl_description = "A $bodygroup block listing the geometry choices, in order"
 
-    bodygroup_name: bpy.props.StringProperty(name="Bodygroup name")
+    bodygroup_name: bpy.props.StringProperty(
+        name="Bodygroup name", description="Name written after $bodygroup in the QC")
 
     def init(self, context):
         self.inputs.new("SourceIOObjectSocket", "Choices",
@@ -422,12 +466,14 @@ class SourceIOPropBodygroupNode(_PropNode, Node):
 class SourceIOPropSkinFamilyNode(_PropNode, Node):
     bl_idname = "SourceIOPropSkinFamilyNode"
     bl_label = "Skin family"
+    bl_description = "Skin families of the $texturegroup, each a list of replacement materials"
 
     material_names: bpy.props.StringProperty(
         name="Replacement VMT names (one per line)",
         description="Ordered material names, without .vmt or directories")
     material_names_text: bpy.props.PointerProperty(
-        name="Replacement names text", type=bpy.types.Text)
+        name="Replacement names text", type=bpy.types.Text,
+        description="Text block with one replacement VMT name per line, used instead of the field above")
 
     def init(self, context):
         self.inputs.new("SourceIOMaterialSocket", "Materials",
@@ -456,10 +502,13 @@ class SourceIOPropSkinFamilyNode(_PropNode, Node):
 class SourceIOPropLodNode(_PropNode, Node):
     bl_idname = "SourceIOPropLodNode"
     bl_label = "LOD"
+    bl_description = "Replace one mesh with a cheaper one at a distance ($lod replacemodel or $shadowlod)"
 
-    distance: bpy.props.FloatProperty(name="Switch distance", default=20.0,
-                                      min=0.0)
-    shadow: bpy.props.BoolProperty(name="Shadow LOD", default=False)
+    distance: bpy.props.FloatProperty(
+        name="Switch distance", default=20.0, min=0.0,
+        description="Distance at which the replacement mesh is used ($lod value)")
+    shadow: bpy.props.BoolProperty(
+        name="Shadow LOD", default=False, description="Use the replacement mesh for shadows ($shadowlod)")
 
     def init(self, context):
         self.inputs.new("SourceIOObjectSocket", "Original mesh")
@@ -483,20 +532,25 @@ class SourceIOPropLodNode(_PropNode, Node):
 class SourceIOPropCollisionNode(_PropNode, Node):
     bl_idname = "SourceIOPropCollisionNode"
     bl_label = "Collision"
+    bl_description = "Physics mesh of the model ($collisionmodel or $collisionjoints)"
 
-    mass: bpy.props.FloatProperty(name="Mass", default=1.0, min=0.0)
-    concave: bpy.props.BoolProperty(name="Concave")
+    mass: bpy.props.FloatProperty(
+        name="Mass", default=1.0, min=0.0, description="Total mass of the physics model ($mass)")
+    concave: bpy.props.BoolProperty(
+        name="Concave", description="Keep the collision mesh concave instead of one convex hull ($concave)")
     mode: bpy.props.EnumProperty(name="Mode", items=(
         ("MODEL", "$collisionmodel", "Static collision geometry"),
         ("JOINTS", "$collisionjoints",
          "Per-bone convex hulls for a skinned model"),
-    ), default="MODEL")
+    ), default="MODEL", description="Static collision mesh, or per-bone hulls for a skinned model")
     joint_qc: bpy.props.StringProperty(
         name="Joint QC directives",
         description="Optional caller-authored QC directives inside "
                     "$collisionjoints")
     joint_qc_text: bpy.props.PointerProperty(name="Joint QC text block",
-                                             type=bpy.types.Text)
+                                             type=bpy.types.Text,
+                                             description="Text block with joint QC directives, used instead "
+                                                         "of the field above")
 
     def init(self, context):
         self.inputs.new("SourceIOObjectSocket", "Geometry")
@@ -522,20 +576,22 @@ class SourceIOPropCollisionNode(_PropNode, Node):
 class SourceIOPropAttachmentNode(_PropNode, Node):
     bl_idname = "SourceIOPropAttachmentNode"
     bl_label = "Attachment"
+    bl_description = "Named point on a bone that the game uses to attach effects or other models ($attachment)"
 
-    attachment_name: bpy.props.StringProperty(name="Name")
+    attachment_name: bpy.props.StringProperty(name="Name", description="Name written after $attachment in the QC")
     armature: bpy.props.PointerProperty(
         name="Armature", type=bpy.types.Object,
         poll=lambda self, obj: obj.type == "ARMATURE",
         description="Used to pick the bone and to place the empty relative "
                     "to it")
-    bone: bpy.props.StringProperty(name="Bone", default="root")
+    bone: bpy.props.StringProperty(name="Bone", default="root", description="Bone the attachment follows")
     empty: bpy.props.PointerProperty(
         name="Empty", type=bpy.types.Object,
         description="Object marking the attachment; its rest pose transform "
                     "relative to the bone replaces Position and Rotation")
     position: bpy.props.FloatVectorProperty(
-        name="Position", size=3, subtype="TRANSLATION")
+        name="Position", size=3, subtype="TRANSLATION",
+        description="Attachment offset from the bone, in Source units (model scale applies)")
     rotation: bpy.props.FloatVectorProperty(
         name="Rotation", size=3, subtype="EULER",
         description="QC angles: pitch (around Y), yaw (around Z) and roll "
@@ -588,11 +644,16 @@ class SourceIOPropAttachmentNode(_PropNode, Node):
 class SourceIOPropHitboxNode(_PropNode, Node):
     bl_idname = "SourceIOPropHitboxNode"
     bl_label = "Hitbox"
+    bl_description = "Axis-aligned hit box on a bone ($hbox)"
 
-    group: bpy.props.IntProperty(name="Group", min=0)
-    bone: bpy.props.StringProperty(name="Bone", default="root")
-    minimum: bpy.props.FloatVectorProperty(name="Minimum", size=3)
-    maximum: bpy.props.FloatVectorProperty(name="Maximum", size=3)
+    group: bpy.props.IntProperty(
+        name="Group", min=0, description="Hit group number, e.g. 0 generic, 1 head, 2 chest ($hbox group)")
+    bone: bpy.props.StringProperty(
+        name="Bone", default="root", description="Bone the hit box follows")
+    minimum: bpy.props.FloatVectorProperty(
+        name="Minimum", size=3, description="Corner of the box with the smallest coordinates, in bone space")
+    maximum: bpy.props.FloatVectorProperty(
+        name="Maximum", size=3, description="Corner of the box with the largest coordinates, in bone space")
 
     def init(self, context):
         self.outputs.new("SourceIOPropHitboxSocket", "Hitbox")
@@ -609,10 +670,13 @@ class SourceIOPropHitboxNode(_PropNode, Node):
 class SourceIOPropIdleNode(_PropNode, Node):
     bl_idname = "SourceIOPropIdleNode"
     bl_label = "Idle sequence"
+    bl_description = "Single-frame $sequence that gives the model an idle pose"
 
     sequence_name: bpy.props.StringProperty(name="Sequence name",
-                                            default="idle")
-    fps: bpy.props.FloatProperty(name="FPS", default=1.0, min=0.001)
+                                            default="idle",
+                                            description="Name written after $sequence in the QC")
+    fps: bpy.props.FloatProperty(
+        name="FPS", default=1.0, min=0.001, description="Frame rate of the idle sequence (fps)")
 
     def init(self, context):
         self.inputs.new("SourceIOObjectSocket", "Geometry")
@@ -629,6 +693,8 @@ class SourceIOPropIdleNode(_PropNode, Node):
 
 
 class SourceIOBoneNamesSocket(PropSocket):
+    """A table of Blender to exported bone names."""
+
     bl_idname = "SourceIOBoneNamesSocket"
     bl_label = "Bone names"
 
@@ -636,6 +702,7 @@ class SourceIOBoneNamesSocket(PropSocket):
 class SourceIOBoneRenameNode(_PropNode, Node):
     bl_idname = "SourceIOBoneRenameNode"
     bl_label = "Bone rename table"
+    bl_description = "Rename bones on export from a 'Blender name = exported name' table"
 
     table: bpy.props.PointerProperty(
         name="Rename table", type=bpy.types.Text,
@@ -663,12 +730,14 @@ class SourceIOBoneRenameNode(_PropNode, Node):
 class SourceIOPropRawQcNode(_PropNode, Node):
     bl_idname = "SourceIOPropRawQcNode"
     bl_label = "Raw QC"
+    bl_description = "QC lines written verbatim into the generated QC"
 
     snippet: bpy.props.StringProperty(
         name="QC lines",
         description="Emitted verbatim after typed directives")
     snippet_text: bpy.props.PointerProperty(name="QC text block",
-                                            type=bpy.types.Text)
+                                            type=bpy.types.Text,
+                                            description="Text block with QC lines, used instead of the field above")
 
     def init(self, context):
         self.outputs.new("SourceIOPropRawQcSocket", "QC")
@@ -703,32 +772,41 @@ def _compiled_preview():
 class SourceIOPropModelNode(_PropNode, Node):
     bl_idname = "SourceIOPropModelNode"
     bl_label = "Source 1 model output"
+    bl_description = "Final model output: collects the graph into a QC, writes meshes, materials and compiles the MDL"
 
     model_path: bpy.props.StringProperty(
         name="Model path", description="Game-relative models/.../*.mdl")
-    mostlyopaque: bpy.props.BoolProperty(name="$mostlyopaque", default=True)
-    ambientboost: bpy.props.BoolProperty(name="$ambientboost", default=True)
-    static_prop: bpy.props.BoolProperty(name="$staticprop")
+    mostlyopaque: bpy.props.BoolProperty(
+        name="$mostlyopaque", default=True,
+        description="Treat the model as mostly opaque, so it is not depth-sorted as translucent")
+    ambientboost: bpy.props.BoolProperty(
+        name="$ambientboost", default=True, description="Boost the ambient lighting of the model")
+    static_prop: bpy.props.BoolProperty(
+        name="$staticprop", description="Make the model a static prop: bones are flattened and it cannot animate")
     material_dirs: bpy.props.StringProperty(
         name="$cdmaterials paths",
         description="One material-root-relative path per line")
     material_dirs_text: bpy.props.PointerProperty(
-        name="$cdmaterials text block", type=bpy.types.Text)
-    content_root: bpy.props.StringProperty(name="Content root",
-                                           subtype="DIR_PATH")
-    game_root: bpy.props.StringProperty(name="Game root", subtype="DIR_PATH")
+        name="$cdmaterials text block", type=bpy.types.Text,
+        description="Text block with one $cdmaterials path per line, used instead of the field above")
+    content_root: bpy.props.StringProperty(
+        name="Content root", subtype="DIR_PATH",
+        description="Folder where the QC, meshes and materialsrc files are written")
+    game_root: bpy.props.StringProperty(
+        name="Game root", subtype="DIR_PATH",
+        description="Game folder (the one with gameinfo.txt) that receives the compiled model and VMT/VTF files")
     geometry_format: bpy.props.EnumProperty(name="Geometry format", items=(
         ("DMX", "DMX", "Export DMX using SourceIO's native exporter"),
         ("SMD", "SMD", "Export SMD using SourceIO's native exporter"),
-    ), default="DMX")
+    ), default="DMX", description="Mesh file format written for studiomdl")
     dmx_encoding_version: bpy.props.EnumProperty(
         name="DMX encoding version", items=(
             ("2", "2", ""), ("3", "3", ""), ("4", "4", ""), ("5", "5", ""),
-        ), default="2")
+        ), default="2", description="DMX file encoding version of the exported meshes")
     dmx_model_version: bpy.props.EnumProperty(
         name="DMX model version", items=(
             ("1", "1", ""), ("15", "15", ""), ("18", "18", ""),
-        ), default="1")
+        ), default="1", description="DMX model format version of the exported meshes")
     dmx_trim_weights: bpy.props.BoolProperty(
         name="Limit weights to 3 bones", default=True,
         description="Keep the three strongest bone weights of every vertex "
@@ -737,7 +815,7 @@ class SourceIOPropModelNode(_PropNode, Node):
     dmx_up_axis: bpy.props.EnumProperty(name="Geometry up axis", items=(
         ("Z", "Z up", "Blender coordinates"),
         ("Y", "Y up", "Rotate Blender Z-up coordinates to Y-up"),
-    ), default="Z")
+    ), default="Z", description="Up axis of the exported geometry; Y up rotates Blender's Z-up coordinates")
     native_settings_confirmed: bpy.props.BoolProperty(
         name="Native settings reviewed",
         description="Confirm up axis, collection merge and triangulation "
@@ -754,11 +832,11 @@ class SourceIOPropModelNode(_PropNode, Node):
         ("DIRECT", "Direct export (built-in)",
          "Build the model in memory and compile it with SourceIO's bundled studiomdl: no QC or mesh files are "
          "written. Use Check direct export for what it can't build yet"),
-    ), default="COMMAND")
+    ), default="COMMAND", description="Tool used to compile the QC into an MDL")
     # Last direct export check: one "SEVERITY\tmessage" line per issue
-    direct_issues: bpy.props.StringProperty()
-    direct_checked: bpy.props.BoolProperty()
-    texture_issues: bpy.props.StringProperty()
+    direct_issues: bpy.props.StringProperty(description="Result lines of the last direct export check")
+    direct_checked: bpy.props.BoolProperty(description="Whether a direct export check has been run")
+    texture_issues: bpy.props.StringProperty(description="Problems reported by the last texture export")
     fit_weight_poses: bpy.props.IntProperty(
         name="Fit weight poses", default=24, min=0, soft_max=200,
         description="Built-in and direct export: sample poses for both fitting and testing "
@@ -766,10 +844,12 @@ class SourceIOPropModelNode(_PropNode, Node):
     compiler_command: bpy.props.StringProperty(
         name="Compiler command",
         description="Argument template with {game} and {qc}")
-    bst_engine_root: bpy.props.StringProperty(name="BST engine root",
-                                              subtype="DIR_PATH")
-    auto_idle: bpy.props.BoolProperty(name="Simple idle sequence",
-                                      default=True)
+    bst_engine_root: bpy.props.StringProperty(
+        name="BST engine root", subtype="DIR_PATH",
+        description="Engine bin folder containing studiomdl.exe for the Blender Source Tools backend")
+    auto_idle: bpy.props.BoolProperty(
+        name="Simple idle sequence", default=True,
+        description="Add an idle $sequence from the first model entry's geometry when no Idle node is linked")
     use_export_cache: bpy.props.BoolProperty(
         name="Use export cache", default=True,
         description="Only re-export meshes and textures whose inputs "
@@ -826,8 +906,9 @@ class SourceIOPropModelNode(_PropNode, Node):
         items=(('HLMV', "HLMV preview", "HLMV renders the model offscreen and the 3D view shows its frame"),
                ('GPU', "Preview", "Experimental: Blender's GPU draws the compiled model with SFM's shaders "
                                   "(no jiggle simulation)")),
-        update=lambda self, context: _compiled_preview().preview_toggled(self, context))
-    compiled_preview_error: bpy.props.StringProperty()
+        update=lambda self, context: _compiled_preview().preview_toggled(self, context),
+        description="Renderer used to show the compiled model in the 3D view")
+    compiled_preview_error: bpy.props.StringProperty(description="Last compiled preview error")
 
     def init(self, context):
         self.width = 290

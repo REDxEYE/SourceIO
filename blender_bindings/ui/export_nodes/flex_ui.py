@@ -14,14 +14,16 @@ class SourceIO_OP_EditFlexSequence(Operator):
     bl_idname = "sourceio.edit_flex_sequence"
     bl_label = "Edit flex sequence"
     bl_options = {'UNDO', 'INTERNAL'}
-
-    node_name: bpy.props.StringProperty()
-    index: bpy.props.IntProperty(default=-1)
-    action: bpy.props.EnumProperty(items=(
-        ('ADD', "Add", "Append a shape key"),
-        ('REMOVE', "Remove", "Remove this shape key"),
-        ('UP', "Move up", "Move this shape key earlier"),
-        ('DOWN', "Move down", "Move this shape key later")))
+    bl_description = 'Add, remove or reorder a shape key of the flex sequence rule'
+    node_name: bpy.props.StringProperty(description='Name of the flex sequence rule node to edit')
+    index: bpy.props.IntProperty(description='Position of the shape key in the sequence', default=-1)
+    action: bpy.props.EnumProperty(
+        description='How to change the sequence of shape keys',
+        items=(
+            ('ADD', "Add", "Append a shape key"),
+            ('REMOVE', "Remove", "Remove this shape key"),
+            ('UP', "Move up", "Move this shape key earlier"),
+            ('DOWN', "Move down", "Move this shape key later")))
 
     def execute(self, context):
         tree = getattr(context.space_data, 'edit_tree', None)
@@ -57,6 +59,7 @@ def _edit_tree(context):
 class SourceIO_OP_GenerateFlexRules(bpy.types.Operator):
     bl_idname = 'sourceio.generate_flex_rules'
     bl_label = 'Generate flex rule graph'
+    bl_description = 'Create a flex rule graph from the shape keys and DMX flex controllers of this model entry'
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -91,7 +94,9 @@ class SourceIO_OP_SyncFlexRules(bpy.types.Operator):
     bl_description = ('Follow shape-key renames and deletions; with Create, '
                       'add rule nodes for unruled shapes')
     bl_options = {'REGISTER', 'UNDO'}
-    create: bpy.props.BoolProperty(name='Create missing rules', default=False)
+    create: bpy.props.BoolProperty(
+        name='Create missing rules', default=False,
+        description='Add rule nodes for shape keys that have no flex rule yet')
 
     @classmethod
     def poll(cls, context):
@@ -111,8 +116,11 @@ class SourceIO_OP_SyncFlexRules(bpy.types.Operator):
 class SourceIO_OP_EditFlexGroup(bpy.types.Operator):
     bl_idname = 'sourceio.edit_flex_group'
     bl_label = 'Edit flex rule group'
+    bl_description = 'Enter the flex rule group of this node, or go back to the model graph'
     action: bpy.props.EnumProperty(
-        items=(('ENTER', 'Enter', ''), ('BACK', 'Back', '')))
+        description='Enter the flex rule group or go back to the model graph',
+        items=(('ENTER', 'Enter', 'Open the flex rule group of this node'),
+               ('BACK', 'Back', 'Return to the model graph that contains the group')))
 
     @classmethod
     def poll(cls, context):
@@ -155,6 +163,7 @@ class NODE_PT_sourceio_flex_rule_graph(Panel):
     bl_region_type = 'UI'
     bl_category = 'Group'
     bl_label = 'Flex rules'
+    bl_description = 'Generate, sync or open the flex rules of the selected node'
 
     @classmethod
     def poll(cls, context):
@@ -191,6 +200,7 @@ class NODE_PT_sourceio_flex_group_navigation(Panel):
     bl_region_type = 'UI'
     bl_category = 'Group'
     bl_label = 'Flex group navigation'
+    bl_description = 'Return from a flex rule group to the model graph'
 
     @classmethod
     def poll(cls, context):
@@ -220,8 +230,9 @@ class SOURCEIO_OT_refresh_flex_drivers(bpy.types.Operator):
     bl_description = "Rebuild the shape key drivers and sliders from the current flex rules"
     bl_options = {'REGISTER', 'UNDO'}
 
-    tree_name: bpy.props.StringProperty(options={'HIDDEN'})
-    node_name: bpy.props.StringProperty(options={'HIDDEN'})
+    tree_name: bpy.props.StringProperty(description='Name of the node tree that holds the Flex rules node',
+                                        options={'HIDDEN'})
+    node_name: bpy.props.StringProperty(description='Name of the Flex rules node to refresh', options={'HIDDEN'})
 
     def execute(self, context):
         tree = bpy.data.node_groups.get(self.tree_name)

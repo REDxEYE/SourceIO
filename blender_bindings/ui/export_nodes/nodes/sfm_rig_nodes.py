@@ -24,24 +24,28 @@ def _pole(obj):
 
 
 class SourceIOSfmRigSocket(PropSocket):
+    """The finished SFM IK rig, written next to the model as a rig script"""
     bl_idname = "SourceIOSfmRigSocket"
     bl_label = "SFM IK rig"
     color = (0.25, 0.75, 0.55, 1.0)
 
 
 class SourceIOSfmIkChainSocket(PropSocket):
+    """An IK limb (chain, arm or leg) of the SFM rig"""
     bl_idname = "SourceIOSfmIkChainSocket"
     bl_label = "SFM IK chain"
     color = (0.55, 0.75, 0.25, 1.0)
 
 
 class SourceIOSfmFkChainSocket(PropSocket):
+    """An FK chain of the SFM rig, e.g. a tail"""
     bl_idname = "SourceIOSfmFkChainSocket"
     bl_label = "SFM FK chain"
     color = (0.75, 0.65, 0.25, 1.0)
 
 
 class SourceIOSfmConstraintSocket(PropSocket):
+    """A finger or constraint of the SFM rig"""
     bl_idname = "SourceIOSfmConstraintSocket"
     bl_label = "SFM constraint"
     color = (0.75, 0.35, 0.35, 1.0)
@@ -65,6 +69,7 @@ def _bone_property(label, description=""):
 class SourceIOSfmIkRigNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmIkRigNode"
     bl_label = "SFM IK rig"
+    bl_description = "Collect IK chains, FK chains and constraints into an SFM rig script written next to the model"
 
     armature: bpy.props.PointerProperty(
         name="Armature",
@@ -164,6 +169,7 @@ def _rig_armature(node):
 class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmIkChainNode"
     bl_label = "SFM IK chain"
+    bl_description = "A limb with an IK handle and pole control in the SFM rig"
 
     kind: bpy.props.EnumProperty(name="Kind", items=(
         ("CHAIN", "Chain", "Controls rig_<name> and rig_<name>_pole"),
@@ -173,7 +179,7 @@ class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
         ("LEG", "Leg",
          "Controls rig_foot_<name>, rig_knee_<name>, an optional "
          "rig_toe_<name> and foot roll"),
-    ), default="CHAIN")
+    ), default="CHAIN", description="Kind of limb; sets which rig controls are created")
     chain_name: bpy.props.StringProperty(
         name="Name", default="limb",
         description="Suffix of the control names. The biped's own limbs are "
@@ -237,6 +243,7 @@ class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
 class SourceIOSfmFkChainNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmFkChainNode"
     bl_label = "SFM FK chain"
+    bl_description = "A chain of bones that each get an FK control in the SFM rig"
 
     chain_name: bpy.props.StringProperty(
         name="Name", default="tail",
@@ -279,6 +286,7 @@ _CURL_AXES = {"X": (1.0, 0.0, 0.0), "-X": (-1.0, 0.0, 0.0),
 class SourceIOSfmFingerNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmFingerNode"
     bl_label = "SFM finger"
+    bl_description = "A finger with per-bone controls and a curl slider in the SFM rig"
 
     finger_name: bpy.props.StringProperty(
         name="Name", default="index_R",
@@ -334,6 +342,7 @@ class SourceIOSfmFingerNode(SourceIOModelTreeNode, Node):
 class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmConstraintNode"
     bl_label = "SFM constraint"
+    bl_description = "A point, orient, parent or aim constraint, or a rotation slider, on a bone in the SFM rig"
 
     kind: bpy.props.EnumProperty(name="Type", items=(
         ("POINT", "Point",
@@ -345,7 +354,7 @@ class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
         ("AIM", "Aim", "Constrained object points at its targets"),
         ("ROTATION", "Rotation slider",
          "A slider turns the constrained object around an axis"),
-    ), default="ORIENT")
+    ), default="ORIENT", description="How the constrained object follows its targets")
     slave: bpy.props.StringProperty(
         name="Constrained",
         description="Bone or rig control (rig_...) that is constrained")
@@ -359,10 +368,11 @@ class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
         description="Keep the constrained object where it is in the "
                     "reference pose")
     slider_name: bpy.props.StringProperty(
-        name="Slider name", default="rig_slider")
+        name="Slider name", default="rig_slider",
+        description="Name of the slider control in SFM")
     axis: bpy.props.EnumProperty(
         name="Axis", items=(("X", "X", ""), ("Y", "Y", ""), ("Z", "Z", "")),
-        default="X")
+        default="X", description="Axis the slider rotates the constrained bone around")
     degrees: bpy.props.FloatProperty(
         name="Degrees", default=90.0,
         description="Rotation over the whole slider range")

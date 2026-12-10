@@ -144,8 +144,9 @@ def _check_normal_alpha_mask(node):
 DETAIL_PARAMS = (
     Param('$detailblendfactor', 'detail_blend_factor', default=1.0),
     Param('$detailscale', 'detail_scale', default=RNA_DEFAULT),
-    Param('$detailblendmode', 'detail_blend_mode', encode=str, default=0),
+    Param('$detailblendmode', 'detail_blend_mode', encode=str, default='0'),
 )
+COLOR_PARAMS = (Param('$color', 'base_color', vector, _ONES),)
 PHONG_TINT_PARAMS = (Param('$phongtint', 'phong_tint', vector, _ONES, phong_enabled),)
 VERTEX_LIT_PARAMS = (
     Param('$halflambert', 'halflambert', flag, False),

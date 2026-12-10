@@ -864,6 +864,76 @@ class ExportGraphTests(unittest.TestCase):
         np.testing.assert_allclose(sorted(map(tuple, np.round(drawn, 4))), sorted(map(tuple, np.round(expected, 4))),
                                    atol=2e-3)
 
+    def test_compiled_preview_eyes_follow_eyeball_nodes_like_a_recompile(self):
+        import bmesh
+        from SourceIO.blender_bindings.ui.export_nodes.compiled_preview import _Preview, sync_graph
+        try:
+            studiomdl = export_compiler.builtin_studiomdl()
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        entry = self._eyes_model(self._head_rig())
+        obj = entry.inputs['Geometry'].links[0].from_node.obj
+        mesh = bmesh.new()
+        mesh.from_mesh(obj.data)
+        mesh.faces.new([mesh.verts.new(co) for co in ((0, 0, 1), (1, 0, 1), (0, 1, 1))]).material_index = 1
+        mesh.to_mesh(obj.data)
+        mesh.free()
+        obj.vertex_groups.new(name='Head').add(range(len(obj.data.vertices)), 1.0, 'REPLACE')
+        self.output.compiler_backend = 'DIRECT'
+        self.output.model_scale = 2.0
+        # An explicit eyes attachment: the automatic one follows the eyeballs only on a recompile
+        eyes = self.tree.nodes.new('SourceIOPropAttachmentNode')
+        eyes.attachment_name, eyes.bone, eyes.position = 'eyes', 'Head', (0.0, -2.0, 10.0)
+        eyes.rotation = (radians(90), 0, radians(-20))
+        self.tree.links.new(eyes.outputs['Attachment'], self.output.inputs['Attachments'])
+
+        def compiled():
+            plan = plan_model(self.output, encode_textures=False)
+            compile_plan(plan)
+            return plan, studiomdl.CompiledPreview(str(plan.model_file))
+
+        plan, session = compiled()
+        viewer = SimpleNamespace(materials=lambda: [], jiggles=lambda: {}, set_eyeball=session.set_eyeball,
+                                 set_max_eye_deflection=session.set_max_eye_deflection)
+        with patch('SourceIO.blender_bindings.ui.export_nodes.compiled_preview._viewer', return_value=viewer):
+            preview = _Preview('tree', 'node', plan, session)
+        sync_graph(preview, self.output)
+        self.assertEqual(self.output.compiled_preview_error, '')
+        self.assertFalse(sync_graph(preview, self.output))  # nothing changed since
+        eye = next(node for node in self.tree.nodes if node.bl_idname == 'SourceIOEyeballNode')
+        eye.position, eye.diameter, eye.z_angle, eye.iris_size = (-1.5, -0.5, 10.5), 1.25, 3.0, 0.4
+        self.output.use_max_eye_deflection, self.output.max_eye_deflection = True, 12.0
+        self.assertTrue(sync_graph(preview, self.output))
+        self.assertEqual(self.output.compiled_preview_error, '')
+        _, rebuilt = compiled()
+        side = np.array([[40.0, 10.0, 20.0]], np.float32)
+        for look in (False, True):
+            np.testing.assert_allclose(session.eyes(camera=side, eye_look=look),
+                                       rebuilt.eyes(camera=side, eye_look=look), atol=1e-4)
+        np.testing.assert_allclose(session.eyes(), rebuilt.eyes(), atol=1e-4)
+
+    def test_gpu_preview_keeps_mask_and_duplicate_vmt_entries(self):
+        from io import BytesIO
+        from SourceIO.blender_bindings.ui.export_nodes.gpu_preview import GpuViewer
+
+        try:
+            export_compiler.builtin_studiomdl()
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        patch_vmt = b'Patch { include "materials/base.vmt" replace { "$normalmapalphaenvmapmask" "1" } }'
+        base = b'''VertexLitGeneric {
+            "$phong" "1" "$phongboost" "2" "$phongboost" "2"
+            "$bumpmap" "models/normal" "$envmap" "env_cubemap" "$normalmapalphaenvmapmask" "0"
+            Proxies { Sine { resultVar "$alpha" } Sine { resultVar "$color[0]" } }
+        }'''
+        files = {'materials/models/masked.vmt': patch_vmt, 'materials/base.vmt': base}
+        viewer = SimpleNamespace(session=SimpleNamespace(material_paths=['models']),
+                                 content=SimpleNamespace(find_file=lambda path: BytesIO(files[str(path)])))
+        _, material = GpuViewer._load_material(viewer, 'masked')
+        self.assertEqual(material['$normalmapalphaenvmapmask'], '1')
+        self.assertEqual(material.to_vmt().lower().count('"$phongboost"'), 2)
+        self.assertEqual(material.to_vmt().lower().count('"sine"'), 2)
+
     def test_gpu_preview_draws_the_compiled_model_with_graph_material_edits(self):
         import gpu
         from types import SimpleNamespace
@@ -923,7 +993,29 @@ class ExportGraphTests(unittest.TestCase):
         self.assertGreater(green[1], 20)
         self.assertLess(green[0], before[0] / 2)
 
+        # Sample the same out-of-range UV on both axes: the red and green channels vary independently.
+        viewer = preview.viewer
+        viewer.uvs[:] = 1.25
+        viewer.buffers.clear()
+        pixels = np.full((4, 4, 4), [0, 0, 0, 255], dtype=np.uint8)
+        pixels[:, 2:, 0] = 255
+        pixels[2:, :, 1] = 255
+        for clamp_s, clamp_t in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(clamp_s=clamp_s, clamp_t=clamp_t):
+                texture = studiomdl.Texture.from_pixels(pixels, clamp_s=clamp_s, clamp_t=clamp_t)
+                viewer.set_material(0, studiomdl.Material('UnlitGeneric', {'$basetexture': texture, '$nocull': 1}))
+                frame()  # schedules the asynchronous decode
+                for future in viewer.pending.values():
+                    future.result()
+                frame()  # collects the decode and requests its image
+                viewer.make_images()
+                rgb = frame()
+                self.assertEqual(tuple(rgb[:2] > 100), (clamp_s, clamp_t))
+
     def test_aim_constraint_at_an_unweighted_bone_compiles_with_both_backends(self):
+        from SourceIO.library.models.mdl.structs.bone import ProceduralBoneType
+        from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
+        from SourceIO.library.utils import FileBuffer
         try:
             studiomdl = export_compiler.builtin_studiomdl()
         except CompilationError as exc:
@@ -953,7 +1045,11 @@ class ExportGraphTests(unittest.TestCase):
                 self.output.compiler_backend = backend
                 plan = plan_model(self.output, encode_textures=False)
                 compile_plan(plan)  # studiomdl failed: "can't find aim bone" once it culled Eye_target
-                self.assertIn('Eye_target', studiomdl.CompiledPreview(str(plan.model_file)).bone_names)
+                mdl = MdlV49.from_buffer(FileBuffer(plan.model_file))
+                bones = {bone.name: bone for bone in mdl.bones}
+                self.assertEqual(bones['Eye'].procedural_rule_type, ProceduralBoneType.AIMATBONE)
+                self.assertEqual(mdl.bones[bones['Eye'].procedural_rule.target].name, 'Eye_target')
+                self.assertEqual([item.name for item in mdl.attachments], [])  # no stand-in attachment
 
     def test_hlmv_preview_follows_pose_scene_light_and_material_edits(self):
         from SourceIO.blender_bindings.ui.export_nodes import compiled_preview, compiled_preview_ui
@@ -2381,6 +2477,31 @@ class ExportGraphTests(unittest.TestCase):
         refract.vmt_path = 'models/props/glass.vmt'
         self.tree.links.new(source.outputs['Texture'], refract.inputs['Normal texture'])
         self.assertTrue(refract.inputs['Normal texture'].links[0].from_node.is_normal)
+
+    def test_color_tint_and_detail_blend_mode_are_written_and_rebuilt(self):
+        from SourceIO.blender_bindings.source1.export_graph.rebuild.materials import _typed_entries
+        from SourceIO.library.utils import kv1
+        material = bpy.data.materials.new('tinted')
+        self.materials.append(material)
+        for node_type in ('SourceIOVertexLitGenericVMTNode', 'SourceIOUnlitGenericVMTNode', 'SourceIOGenericVMTNode'):
+            with self.subTest(node_type=node_type):
+                vmt = self.tree.nodes.new(node_type)
+                vmt.mat = material
+                self.assertNotIn('"$color"', GraphResolver()(vmt.outputs['Material']).vmt_text)  # default: omitted
+                vmt.base_color = (0.5, 0.25, 1.0)
+                vmt.detail_blend_mode = '4'  # base over detail
+                text = GraphResolver()(vmt.outputs['Material']).vmt_text
+                self.assertRegex(text, r'"\$color"\s+"\[0\.5 0\.25 1(\.0)?\]"')
+                self.assertRegex(text, r'"\$detailblendmode"\s+"4"')
+                self.assertNotIn('$color2', text)
+                rebuilt = self.tree.nodes.new(node_type)
+                rebuilt.mat = material
+                _, block = kv1.loads(text).top()
+                raw = _typed_entries(rebuilt, block.entries)
+                np.testing.assert_allclose(tuple(rebuilt.base_color), (0.5, 0.25, 1.0), atol=1e-6)
+                self.assertEqual(tuple(rebuilt.color), (1.0, 1.0, 1.0))
+                self.assertEqual(rebuilt.detail_blend_mode, '4')
+                self.assertNotIn('$color', [entry.key for entry in raw])
 
     def test_shader_specific_vmt_inputs_and_typed_raw_conflicts(self):
         material = bpy.data.materials.new('base')

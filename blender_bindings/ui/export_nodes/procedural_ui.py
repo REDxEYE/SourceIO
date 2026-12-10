@@ -17,15 +17,15 @@ class SourceIO_OP_EditHelperTriggers(ModelTreeOperator):
     bl_label = "Edit helper bone triggers"
     bl_description = "Add, recapture, preview or remove a helper bone trigger"
 
-    action: bpy.props.EnumProperty(items=(
+    action: bpy.props.EnumProperty(description='What to do with the trigger', items=(
         ('ADD', "Add", "Add a trigger from the current pose of the control and helper bones"),
         ('UPDATE', "Update", "Replace the trigger with the current pose of the control and helper bones"),
         ('POSE', "Pose", "Pose the control and helper bones like the trigger (with Live preview on, the helper shows "
                          "the game's result instead)"),
         ('REMOVE', "Remove", "Remove the trigger"),
     ))
-    node_name: bpy.props.StringProperty()
-    index: bpy.props.IntProperty(default=-1)
+    node_name: bpy.props.StringProperty(description='Name of the Helper bone node to edit')
+    index: bpy.props.IntProperty(description='Position of the trigger in the node\'s list', default=-1)
 
     @classmethod
     def description(cls, context, properties):
@@ -85,8 +85,10 @@ class SourceIO_OP_ImportVrd(ModelTreeOperator, ImportHelper):
         "Add Helper bone nodes for the helpers of a $proceduralbones VRD file, linked to the model output and "
         "converted for its rig, bone rename table and model scale")
     filename_ext = ".vrd"
-    filter_glob: bpy.props.StringProperty(default="*.vrd", options={'HIDDEN'})
-    output_node: bpy.props.StringProperty(options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(
+        description='File name filter of the file browser', default="*.vrd", options={'HIDDEN'})
+    output_node: bpy.props.StringProperty(
+        description='Name of the model output node that gets the helper bones', options={'HIDDEN'})
 
     def execute(self, context):
         output = (context.space_data.edit_tree.nodes.get(self.output_node) or vrd_target_output(context))

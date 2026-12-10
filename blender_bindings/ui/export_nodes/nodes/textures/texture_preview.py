@@ -10,6 +10,7 @@ from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
 class SourceIO_OP_EvaluatePreview(bpy.types.Operator):
     bl_idname = "sourceio.evaluate_texture_preview"
     bl_label = "Evaluate texture preview"
+    bl_description = "Evaluate the connected texture and write it into the preview node's image"
 
     @classmethod
     def poll(cls, context):
@@ -68,17 +69,18 @@ def _channel_pixels(channel):
 class SourceIOTexturePreviewNode(SourceIOTextureTreeNode):
     bl_idname = "SourceIOTexturePreviewNode"
     bl_label = "Texture Preview"
+    bl_description = "Show the connected texture or channel as an image in Blender"
     bl_icon = "TEXTURE"
 
-    display: bpy.props.EnumProperty(name="Show", items=(
+    display: bpy.props.EnumProperty(name="Show", description="Which channels the preview image shows", items=(
         ("RGB", "RGB", "Color channels at full opacity, like VTF viewers and "
                        "the engine sample them"),
         ("ALPHA", "Alpha", "Alpha channel as grayscale"),
         ("RGBA", "RGBA", "Color with alpha as transparency"),
     ), default="RGB")
 
-    preview_image: bpy.props.PointerProperty(type=bpy.types.Image,
-                                             options={'HIDDEN'})
+    preview_image: bpy.props.PointerProperty(type=bpy.types.Image, options={'HIDDEN'},
+                                             description="Image the preview is written to")
 
     def copy(self, node):
         self.preview_image = None

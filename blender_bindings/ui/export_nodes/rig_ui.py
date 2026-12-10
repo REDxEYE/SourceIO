@@ -9,7 +9,7 @@ from .node_operator import ModelTreeOperator
 
 
 class _RigNodeOperator(ModelTreeOperator):
-    rig_node: bpy.props.StringProperty()
+    rig_node: bpy.props.StringProperty(description='Name of the SFM IK rig node to act on')
 
     def _target(self, context):
         """The edited tree, the rig node and its armature; the last two are None after a reported error."""

@@ -24,12 +24,14 @@ _BASE_SPRING_FIELDS = ("base_stiffness", "base_damping", "base_mass", "base_left
 
 
 class SourceIOProceduralBoneSocket(PropSocket):
+    """A procedural bone rule (helper, jiggle, axis interpolation or aim constraint) for the model output"""
     bl_idname = "SourceIOProceduralBoneSocket"
     bl_label = "Procedural bone"
     color = (0.85, 0.55, 0.85, 1.0)
 
 
 class SourceIO_PG_HelperTrigger(PropertyGroup):
+    """One pose of the control bone that a helper bone follows, with the helper pose to use for it"""
     tolerance: bpy.props.FloatProperty(
         name="Tolerance", default=DEFAULT_TOLERANCE, min=0.01, max=360.0, soft_max=180.0, precision=1,
         description="Degrees the control may turn away from this trigger's rotation before the trigger stops having "
@@ -58,6 +60,7 @@ def _preview_toggled(node):
 class SourceIOHelperBoneNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOHelperBoneNode"
     bl_label = "Helper bone"
+    bl_description = "Pose a bone from the rotation of a control bone using poses you capture (VRD <helper>)"
 
     armature: bpy.props.PointerProperty(
         name="Armature", type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE",
@@ -66,7 +69,9 @@ class SourceIOHelperBoneNode(SourceIOModelTreeNode, Node):
         name="Helper", description="Bone the engine poses from the triggers")
     control_bone: bpy.props.StringProperty(
         name="Control", description="Bone whose rotation, relative to its parent, selects the triggers")
-    triggers: bpy.props.CollectionProperty(type=SourceIO_PG_HelperTrigger)
+    triggers: bpy.props.CollectionProperty(
+        type=SourceIO_PG_HelperTrigger,
+        description="Control and helper poses; the helper blends between the triggers the control is close to")
     live_preview: bpy.props.BoolProperty(
         name="Live preview", update=lambda self, context: _preview_toggled(self),
         description="Pose the helper from the control bone the way the game will, while you pose the armature. Shows "
@@ -136,6 +141,7 @@ class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
     """A ``$jigglebone``: the engine springs the bone while the model plays. Source units and degrees, like the QC."""
     bl_idname = "SourceIOJiggleBoneNode"
     bl_label = "Jiggle bone"
+    bl_description = "Make a bone spring while the model plays ($jigglebone); degrees and Source units, like the QC"
 
     armature: bpy.props.PointerProperty(
         name="Armature", type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE",
@@ -143,7 +149,8 @@ class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
     bone: bpy.props.StringProperty(name="Bone", description="Bone the engine jiggles")
     flexible: bpy.props.BoolProperty(name="Flexible", description="is_flexible: the bone swings on springs")
     rigid: bpy.props.BoolProperty(name="Rigid", description="is_rigid: the bone keeps its length and stays stiff")
-    base_spring: bpy.props.BoolProperty(name="Base spring", description="has_base_spring: the bone base moves on a spring")
+    base_spring: bpy.props.BoolProperty(
+        name="Base spring", description="has_base_spring: the bone base moves on a spring")
     allow_length_flex: bpy.props.BoolProperty(
         name="Allow length flex", description="allow_length_flex: the flexible bone may stretch along its length")
     length: _jiggle_float("length", "Bone length in Source units", min=0.0)
@@ -152,12 +159,15 @@ class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
     yaw_bounce: _jiggle_float("yaw_bounce", "Bounce at the yaw limits", min=0.0)
     pitch_friction: _jiggle_float("pitch_friction", "Friction at the pitch limits", min=0.0)
     pitch_bounce: _jiggle_float("pitch_bounce", "Bounce at the pitch limits", min=0.0)
-    use_angle_constraint: bpy.props.BoolProperty(name="Angle constraint")
+    use_angle_constraint: bpy.props.BoolProperty(
+        name="Angle constraint", description="Write angle_constraint to limit how far the bone may bend")
     angle_constraint: bpy.props.FloatProperty(
         name="Angle constraint", default=0.0, min=0.0, description="angle_constraint: largest bend in degrees")
-    use_yaw_constraint: bpy.props.BoolProperty(name="Yaw constraint")
+    use_yaw_constraint: bpy.props.BoolProperty(
+        name="Yaw constraint", description="Write yaw_constraint to limit the yaw range of the bone")
     yaw_constraint: _jiggle_range("yaw_constraint", "yaw_constraint: minimum and maximum yaw in degrees", (0.0, 0.0))
-    use_pitch_constraint: bpy.props.BoolProperty(name="Pitch constraint")
+    use_pitch_constraint: bpy.props.BoolProperty(
+        name="Pitch constraint", description="Write pitch_constraint to limit the pitch range of the bone")
     pitch_constraint: _jiggle_range(
         "pitch_constraint", "pitch_constraint: minimum and maximum pitch in degrees", (0.0, 0.0))
     yaw_stiffness: _jiggle_float("yaw_stiffness", "Flexible yaw spring stiffness", min=0.0, max=1000.0)

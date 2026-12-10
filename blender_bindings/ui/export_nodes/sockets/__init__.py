@@ -28,6 +28,7 @@ class _ValueSocket(_LabelSocket):
 
 
 class SourceIOObjectSocket(_LabelSocket, NodeSocket):
+    """A mesh object that goes into the model"""
     bl_idname = 'SourceIOObjectSocket'
     bl_label = 'Object socket'
     type = 'OBJECT'
@@ -35,6 +36,7 @@ class SourceIOObjectSocket(_LabelSocket, NodeSocket):
 
 
 class SourceIOBodygroupSocket(_LabelSocket, NodeSocket):
+    """A bodygroup: a set of alternative meshes, one of which is shown at a time ($bodygroup)"""
     bl_idname = 'SourceIOBodygroupSocket'
     bl_label = 'Bodygroup socket'
     type = 'BODYGROUP'
@@ -42,15 +44,18 @@ class SourceIOBodygroupSocket(_LabelSocket, NodeSocket):
 
 
 class SourceIOMaterialSocket(_ValueSocket, NodeSocket):
+    """A material for the model; unlinked, pick one here"""
     bl_idname = 'SourceIOMaterialSocket'
     bl_label = 'Material socket'
     type = 'MATERIAL'
-    material: bpy.props.PointerProperty(name='Material', type=bpy.types.Material)
+    material: bpy.props.PointerProperty(name='Material', type=bpy.types.Material,
+                                        description='Blender material used when nothing is connected')
     value_prop = 'material'
     circle_color = (1.0, 0.2, 1.0, 1.0)
 
 
 class SourceIOSkinGroupSocket(_LabelSocket, NodeSocket):
+    """A skin group: a set of material replacements the model can switch between ($texturegroup)"""
     bl_idname = 'SourceIOSkinGroupSocket'
     bl_label = 'Skin group socket'
     type = 'SKINGROUP'
@@ -58,6 +63,7 @@ class SourceIOSkinGroupSocket(_LabelSocket, NodeSocket):
 
 
 class SourceIOTextureSocket(_LabelSocket, NodeSocket):
+    """Texture pixels (RGB or RGBA) passed between texture nodes"""
     bl_idname = 'SourceIOTextureSocket'
     bl_label = 'Texture socket'
     type = 'TEXTURE'
@@ -65,6 +71,7 @@ class SourceIOTextureSocket(_LabelSocket, NodeSocket):
 
 
 class SourceIOTextureChannelSocket(_ValueSocket, NodeSocket):
+    """A single greyscale channel passed between texture nodes; unlinked, a constant value"""
     bl_idname = 'SourceIOTextureChannelSocket'
     bl_label = 'Texture Channel socket'
     type = 'TEXTURE_CHANNEL'
@@ -77,8 +84,7 @@ class SourceIOTextureChannelSocket(_ValueSocket, NodeSocket):
 
 
 class SourceIOTextureOrChannelSocket(_ValueSocket, NodeSocket):
-    """A texture or a channel: the node works on the kind linked into it. Unlinked, an input is a constant channel
-    value; an output shows (name and colour) the kind its node makes."""
+    """A texture or a channel; the node works on whichever kind is connected"""
     bl_idname = 'SourceIOTextureOrChannelSocket'
     bl_label = 'Texture or Channel socket'
     type = 'TEXTURE_OR_CHANNEL'
@@ -107,15 +113,18 @@ class SourceIOTextureOrChannelSocket(_ValueSocket, NodeSocket):
 
 
 class SourceIOFactorSocket(_ValueSocket, NodeSocket):
-    """A number from 0 to 1 typed on the node (custom node sockets get no slider range from NodeSocketFloatFactor)."""
+    """A number from 0 to 1 typed on the node"""
+    # A custom socket gets no slider range from NodeSocketFloatFactor, hence its own property
     bl_idname = 'SourceIOFactorSocket'
     bl_label = 'Factor socket'
-    default_value: bpy.props.FloatProperty(name='Value', default=0.0, min=0.0, max=1.0, subtype='FACTOR')
+    default_value: bpy.props.FloatProperty(name='Value', default=0.0, min=0.0, max=1.0, subtype='FACTOR',
+                                           description='Value from 0 to 1 used when nothing is connected')
     slider = True
     circle_color = (0.63, 0.63, 0.63, 1.0)
 
 
 class SourceIOTextureVtfSocket(_LabelSocket, NodeSocket):
+    """A finished VTF texture, ready to be written and used by a material ($basetexture and similar)"""
     bl_idname = 'SourceIOTextureVtfSocket'
     bl_label = 'VTF Texture socket'
     type = 'TEXTURE_VTF'

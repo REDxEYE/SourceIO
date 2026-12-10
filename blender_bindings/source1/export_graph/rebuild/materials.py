@@ -144,6 +144,10 @@ def _decode(rna, value: str):
         return tuple(numbers)
     if len(numbers) != 1:
         raise ValueError(value)
+    if rna.type == 'ENUM':  # numbered items, e.g. $detailblendmode
+        if numbers[0] != int(numbers[0]) or str(int(numbers[0])) not in rna.enum_items:
+            raise ValueError(value)
+        return str(int(numbers[0]))
     return numbers[0] != 0 if rna.type == 'BOOLEAN' else int(numbers[0]) if rna.type == 'INT' else numbers[0]
 
 

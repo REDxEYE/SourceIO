@@ -27,16 +27,21 @@ def _select(tree, node):
 class SOURCEIO_OT_DropExportAsset(bpy.types.Operator):
     bl_idname = 'sourceio.drop_export_asset'
     bl_label = 'Add SourceIO File Nodes'
+    bl_description = 'Create texture, QC snippet or VRD helper bone nodes from the dropped image, QC, QCI or VRD files'
     bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(
+        description='Dropped file to turn into a node',
         subtype='FILE_PATH', options={'SKIP_SAVE'})
     directory: bpy.props.StringProperty(
+        description='Folder of the dropped files',
         subtype='DIR_PATH', options={'SKIP_SAVE', 'HIDDEN'})
     files: bpy.props.CollectionProperty(
+        description='Dropped files to turn into nodes',
         type=bpy.types.OperatorFileListElement,
         options={'SKIP_SAVE', 'HIDDEN'})
     location: bpy.props.FloatVectorProperty(
+        description='Node editor position where the new nodes are placed',
         size=2, options={'SKIP_SAVE', 'HIDDEN'})
 
     @classmethod

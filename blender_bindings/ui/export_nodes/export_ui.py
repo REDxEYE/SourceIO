@@ -27,7 +27,7 @@ _PREVIEW_ASSET_KINDS = {'.vmt': 'VMT', '.py': 'SFM rig', '.vrd': 'VRD'}
 
 
 class _GraphAction(bpy.types.Operator):
-    output_node: bpy.props.StringProperty()
+    output_node: bpy.props.StringProperty(description='Name of the Source 1 model output node to run on')
     action = ''
 
     @classmethod
@@ -161,12 +161,15 @@ class _GraphAction(bpy.types.Operator):
 class SourceIO_OP_PreviewExportGraph(_GraphAction):
     bl_idname = 'sourceio.preview_export_graph'
     bl_label = 'Preview Source 1 export'
+    bl_description = ('Show the files the export would write (QC, VMTs, rig and VRD files) in Blender texts; '
+                      'nothing is written to disk')
     action = 'PREVIEW'
 
 
 class SourceIO_OP_ExportModelGraph(_GraphAction):
     bl_idname = 'sourceio.export_model_graph'
     bl_label = 'Export Source 1 model assets'
+    bl_description = 'Write the QC, DMX/SMD meshes, VMTs and VTFs of the model to disk without compiling it'
     action = 'EXPORT'
 
 
@@ -191,9 +194,12 @@ class SourceIO_OP_PackageModel(_GraphAction):
     bl_label = 'Package'
     bl_description = 'Copy the compiled model, sidecars, materials and textures to a folder'
 
-    output_node: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
-    filter_folder: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
-    directory: bpy.props.StringProperty(subtype='DIR_PATH', options={'SKIP_SAVE'})
+    output_node: bpy.props.StringProperty(
+        description='Name of the Source 1 model output node to package', options={'HIDDEN', 'SKIP_SAVE'})
+    filter_folder: bpy.props.BoolProperty(
+        description='Show only folders in the file browser', default=True, options={'HIDDEN', 'SKIP_SAVE'})
+    directory: bpy.props.StringProperty(
+        description='Folder the packaged files are copied to', subtype='DIR_PATH', options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
         context.window_manager.fileselect_add(self)
@@ -237,7 +243,7 @@ class SourceIO_OP_GenerateBoneTable(bpy.types.Operator):
     bl_description = ('Fill the rename table with every bone of the rigs '
                       'used by the connected model outputs; existing renames '
                       'are kept')
-    rename_node: bpy.props.StringProperty()
+    rename_node: bpy.props.StringProperty(description='Name of the bone rename table node to fill')
 
     @classmethod
     def poll(cls, context):
@@ -281,7 +287,7 @@ class SourceIO_OP_SyncVMT(bpy.types.Operator):
     bl_idname = 'sourceio.sync_vmt'
     bl_label = 'Sync VMT to disk'
     bl_description = 'Write this VMT file only (textures are not re-encoded)'
-    material_node: bpy.props.StringProperty()
+    material_node: bpy.props.StringProperty(description='Name of the VMT node to write')
 
     @classmethod
     def poll(cls, context):
@@ -306,6 +312,7 @@ class SourceIO_OP_SyncVMT(bpy.types.Operator):
 class SourceIO_OP_CompileModelGraph(_GraphAction):
     bl_idname = 'sourceio.compile_model_graph'
     bl_label = 'Export and compile Source 1 model'
+    bl_description = 'Export the model assets, then compile them into a game-ready model'
     action = 'COMPILE'
 
 
@@ -320,14 +327,16 @@ class SOURCEIO_UL_FlexControllers(bpy.types.UIList):
 class SourceIO_OP_EditFlexControllers(bpy.types.Operator):
     bl_idname = 'sourceio.edit_flex_controllers'
     bl_label = 'Edit DMX flex controllers'
+    bl_description = 'Add or remove DMX flex controllers of this model entry, one per shape key'
     bl_options = {'REGISTER', 'UNDO'}
 
-    action: bpy.props.EnumProperty(items=(
-        ('ADD', 'Add', 'Add a controller for an unused shape key'),
-        ('REMOVE', 'Remove', 'Remove the selected controller'),
-        ('POPULATE', 'Populate',
-         'Add controllers for all unassigned shape keys'),
-    ))
+    action: bpy.props.EnumProperty(
+        description='What to do with the DMX flex controllers of the model entry',
+        items=(
+            ('ADD', 'Add', 'Add a controller for an unused shape key'),
+            ('REMOVE', 'Remove', 'Remove the selected controller'),
+            ('POPULATE', 'Populate', 'Add controllers for all unassigned shape keys'),
+        ))
 
     @classmethod
     def poll(cls, context):
@@ -386,6 +395,7 @@ class NODE_PT_sourceio_export_graph(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'Group'
     bl_label = 'Source 1 Export'
+    bl_description = 'Preview, export, compile or package the selected Source 1 model output'
 
     @classmethod
     def poll(cls, context):
@@ -414,6 +424,7 @@ class NODE_PT_sourceio_flex_rules(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'Group'
     bl_label = 'DMX Flex Controllers'
+    bl_description = 'Edit the DMX flex controllers of the selected model entry'
 
     @classmethod
     def poll(cls, context):

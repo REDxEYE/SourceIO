@@ -19,7 +19,7 @@ class _SpawnEmpty:
     """Create an empty for the named (else active) node and use it. Not registered: subclassing a registered
     operator class loses the parent's Python class (Blender warns on every draw that shows its button)."""
     bl_options = {'REGISTER', 'UNDO'}
-    node_name: bpy.props.StringProperty()
+    node_name: bpy.props.StringProperty(description='Name of the node to create the empty for')
     _node_type = None
     _node_label = ''
     spawn = None
@@ -80,7 +80,7 @@ class SourceIO_OP_PlaceEyePosition(bpy.types.Operator):
         "the nose): the eyes attachment sits there, facing it from between the eyes, and $eyeposition copies it. "
         "Press again to store its position and delete the empty")
     bl_options = {'REGISTER', 'UNDO'}
-    node_name: bpy.props.StringProperty()
+    node_name: bpy.props.StringProperty(description='Name of the model output node to place the eye position for')
 
     @classmethod
     def poll(cls, context):

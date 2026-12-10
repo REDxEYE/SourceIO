@@ -106,8 +106,11 @@ def _param_changed(item, context):
 
 
 class SourceIOHLMVParam(bpy.types.PropertyGroup):
-    key: bpy.props.StringProperty()
-    value: bpy.props.StringProperty(update=_param_changed)
+    """One VMT parameter row of the selected HLMV material"""
+    key: bpy.props.StringProperty(description='VMT parameter name, e.g. $phong')
+    value: bpy.props.StringProperty(
+        description='VMT parameter value; applied to the preview material at once, saved only with Save VMT',
+        update=_param_changed)
 
 
 class SOURCEIO_OT_hlmv_material_edit(bpy.types.Operator):
@@ -115,8 +118,12 @@ class SOURCEIO_OT_hlmv_material_edit(bpy.types.Operator):
     bl_idname = 'sourceio.hlmv_material_edit'
     bl_label = 'Edit HLMV material'
     bl_options = {'INTERNAL'}
-    action: bpy.props.EnumProperty(items=(('ADD', 'Add', ''), ('REMOVE', 'Remove', ''), ('RESET', 'Reset', '')))
-    key: bpy.props.StringProperty()
+    action: bpy.props.EnumProperty(
+        description='What to do with the VMT parameters of the selected HLMV material',
+        items=(('ADD', 'Add', 'Set the typed parameter on the previewed material'),
+               ('REMOVE', 'Remove', 'Remove this parameter from the previewed material'),
+               ('RESET', 'Reset', 'Restore the material as loaded from its VMT file')))
+    key: bpy.props.StringProperty(description='Name of the VMT parameter to remove')
 
     def _add(self, wm):
         key = wm.sourceio_hlmv_new_key.strip()
@@ -167,6 +174,7 @@ class SOURCEIO_OT_hlmv_material_save(bpy.types.Operator):
 
 class SOURCEIO_PT_hlmv_materials(bpy.types.Panel):
     bl_label = 'HLMV materials'
+    bl_description = 'Preview and edit the VMT parameters of the compiled model\'s materials in the HLMV preview'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'SourceIO'
@@ -281,8 +289,11 @@ def _jiggle_value_changed(item, context):
 
 
 class SourceIOHLMVJiggleParam(bpy.types.PropertyGroup):
-    key: bpy.props.StringProperty()
-    value: bpy.props.FloatProperty(update=_jiggle_value_changed)
+    """One field of the selected jiggle bone's rule"""
+    key: bpy.props.StringProperty(description='Name of this jiggle bone rule field')
+    value: bpy.props.FloatProperty(
+        description='Value of this jiggle bone rule field in the HLMV preview; edits last until the model reloads',
+        update=_jiggle_value_changed)
 
 
 class SOURCEIO_OT_hlmv_jiggle_reset(bpy.types.Operator):
@@ -298,6 +309,7 @@ class SOURCEIO_OT_hlmv_jiggle_reset(bpy.types.Operator):
 
 class SOURCEIO_PT_hlmv_jiggle(bpy.types.Panel):
     bl_label = 'HLMV jiggle bones'
+    bl_description = 'Tune the $jigglebone rules of the compiled model live in the HLMV preview'
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = 'SourceIO'
@@ -336,15 +348,23 @@ def register_sidebar_props():
     """The window manager properties of the sidebar; call after registering ``classes``."""
     wm = bpy.types.WindowManager
     wm.sourceio_hlmv_material = bpy.props.EnumProperty(
-        name='Material', items=material_enum, update=lambda self, context: sync_material(self))
-    wm.sourceio_hlmv_params = bpy.props.CollectionProperty(type=SourceIOHLMVParam)
+        name='Material', description='Material of the HLMV preview whose VMT parameters are shown and edited',
+        items=material_enum, update=lambda self, context: sync_material(self))
+    wm.sourceio_hlmv_params = bpy.props.CollectionProperty(
+        type=SourceIOHLMVParam, description='VMT parameters of the selected HLMV material')
     wm.sourceio_hlmv_new_key = bpy.props.StringProperty(name='Parameter', description='New VMT parameter, e.g. $phong')
-    wm.sourceio_hlmv_new_value = bpy.props.StringProperty(name='Value')
+    wm.sourceio_hlmv_new_value = bpy.props.StringProperty(
+        name='Value', description='Value of the new VMT parameter, e.g. 1 or [0.5 0.5 0.5]')
     wm.sourceio_hlmv_jiggle_bone = bpy.props.EnumProperty(
-        name='Jiggle bone', items=jiggle_enum, update=lambda self, context: sync_jiggle(self))
-    wm.sourceio_hlmv_jiggle_params = bpy.props.CollectionProperty(type=SourceIOHLMVJiggleParam)
+        name='Jiggle bone', description='Jiggle bone of the compiled model whose rule is shown and edited',
+        items=jiggle_enum, update=lambda self, context: sync_jiggle(self))
+    wm.sourceio_hlmv_jiggle_params = bpy.props.CollectionProperty(
+        type=SourceIOHLMVJiggleParam, description='Fields of the selected jiggle bone rule')
     wm.sourceio_hlmv_jiggle_flags = bpy.props.EnumProperty(
-        name='Flags', items=[(name, label, '', bit) for name, label, bit in _JIGGLE_FLAGS], options={'ENUM_FLAG'},
+        name='Flags',
+        description='Behaviour flags of the jiggle bone rule (is_flexible, is_rigid and the has_*_constraint and '
+                    'has_base_spring options); Flexible and Rigid exclude each other',
+        items=[(name, label, '', bit) for name, label, bit in _JIGGLE_FLAGS], options={'ENUM_FLAG'},
         update=lambda self, context: _jiggle_flags_changed(self))
 
 

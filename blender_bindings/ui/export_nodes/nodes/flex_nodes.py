@@ -26,24 +26,32 @@ _VALUE_TYPES = (str, *_CONTROLLER_TYPES)
 
 
 class SourceIOFlexValueSocket(PropSocket):
+    """Carries a flex value (a controller or a DMX expression) between flex nodes"""
+
     bl_idname = "SourceIOFlexValueSocket"
     bl_label = "Flex expression"
     color = (0.72, 0.45, 0.28, 1.0)
 
 
 class SourceIOFlexControlSocket(PropSocket):
+    """Links a flex controller into a Flex rules node"""
+
     bl_idname = "SourceIOFlexControlSocket"
     bl_label = "Flex controller"
     color = (0.25, 0.72, 0.43, 1.0)
 
 
 class SourceIOFlexRuleSocket(PropSocket):
+    """Carries one flex rule (shape key driven by a value) into a Flex rules node"""
+
     bl_idname = "SourceIOFlexRuleSocket"
     bl_label = "Flex rule"
     color = (0.78, 0.56, 0.21, 1.0)
 
 
 class SourceIOFlexRulesSocket(PropSocket):
+    """Carries the finished flex rule set (controllers and rules) to the model"""
+
     bl_idname = "SourceIOFlexRulesSocket"
     bl_label = "Flex rules"
     color = (0.78, 0.56, 0.21, 1.0)
@@ -70,13 +78,21 @@ def _controller_name(node):
 class SourceIOFlexControllerNode(_PropNode, Node):
     bl_idname = "SourceIOFlexControllerNode"
     bl_label = "Flex controller"
+    bl_description = "Slider that drives flex rules; its shape keys come from the Shape flex rules it feeds"
 
-    control_name: bpy.props.StringProperty(name="Controller name")
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    stereo: bpy.props.BoolProperty(name="Stereo")
-    eyelid: bpy.props.BoolProperty(name="Eyelid")
-    minimum: bpy.props.FloatProperty(name="Minimum", default=0.0)
-    maximum: bpy.props.FloatProperty(name="Maximum", default=1.0)
+    control_name: bpy.props.StringProperty(
+        name="Controller name",
+        description="Name of the flex controller (slider) in the DMX and QC; expressions and rules refer to it by this")
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    stereo: bpy.props.BoolProperty(
+        name="Stereo", description="Make the slider stereo, with separate left and right values (DMX stereo flag)")
+    eyelid: bpy.props.BoolProperty(
+        name="Eyelid", description="Mark as an eyelid controller (DMX eyelid flag; studiomdl binds it to eyes_updown)")
+    minimum: bpy.props.FloatProperty(
+        name="Minimum", default=0.0, description="Lowest value of the controller slider (DMX flexMin)")
+    maximum: bpy.props.FloatProperty(
+        name="Maximum", default=1.0, description="Highest value of the controller slider (DMX flexMax)")
 
     def init(self, context):
         self.outputs.new("SourceIOFlexValueSocket", "Value")
@@ -96,13 +112,21 @@ class SourceIOFlexControllerNode(_PropNode, Node):
 class SourceIOVirtualControllerNode(_PropNode, Node):
     bl_idname = "SourceIOVirtualControllerNode"
     bl_label = "Virtual controller"
+    bl_description = "Slider with no shape keys of its own, used as a driver value in other flex rules"
 
-    control_name: bpy.props.StringProperty(name="Controller name")
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    stereo: bpy.props.BoolProperty(name="Stereo")
-    eyelid: bpy.props.BoolProperty(name="Eyelid")
-    minimum: bpy.props.FloatProperty(name="Minimum", default=0.0)
-    maximum: bpy.props.FloatProperty(name="Maximum", default=1.0)
+    control_name: bpy.props.StringProperty(
+        name="Controller name",
+        description="Name of the virtual controller in the DMX and QC; expressions and rules refer to it by this")
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    stereo: bpy.props.BoolProperty(
+        name="Stereo", description="Make the slider stereo, with separate left and right values (DMX stereo flag)")
+    eyelid: bpy.props.BoolProperty(
+        name="Eyelid", description="Mark as an eyelid controller (DMX eyelid flag; studiomdl binds it to eyes_updown)")
+    minimum: bpy.props.FloatProperty(
+        name="Minimum", default=0.0, description="Lowest value of the controller slider (DMX flexMin)")
+    maximum: bpy.props.FloatProperty(
+        name="Maximum", default=1.0, description="Highest value of the controller slider (DMX flexMax)")
 
     def init(self, context):
         self.outputs.new("SourceIOFlexValueSocket", "Value")
@@ -120,7 +144,8 @@ class SourceIOVirtualControllerNode(_PropNode, Node):
 class SourceIOFlexConstantNode(_PropNode, Node):
     bl_idname = "SourceIOFlexConstantNode"
     bl_label = "Flex constant"
-    value: bpy.props.FloatProperty(name="Value", default=0.0)
+    bl_description = "Outputs a fixed number for use in flex expressions"
+    value: bpy.props.FloatProperty(name="Value", default=0.0, description="Fixed number used as the flex value")
 
     def init(self, context):
         self.outputs.new("SourceIOFlexValueSocket", "Value")
@@ -148,7 +173,8 @@ def _input_expression(node, name, resolve):
 class SourceIOFlexMathNode(_PropNode, Node):
     bl_idname = "SourceIOFlexMathNode"
     bl_label = "Flex arithmetic"
-    operation: bpy.props.EnumProperty(name="Operation", items=(
+    bl_description = "Combine two flex values with add, subtract, multiply, divide, min or max"
+    operation: bpy.props.EnumProperty(name="Operation", description="Arithmetic applied to inputs A and B", items=(
         ("ADD", "Add", "A + B"), ("SUBTRACT", "Subtract", "A - B"),
         ("MULTIPLY", "Multiply", "A * B"), ("DIVIDE", "Divide", "A / B"),
         ("MIN", "Minimum", "min(A, B)"), ("MAX", "Maximum", "max(A, B)")))
@@ -170,8 +196,11 @@ class SourceIOFlexMathNode(_PropNode, Node):
 class SourceIOFlexClampNode(_PropNode, Node):
     bl_idname = "SourceIOFlexClampNode"
     bl_label = "Flex clamp"
-    minimum: bpy.props.FloatProperty(name="Minimum", default=0.0)
-    maximum: bpy.props.FloatProperty(name="Maximum", default=1.0)
+    bl_description = "Limit a flex value to a minimum and maximum"
+    minimum: bpy.props.FloatProperty(
+        name="Minimum", default=0.0, description="Lower limit the value is clamped to")
+    maximum: bpy.props.FloatProperty(
+        name="Maximum", default=1.0, description="Upper limit the value is clamped to")
 
     def init(self, context):
         self.inputs.new("SourceIOFlexValueSocket", "Value")
@@ -189,14 +218,19 @@ class SourceIOFlexClampNode(_PropNode, Node):
 class SourceIOFlexRemapNode(_PropNode, Node):
     bl_idname = "SourceIOFlexRemapNode"
     bl_label = "Flex remap"
-    input_minimum: bpy.props.FloatProperty(name="Input minimum", default=0.0)
-    input_maximum: bpy.props.FloatProperty(name="Input maximum", default=1.0)
-    output_minimum: bpy.props.FloatProperty(name="Output minimum",
-                                            default=0.0)
-    output_maximum: bpy.props.FloatProperty(name="Output maximum",
-                                            default=1.0)
-    clamp_input: bpy.props.BoolProperty(name="Clamp input")
-    clamp_output: bpy.props.BoolProperty(name="Clamp output")
+    bl_description = "Linearly remap a flex value from an input range to an output range"
+    input_minimum: bpy.props.FloatProperty(
+        name="Input minimum", default=0.0, description="Input value that maps to the output minimum")
+    input_maximum: bpy.props.FloatProperty(
+        name="Input maximum", default=1.0, description="Input value that maps to the output maximum")
+    output_minimum: bpy.props.FloatProperty(
+        name="Output minimum", default=0.0, description="Result when the input is at the input minimum")
+    output_maximum: bpy.props.FloatProperty(
+        name="Output maximum", default=1.0, description="Result when the input is at the input maximum")
+    clamp_input: bpy.props.BoolProperty(
+        name="Clamp input", description="Limit the input to the input range before remapping")
+    clamp_output: bpy.props.BoolProperty(
+        name="Clamp output", description="Limit the result to the output range")
 
     def init(self, context):
         self.width = 200
@@ -217,6 +251,7 @@ class SourceIOFlexRemapNode(_PropNode, Node):
 class SourceIOFlexInvertNode(_PropNode, Node):
     bl_idname = "SourceIOFlexInvertNode"
     bl_label = "Flex invert"
+    bl_description = "Flip a flex value to 1 - value"
 
     def init(self, context):
         self.inputs.new("SourceIOFlexValueSocket", "Value")
@@ -233,12 +268,16 @@ class SourceIOFlexInvertNode(_PropNode, Node):
 class SourceIOFlexCrossfadeNode(_PropNode, Node):
     bl_idname = "SourceIOFlexCrossfadeNode"
     bl_label = "Flex crossfade"
-    minimum: bpy.props.FloatProperty(name="Input minimum", default=0.0)
-    maximum: bpy.props.FloatProperty(name="Input maximum", default=1.0)
-    interpolation: bpy.props.EnumProperty(name="Interpolation", items=(
-        ("LINEAR", "Linear", "Blend at a constant rate"),
-        ("SMOOTH", "Ease in/out",
-         "Smoothstep with zero slope at both endpoints")))
+    bl_description = "Split a flex value into two complementary weights, From and To, that always sum to 1"
+    minimum: bpy.props.FloatProperty(
+        name="Input minimum", default=0.0, description="Input value where the crossfade starts (From = 1, To = 0)")
+    maximum: bpy.props.FloatProperty(
+        name="Input maximum", default=1.0, description="Input value where the crossfade ends (From = 0, To = 1)")
+    interpolation: bpy.props.EnumProperty(
+        name="Interpolation", description="How the weights change between the input minimum and maximum", items=(
+            ("LINEAR", "Linear", "Blend at a constant rate"),
+            ("SMOOTH", "Ease in/out",
+             "Smoothstep with zero slope at both endpoints")))
 
     def init(self, context):
         self.width = 190
@@ -260,9 +299,10 @@ class SourceIOFlexCrossfadeNode(_PropNode, Node):
 class SourceIOFlexRawExpressionNode(_PropNode, Node):
     bl_idname = "SourceIOFlexRawExpressionNode"
     bl_label = "Flex raw expression"
+    bl_description = "Flex value from hand-written DMX expression text"
     expression: bpy.props.StringProperty(
         name="DMX expression",
-        description="Advanced Source Tools expression")
+        description="Advanced Source Tools expression written as-is into the flex rule (wrapped in parentheses)")
 
     def init(self, context):
         self.outputs.new("SourceIOFlexValueSocket", "Value")
@@ -308,18 +348,24 @@ def _extra_range(node, resolve):
 
 
 class SourceIO_PG_FlexSequenceShape(PropertyGroup):
-    shape_name: bpy.props.StringProperty(name="Shape key")
+    """One shape key stop of a flex sequence rule"""
+    shape_name: bpy.props.StringProperty(name="Shape key", description="Shape key used at this stop of the sequence")
 
 
 class SourceIOFlexSequenceRuleNode(_PropNode, Node):
     bl_idname = "SourceIOFlexSequenceRuleNode"
     bl_label = "Flex sequence rule"
+    bl_description = "Step a controller from 0 to 1 through an ordered list of shape keys with one blend mode"
 
     obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object,
-                                   poll=lambda self, obj: obj.type == 'MESH')
-    shapes: bpy.props.CollectionProperty(type=SourceIO_PG_FlexSequenceShape)
+                                   poll=lambda self, obj: obj.type == 'MESH',
+                                   description="Mesh object that owns the shape keys")
+    shapes: bpy.props.CollectionProperty(
+        type=SourceIO_PG_FlexSequenceShape,
+        description="Shape key stops in order, from the controller's 0 end to its 1 end")
     interpolation: bpy.props.EnumProperty(
-        name="Blend", default='SMOOTH', items=(
+        name="Blend", default='SMOOTH', description="How adjacent shape keys blend as the controller moves 0 to 1",
+        items=(
             ("LINEAR", "Linear", "Crossfade adjacent stops at a constant rate"),
             ("SMOOTH", "Smooth crossfade", "Ease into and out of each stop while both shapes overlap"),
             ("THROUGH_BASIS", "Fade through Basis", "Fade out fully before fading in the next shape"),
@@ -329,9 +375,12 @@ class SourceIOFlexSequenceRuleNode(_PropNode, Node):
         update=lambda self, context: self.sync_extra_range(),
         description="Use each key's slider maximum for its forward pose and add "
                     "a reversed pose before it if its slider minimum is negative (except in Cumulative mode)")
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    orphaned: bpy.props.BoolProperty(options={'HIDDEN'})
-    needs_review: bpy.props.BoolProperty(options={'HIDDEN'})
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    orphaned: bpy.props.BoolProperty(
+        options={'HIDDEN'}, description="A shape key of this rule no longer exists; the node is kept for editing")
+    needs_review: bpy.props.BoolProperty(
+        options={'HIDDEN'}, description="A shape key change was ambiguous; retarget the node and sync")
 
     sync_extra_range = _sync_extra_range
 
@@ -397,19 +446,26 @@ def _draw_status(layout, node):
 class SourceIOFlexShapeRuleNode(_PropNode, Node):
     bl_idname = "SourceIOFlexShapeRuleNode"
     bl_label = "Shape flex rule"
-    obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object)
-    shape_name: bpy.props.StringProperty(name="Shape key")
-    wrinkle_scale: bpy.props.FloatProperty(name="Wrinkle scale")
+    bl_description = "Drive one shape key from a flex value; the basic flex rule"
+    obj: bpy.props.PointerProperty(
+        name="Mesh object", type=bpy.types.Object, description="Mesh object that owns the shape key")
+    shape_name: bpy.props.StringProperty(name="Shape key", description="Shape key (flex) this rule drives")
+    wrinkle_scale: bpy.props.FloatProperty(
+        name="Wrinkle scale", description="Scale of the wrinkle map written for this flex in the DMX (0 = none)")
     use_shape_range: bpy.props.BoolProperty(
         name="Use shape key range",
         update=lambda self, context: self.sync_extra_range(),
         description="Give the directly connected controller the shape key's "
                     "slider min/max (e.g. -1..1 to also apply the shape "
                     "reversed)")
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    orphaned: bpy.props.BoolProperty(name="Orphaned shape", options={'HIDDEN'})
-    needs_review: bpy.props.BoolProperty(name="Ambiguous change",
-                                         options={'HIDDEN'})
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    orphaned: bpy.props.BoolProperty(
+        name="Orphaned shape", options={'HIDDEN'},
+        description="The shape key no longer exists; the node is kept for editing")
+    needs_review: bpy.props.BoolProperty(
+        name="Ambiguous change", options={'HIDDEN'},
+        description="A shape key change was ambiguous; retarget the node and sync")
 
     sync_extra_range = _sync_extra_range
 
@@ -457,15 +513,22 @@ class SourceIOFlexCorrectiveRuleNode(_PropNode, Node):
     makes the corrective stereo too: its halves read the left/right sides of
     that controller.
     """
+    bl_description = "Corrective shape weighted by the product of two or more driver values"
     bl_idname = "SourceIOFlexCorrectiveRuleNode"
     bl_label = "Corrective flex rule"
-    obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object)
-    shape_name: bpy.props.StringProperty(name="Shape key")
-    wrinkle_scale: bpy.props.FloatProperty(name="Wrinkle scale")
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    orphaned: bpy.props.BoolProperty(name="Orphaned shape", options={'HIDDEN'})
-    needs_review: bpy.props.BoolProperty(name="Ambiguous change",
-                                         options={'HIDDEN'})
+    obj: bpy.props.PointerProperty(
+        name="Mesh object", type=bpy.types.Object, description="Mesh object that owns the corrective shape key")
+    shape_name: bpy.props.StringProperty(name="Shape key", description="Corrective shape key this rule drives")
+    wrinkle_scale: bpy.props.FloatProperty(
+        name="Wrinkle scale", description="Scale of the wrinkle map written for this flex in the DMX (0 = none)")
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    orphaned: bpy.props.BoolProperty(
+        name="Orphaned shape", options={'HIDDEN'},
+        description="The shape key no longer exists; the node is kept for editing")
+    needs_review: bpy.props.BoolProperty(
+        name="Ambiguous change", options={'HIDDEN'},
+        description="A shape key change was ambiguous; retarget the node and sync")
 
     def init(self, context):
         self.width = 200
@@ -519,24 +582,33 @@ class SourceIOFlexStereoRuleNode(_PropNode, Node):
 
     In shared mode, controllers used in the expression become stereo sliders.
     """
+    bl_description = "Drive a left and right shape key pair from one shared value or from separate values"
     bl_idname = "SourceIOFlexStereoRuleNode"
     bl_label = "Stereo flex rule"
-    obj: bpy.props.PointerProperty(name="Mesh object", type=bpy.types.Object)
+    obj: bpy.props.PointerProperty(
+        name="Mesh object", type=bpy.types.Object, description="Mesh object that owns the left and right shape keys")
     left_shape: bpy.props.StringProperty(
-        name="Left shape key", update=lambda self, context: self._fill_opposite("L"))
+        name="Left shape key", description="Shape key driven for the left side",
+        update=lambda self, context: self._fill_opposite("L"))
     right_shape: bpy.props.StringProperty(
-        name="Right shape key", update=lambda self, context: self._fill_opposite("R"))
-    wrinkle_scale: bpy.props.FloatProperty(name="Wrinkle scale")
+        name="Right shape key", description="Shape key driven for the right side",
+        update=lambda self, context: self._fill_opposite("R"))
+    wrinkle_scale: bpy.props.FloatProperty(
+        name="Wrinkle scale", description="Scale of the wrinkle map written for these flexes in the DMX (0 = none)")
     use_shape_range: bpy.props.BoolProperty(
         name="Use shape key range",
         update=lambda self, context: self.sync_extra_range(),
         description="Give the directly connected controller the shape key's "
                     "slider min/max (e.g. -1..1 to also apply the shape "
                     "reversed)")
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    orphaned: bpy.props.BoolProperty(name="Orphaned shape", options={'HIDDEN'})
-    needs_review: bpy.props.BoolProperty(name="Ambiguous change",
-                                         options={'HIDDEN'})
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    orphaned: bpy.props.BoolProperty(
+        name="Orphaned shape", options={'HIDDEN'},
+        description="A shape key no longer exists; the node is kept for editing")
+    needs_review: bpy.props.BoolProperty(
+        name="Ambiguous change", options={'HIDDEN'},
+        description="A shape key change was ambiguous; retarget the node and sync")
 
     sync_extra_range = _sync_extra_range
 
@@ -583,11 +655,15 @@ class SourceIOFlexStereoRuleNode(_PropNode, Node):
 class SourceIOFlexRulesNode(_PropNode, Node):
     bl_idname = "SourceIOFlexRulesNode"
     bl_label = "Flex rules"
-    group_id: bpy.props.StringProperty(options={'HIDDEN'})
-    sync_warning: bpy.props.StringProperty(name="Sync warning",
-                                           options={'HIDDEN'})
-    known_shapes: bpy.props.StringProperty(options={'HIDDEN'})
-    missing_shapes: bpy.props.StringProperty(options={'HIDDEN'})
+    bl_description = "Collect flex controllers and rules into the flex rule set written to the model"
+    group_id: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Internal id tying this node to its flex rule group")
+    sync_warning: bpy.props.StringProperty(
+        name="Sync warning", options={'HIDDEN'}, description="Problem found by the last shape key sync")
+    known_shapes: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Shape keys seen by the last sync, used to detect renames and deletions")
+    missing_shapes: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Shape keys that have no flex rule yet, one per line")
     use_drivers: bpy.props.BoolProperty(
         name="Blender drivers",
         description="Drive the shape keys from these flex rules in Blender, with a slider per controller in the "
@@ -599,8 +675,10 @@ class SourceIOFlexRulesNode(_PropNode, Node):
         name="Slider object", type=bpy.types.Object, poll=lambda self, obj: obj.type in {'MESH', 'ARMATURE'},
         description="Mesh or armature (e.g. the model's skeleton) that gets the controller sliders (blank: the mesh "
                     "with the most rules)")
-    driver_state: bpy.props.StringProperty(options={'HIDDEN'})
-    driver_error: bpy.props.StringProperty(options={'HIDDEN'})
+    driver_state: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Record of the Blender drivers and sliders this node installed")
+    driver_error: bpy.props.StringProperty(
+        options={'HIDDEN'}, description="Error from the last driver rebuild")
 
     def init(self, context):
         self.inputs.new("SourceIOFlexControlSocket", "Controllers",
@@ -640,6 +718,7 @@ class SourceIOFlexRulesNode(_PropNode, Node):
 class SourceIOFlexGroupNode(_PropNode, NodeCustomGroup):
     bl_idname = "SourceIOFlexGroupNode"
     bl_label = "Flex rule group"
+    bl_description = "Reusable group of flex controllers and rules that outputs one flex rule set"
 
     def init(self, context):
         create_inner_tree(self)
