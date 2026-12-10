@@ -549,6 +549,19 @@ def eye_look_toggled(output, context):
         set_eye_look(preview, output.compiled_preview_eye_look)
 
 
+def set_ambient_occlusion(preview, enabled: bool):
+    """SFM's screen-space ambient occlusion on the preview, with its default radius, strength and bias."""
+    preview.viewer.set_ambient_occlusion(enabled)
+    preview.revision += 1
+    redraw_views()
+
+
+def ambient_occlusion_toggled(output, context):
+    preview = _previews.get((output.id_data.name, output.name))
+    if preview is not None:
+        set_ambient_occlusion(preview, output.compiled_preview_ambient_occlusion)
+
+
 def step_jiggle():
     """Timer: advance the jiggling previews by the real time since the last step and redraw them."""
     global _jiggle_clock
@@ -651,6 +664,8 @@ def show_compiled_preview(output, plan) -> None:
         set_jiggle(preview, True)
     if output.compiled_preview_eye_look:
         set_eye_look(preview, True)
+    if output.compiled_preview_ambient_occlusion:
+        set_ambient_occlusion(preview, True)
     compiled_preview_ui.sync_jiggle(wm)
     # The compiled mesh sits exactly where the Blender meshes are: drawing both z-fights
     for name in preview.meshes:

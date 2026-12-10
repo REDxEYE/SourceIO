@@ -2043,6 +2043,12 @@ class OffscreenViewer:
         """
         ...
 
+    def set_ambient_occlusion(self, enabled: bool, radius: float = 15.0, strength: float = 1.0, bias: float = 0.0005) -> None:
+        """
+        SFM's screen-space ambient occlusion (DmeCamera SSAORadius, SSAOStrength, SSAOBias).
+        """
+        ...
+
     def set_eyeball(self, eyeball: int, bone: int, position: Vec3, diameter: float, z_angle: float = 0.0, pupil_scale: float = 1.0) -> None:
         """
         Replace an eyeball (model order) of the loaded MDL in memory as studiomdl's `eyeball` compiles it: compiled bone index, model-space center, diameter, iris angle in degrees and pupil scale.

@@ -901,6 +901,11 @@ class SourceIOPropModelNode(_PropNode, Node):
         update=lambda self, context: _compiled_preview().eye_look_toggled(self, context),
         description="Aim the preview's eyes at the 3D view's camera; off, they look where the model's eyes "
                     "attachment points")
+    compiled_preview_ambient_occlusion: bpy.props.BoolProperty(
+        name="Ambient occlusion", default=False,
+        update=lambda self, context: _compiled_preview().ambient_occlusion_toggled(self, context),
+        description="SFM's screen-space ambient occlusion (its default radius, strength and bias): darkens "
+                    "Phong and EyeRefract materials by their $ambientocclusion")
     compiled_preview_mode: bpy.props.EnumProperty(
         name="Preview renderer", default='HLMV',
         items=(('HLMV', "HLMV preview", "HLMV renders the model offscreen and the 3D view shows its frame"),
@@ -959,6 +964,7 @@ class SourceIOPropModelNode(_PropNode, Node):
         sub.enabled = self.compiled_preview_mode == 'HLMV'
         sub.prop(self, "compiled_preview_jiggle", toggle=True, text="", icon='FORCE_HARMONIC')
         row.prop(self, "compiled_preview_eye_look", toggle=True, text="", icon='CAMERA_DATA')
+        row.prop(self, "compiled_preview_ambient_occlusion", toggle=True, text="", icon='SHADING_RENDERED')
         if self.compiled_preview_error:
             _label_wrapped(layout, self.compiled_preview_error)
 

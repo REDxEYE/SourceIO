@@ -1012,6 +1012,24 @@ class ExportGraphTests(unittest.TestCase):
                 rgb = frame()
                 self.assertEqual(tuple(rgb[:2] > 100), (clamp_s, clamp_t))
 
+        # SSAO: a flat mesh doesn't occlude itself; a bias that sinks the samples below the surface darkens Phong.
+        viewer.uvs[:] = 0.5
+        viewer.buffers.clear()
+        white = studiomdl.Texture.from_pixels(np.full((4, 4, 4), 255, dtype=np.uint8))
+        viewer.set_material(0, studiomdl.Material('VertexLitGeneric', {
+            '$basetexture': white, '$phong': 1, '$ambientocclusion': 1, '$nocull': 1}))
+        frame()
+        for future in viewer.pending.values():
+            future.result()
+        frame()
+        viewer.make_images()
+        plain = frame()
+        self.assertGreater(plain.mean(), 30)
+        viewer.set_ambient_occlusion(True)
+        self.assertLess(np.abs(frame() - plain).max(), 2)
+        viewer.set_ambient_occlusion(True, bias=-0.05)
+        self.assertLess(frame().mean(), plain.mean() - 10)
+
     def test_aim_constraint_at_an_unweighted_bone_compiles_with_both_backends(self):
         from SourceIO.library.models.mdl.structs.bone import ProceduralBoneType
         from SourceIO.library.models.mdl.v49.mdl_file import MdlV49

@@ -506,7 +506,8 @@ class _VMTNodeMixin:
                 if prop is not None and (prop.subtype == 'COLOR' or getattr(prop, 'is_array', False)):
                     # Label beside a swatch or a vector's fields, not above them
                     split = box.split(factor=0.4)
-                    split.label(text=prop.name)
+                    # Not prop.name: RNA lookup returns the built-in Node.color for 'color' ($color2)
+                    split.label(text=type(self).__annotations__[item.prop].keywords['name'])
                     split.row(align=True).prop(self, item.prop, text='')
                 else:
                     item.draw(self, box)

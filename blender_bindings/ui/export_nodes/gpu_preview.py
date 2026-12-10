@@ -34,7 +34,7 @@ _VC, _PC = 256, 224  # register rows of the 'sfm' uniform block
 _COMPONENTS = {'FLOAT': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}
 # Source blend modes (planner names) as Blender blend states
 _BLEND = {'NONE': 'NONE', 'ALPHA': 'ALPHA', 'ADD': 'ADDITIVE_PREMULT', 'BLEND_ADD': 'ADDITIVE'}
-_programs: dict = {}  # shader_key -> GPUShader; pinned shader archives are immutable
+_programs: dict = {}  # shader_key -> GPUShader; pinned shader archives are immutable; 'ao_*' the SSAO passes
 _decoder = ThreadPoolExecutor(max_workers=2, thread_name_prefix='sourceio_gpu_textures')
 _waiting: set = set()  # viewers with decodes in flight or images to make
 
@@ -127,6 +127,86 @@ def _program(plan) -> gpu.types.GPUShader:
     return program
 
 
+# SFM's SSAO (ifm's ComputeAmbientOcclusion), as studiomdl_v2's render/gl/ambient_occlusion.cpp ports it; keep the two
+# in step. A normal/depth pass of the opaque meshes (depth in world units along the view from the near plane), then
+# sfm_ambientocclusion_ps30's nine reflected sphere samples, averaged over four hashed noise offsets for SFM's
+# progressive refinement.
+_AO_NORMAL_DEPTH = ("""
+void main() {
+    normal_depth = vec4(normal, dot(position - eye.xyz, forward.xyz));
+    gl_Position = clip * vec4(position, 1.0);
+}""", """
+void main() { color = vec4(normalize(normal_depth.xyz), normal_depth.w); }""")
+_AO_OCCLUSION = ("""
+void main() {
+    near_point = near;
+    far_point = far;
+    gl_Position = vec4(corner, 0.0, 1.0);
+}""", """
+vec3 noise(vec2 p) {
+    vec2 h = fract(sin(vec2(dot(p, vec2(12.9898, 78.233)), dot(p, vec2(39.3468, 11.1351)))) * 43758.5453);
+    float z = h.x * 2.0 - 1.0, a = h.y * 6.2831853, r = sqrt(1.0 - z * z);
+    return vec3(r * cos(a), r * sin(a), z);
+}
+float sample_depth(vec2 uv) {
+    ivec2 size = textureSize(normal_depth, 0);
+    return texelFetch(normal_depth, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0).w;
+}
+void main() {
+    const vec3 samples[9] = vec3[9](vec3(0.0835, 0.1817, 0.3113), vec3(-0.0507, -0.0137, 0.0391),
+        vec3(0.0323, -0.0114, 0.2571), vec3(-0.2277, 0.4029, 0.0833), vec3(-0.6220, 0.0308, -0.1433),
+        vec3(0.6091, -0.5845, 0.2022), vec3(0.0090, 0.4909, -0.4580), vec3(-0.4695, -0.2820, -0.2223),
+        vec3(-0.3239, -0.6561, -0.4623));
+    vec4 nd = texelFetch(normal_depth, ivec2(gl_FragCoord.xy), 0);
+    if (nd.w > 1e29) {
+        color = vec4(1.0);
+        return;
+    }
+    vec3 a = near_point.xyz / near_point.w, b = far_point.xyz / far_point.w;
+    vec3 position = a + (b - a) * ((nd.w - dot(a - eye.xyz, forward.xyz)) / dot(b - a, forward.xyz));
+    vec3 normal = normalize(nd.xyz);
+    position += normal * nd.w * params.z;
+    vec2 tile = mod(floor(gl_FragCoord.xy), 32.0);
+    float occlusion = 0.0;
+    for (int j = 0; j < 4; ++j) {
+        vec3 r = noise(tile + vec2(float(j) * 33.0, float(j) * 71.0));
+        for (int i = 0; i < 9; ++i) {
+            vec3 d = reflect(samples[i], r);
+            if (dot(d, normal) < 0.0) d = reflect(d, normal);
+            vec3 s = position + params.x * 0.25 * d;
+            vec4 c = clip * vec4(s, 1.0);
+            float delta = (dot(s - eye.xyz, forward.xyz) - sample_depth(c.xy / c.w * 0.5 + 0.5)) * params.y;
+            occlusion += clamp(1.0 / (delta + 0.618) - 0.618, 0.0, 1.0) * clamp(delta * 1e7, 0.0, 1.0);
+        }
+    }
+    float visibility = 1.0 - occlusion / 36.0;
+    color = vec4(vec3(visibility * visibility), 1.0);
+}""")
+
+
+def _ao_program(name, inputs, varyings, matrices, sampler, sources) -> gpu.types.GPUShader:
+    program = _programs.get(name)
+    if program is None:
+        info = gpu.types.GPUShaderCreateInfo()
+        for index, (kind, attribute) in enumerate(inputs):
+            info.vertex_in(index, kind, attribute)
+        interface = gpu.types.GPUStageInterfaceInfo(f'sourceio_{name}')
+        for varying in varyings:
+            interface.smooth('VEC4', varying)
+        info.vertex_out(interface)
+        for matrix in matrices:
+            info.push_constant('MAT4', matrix)
+        for vector in ('eye', 'forward', 'params'):
+            info.push_constant('VEC4', vector)
+        if sampler:
+            info.sampler(0, 'FLOAT_2D', sampler)
+        info.fragment_out(0, 'VEC4', 'color')
+        info.vertex_source(sources[0])
+        info.fragment_source(sources[1])
+        program = _programs[name] = gpu.shader.create_from_info(info)
+    return program
+
+
 def _decode(read, cube: bool):
     """Worker thread: (pixels, is_float, VTF flags) of the VTF bytes ``read()`` returns (first frame and mip,
     top row first like HLMV's upload: the UVs expect it; uint8 unless the VTF holds floats), or None without bytes."""
@@ -186,7 +266,8 @@ def _gpu_texture(pixels, is_float: bool, srgb: bool, cube: bool, opaque: bool) -
     texture = gpu.types.GPUTexture(width if cube else (width, height), is_cubemap=cube,
                                    format='RGBA32F' if is_float else 'SRGB8_A8' if srgb else 'RGBA8',
                                    data=gpu.types.Buffer('FLOAT', pixels.size, np.ascontiguousarray(pixels).ravel()))
-    texture.filter_mode(True)
+    if hasattr(texture, 'filter_mode'):  # Blender 5.0+; 4.5 samples with its default filtering
+        texture.filter_mode(True)
     return texture
 
 
@@ -224,6 +305,8 @@ class GpuViewer:
         self.buffers = {}  # vertex input names -> GPUVertBuf of the deformed vertices
         self.groups = self._groups()
         self.eye_look = False
+        self.occlusion = None  # SSAO (radius, strength, bias) or off
+        self.occlusion_buffers = None  # (width, height, normal/depth, SSAO and depth textures, their framebuffers)
 
     # The OffscreenViewer calls the compiled preview makes
     def materials(self):
@@ -231,6 +314,9 @@ class GpuViewer:
 
     def set_eye_look(self, enabled):
         self.eye_look = enabled
+
+    def set_ambient_occlusion(self, enabled, radius=15.0, strength=1.0, bias=0.0005):
+        self.occlusion = (radius, strength, bias) if enabled else None
 
     def material(self, index):
         return self.slots[index].material
@@ -488,10 +574,78 @@ class GpuViewer:
         drawn = [(self.slots[texture], eyeball, indices) for texture, eyeball, indices in self.groups
                  if self.slots[texture].plan is not None]
         # studiorender: opaque meshes first, then the translucent ones in mesh order
+        occlusion = self._occlusion(frame[0], drawn)
         for slot, eyeball, indices in sorted(drawn, key=lambda item: item[0].plan['blend'] != 'NONE'):
-            self._draw_group(slot, eyeball, indices, frame, eyes, light_count)
+            self._draw_group(slot, eyeball, indices, frame, eyes, light_count, occlusion)
 
-    def _draw_group(self, slot, eyeball, indices, frame, eyes, light_count):
+    def _occlusion(self, vc, drawn):
+        """This frame's SSAO texture and cScreenSize, or None when off or no drawn material samples it."""
+        if self.occlusion is None or not any(slot.plan['occlusion_unit'] is not None for slot, _, _ in drawn):
+            return None
+        x, y, width, height = gpu.state.viewport_get()
+        if width <= 0 or height <= 0:
+            return None
+        if self.occlusion_buffers is None or self.occlusion_buffers[:2] != (width, height):
+            # Framebuffers, not GPUOffScreen: their bind() restores the caller's framebuffer, an offscreen's the window
+            # A GPUFrameBuffer doesn't keep its attachments alive: hold the depth texture here
+            normal_depth = gpu.types.GPUTexture((width, height), format='RGBA32F')
+            result = gpu.types.GPUTexture((width, height), format='RGBA8')
+            depth = gpu.types.GPUTexture((width, height), format='DEPTH_COMPONENT32F')
+            self.occlusion_buffers = (width, height, normal_depth, result, depth,
+                                      gpu.types.GPUFrameBuffer(depth_slot=depth, color_slots=normal_depth),
+                                      gpu.types.GPUFrameBuffer(color_slots=result))
+        normal_depth, result, _, normal_depth_target, result_target = self.occlusion_buffers[2:]
+        clip = np.array([vc[row] for row in range(8, 12)], np.float64)
+        unproject = np.linalg.inv(clip)
+        near, far = (unproject @ (0, 0, z, 1) for z in (-1, 1))
+        near, far = near[:3] / near[3], far[:3] / far[3]
+        forward = (far - near) / np.linalg.norm(far - near)
+        eye, forward = (*near, 0.0), (*forward, 0.0)
+        radius, strength, bias = self.occlusion
+        radius = max(radius, 1e-3)
+        params = (radius, 1.0 / (radius * max(strength, 1e-3)), bias, 0.0)
+        clip_matrix = Matrix(clip.tolist())
+        gpu.state.blend_set('NONE')
+        gpu.state.face_culling_set('NONE')
+        with normal_depth_target.bind():
+            gpu.state.depth_mask_set(True)  # before the clear, which skips depth while writes are off
+            normal_depth_target.clear(color=(0.0, 0.0, 0.0, 1e30), depth=1.0)
+            gpu.state.depth_test_set('LESS_EQUAL')
+            program = _ao_program('ao_normal_depth', (('VEC3', 'position'), ('VEC3', 'normal')), ('normal_depth',),
+                                  ('clip',), None, _AO_NORMAL_DEPTH)
+            program.bind()
+            program.uniform_float('clip', clip_matrix)
+            program.uniform_float('eye', eye)
+            program.uniform_float('forward', forward)
+            buffer = self._buffer((('VEC3', 'position'), ('VEC3', 'normal')))
+            for slot, _, indices in drawn:
+                if slot.plan['blend'] == 'NONE':
+                    gpu.types.GPUBatch(type='TRIS', buf=buffer, elem=indices).draw(program)
+        with result_target.bind():
+            gpu.state.depth_test_set('NONE')
+            gpu.state.depth_mask_set(False)
+            program = _ao_program('ao_occlusion', (('VEC2', 'corner'), ('VEC4', 'near'), ('VEC4', 'far')),
+                                  ('near_point', 'far_point'), ('clip',), 'normal_depth', _AO_OCCLUSION)
+            # The near and far plane points of the view corners, homogeneous: they interpolate linearly on screen.
+            corners = np.array(((-1, -1), (1, -1), (-1, 1), (1, 1)), np.float64)
+            layout = gpu.types.GPUVertFormat()
+            for name, size in (('corner', 2), ('near', 4), ('far', 4)):
+                layout.attr_add(id=name, comp_type='F32', len=size, fetch_mode='FLOAT')
+            quad = gpu.types.GPUVertBuf(layout, 4)
+            quad.attr_fill('corner', corners.astype(np.float32))
+            for name, z in (('near', -1.0), ('far', 1.0)):
+                points = np.column_stack((corners, np.full(4, z), np.ones(4))) @ unproject.T
+                quad.attr_fill(name, np.ascontiguousarray(points, np.float32))
+            program.bind()
+            program.uniform_float('clip', clip_matrix)
+            program.uniform_float('eye', eye)
+            program.uniform_float('forward', forward)
+            program.uniform_float('params', params)
+            program.uniform_sampler('normal_depth', normal_depth)
+            gpu.types.GPUBatch(type='TRI_STRIP', buf=quad).draw(program)
+        return result, (1.0 / width, 1.0 / height, -x / width, -y / height)
+
+    def _draw_group(self, slot, eyeball, indices, frame, eyes, light_count, occlusion):
         vc, camera, cube, packed, luminance = frame
         plan = slot.plan
         registers = slot.registers.copy()
@@ -505,6 +659,8 @@ class GpuViewer:
             registers[_VC + plan['lights_pc']:_VC + plan['lights_pc'] + 6] = packed
         if plan['luminance_pc'] is not None:
             registers[_VC + plan['luminance_pc']] = luminance
+        if occlusion is not None and plan['screen_pc'] is not None:
+            registers[_VC + plan['screen_pc']] = occlusion[1]
         if eyes is not None and 0 <= eyeball < len(eyes):
             for row, part in plan['eye_vc']:
                 registers[row] = eyes[eyeball, part]
@@ -525,7 +681,9 @@ class GpuViewer:
         samplers = {unit: name for unit, _, name in plan['samplers']}
         clamp_s = clamp_t = 0
         for unit, key, srgb, cube, opaque, fallback in slot.textures:
-            if unit in samplers:
+            if unit in samplers and occlusion is not None and unit == plan['occlusion_unit']:
+                program.uniform_sampler(samplers[unit], occlusion[0])
+            elif unit in samplers:
                 program.uniform_sampler(samplers[unit], self._texture(key, srgb, cube, opaque, fallback))
                 if not _NATIVE_WRAP and not cube and (decoded := self.decoded.get(key)) is not None:
                     flags = decoded[2]
