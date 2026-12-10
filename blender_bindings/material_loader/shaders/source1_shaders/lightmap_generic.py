@@ -59,6 +59,9 @@ class LightmapGeneric(DetailSupportMixin, Source1ShaderBase):
     #: None and ``$basetexture``'s own alpha is used.
     _blended_alpha_output = None
 
+    #: Base (or detail-blended) alpha scaling an ``$additive $translucent`` surface; None otherwise.
+    _additive_alpha = None
+
     # ------------------------------------------------------------------ textures
 
     @property
@@ -118,6 +121,10 @@ class LightmapGeneric(DetailSupportMixin, Source1ShaderBase):
     @property
     def translucent(self):
         return self._bool_property('$translucent')
+
+    @property
+    def additive(self):
+        return self._bool_property('$additive')
 
     @property
     def selfillum(self):
@@ -249,6 +256,12 @@ class LightmapGeneric(DetailSupportMixin, Source1ShaderBase):
             self._setup_selfillum(shader, albedo_output, basetexture_node)
 
         self._setup_envmap(shader, basetexture_node, bumpmap_node, uv_node, uv_out)
+
+        final = self.apply_post_lighting(shader.outputs['BSDF'])
+        if self.additive:
+            final = self.additive_blend(final, self._additive_alpha)
+        if final != shader.outputs['BSDF']:
+            self.connect_nodes(final, material_output.inputs['Surface'])
 
     def _build_uv_chain(self):
         """Return ``(uv_node, uv_out)`` -- the texture coordinates every layer shares.
@@ -430,6 +443,12 @@ class LightmapGeneric(DetailSupportMixin, Source1ShaderBase):
             return
         if self.detail is not None and self.detailmode == TCOMBINE_MOD2X_SELECT_TWO_PATTERNS:
             return
+        alpha = self.detail_alpha if self.detail_alpha is not None else basetexture_node.outputs['Alpha']
+        if self.additive:
+            # additive_blend scales the added surface by alpha instead of blending it over the background
+            if self.translucent:
+                self._additive_alpha = alpha
+            return
 
         if self.alphatest:
             self.set_blend_mode('HASHED', alpha_threshold=self.alphatestreference)
@@ -441,7 +460,7 @@ class LightmapGeneric(DetailSupportMixin, Source1ShaderBase):
             # Fully opaque: alpha is not a blend factor here.
             return
 
-        self.connect_nodes(basetexture_node.outputs['Alpha'], shader.inputs['Alpha'])
+        self.connect_nodes(alpha, shader.inputs['Alpha'])
 
     def _setup_selfillum(self, shader, albedo_output, basetexture_node):
         """SDK: ``diffuse = lerp( diffuse, $selfillumtint * albedo, baseColor.a )``.

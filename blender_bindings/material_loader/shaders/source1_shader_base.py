@@ -1,7 +1,7 @@
 import bpy
 import numpy as np
 
-from SourceIO.blender_bindings.material_loader.shader_base import ShaderBase
+from SourceIO.blender_bindings.material_loader.shader_base import Nodes, ShaderBase
 from SourceIO.blender_bindings.source1.vtf import import_texture
 from SourceIO.blender_bindings.utils.texture_utils import check_texture_cache
 from SourceIO.library.shared.content_manager import ContentManager
@@ -163,3 +163,26 @@ class Source1ShaderBase(ShaderBase):
         del buffer
         image['normalmap_converted'] = True
         return image
+
+    def additive_blend(self, shader_socket, alpha=None):
+        """``$additive``: Source blends ONE, ONE (SRC_ALPHA, ONE with ``$translucent``), adding the surface to what
+        is behind it. Blender: a white Transparent BSDF keeps the background and the surface adds on top; with
+        ``alpha`` the added part is scaled by it. Returns the shader to output."""
+        self.set_blend_mode('BLEND')
+        material = self.bpy_material
+        if hasattr(material, 'use_transparent_shadow'):  # 4.2+: shadows follow the (fully) transparent surface
+            material.use_transparent_shadow = True
+        elif hasattr(material, 'shadow_method'):
+            material.shadow_method = 'NONE'
+        transparent = self.create_node(Nodes.ShaderNodeBsdfTransparent, '$additive background')
+        add = self.create_node(Nodes.ShaderNodeAddShader, '$additive')
+        self.connect_nodes(transparent.outputs[0], add.inputs[0])
+        self.connect_nodes(shader_socket, add.inputs[1])
+        if alpha is None:
+            return add.outputs[0]
+        # lerp(background, background + surface, alpha) == background + alpha * surface
+        mix = self.create_node(Nodes.ShaderNodeMixShader, '$additive alpha')
+        self.connect_nodes(alpha, mix.inputs['Fac'])
+        self.connect_nodes(transparent.outputs[0], mix.inputs[1])
+        self.connect_nodes(add.outputs[0], mix.inputs[2])
+        return mix.outputs[0]

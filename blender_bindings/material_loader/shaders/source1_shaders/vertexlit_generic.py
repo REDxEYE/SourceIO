@@ -39,19 +39,6 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
     def compress(self):
         texture_path = self._vmt.get_string('$compress', None)
         if texture_path is not None:
-            image = self.load_texture_or_default(texture_path, (0.5, 0.5, 1.0, 1.0))
-            if image == self.basetexture:
-                return image
-            image = self.convert_normalmap(image)
-            image.colorspace_settings.is_data = True
-            image.colorspace_settings.name = 'Non-Color'
-            return image
-        return None
-
-    @property
-    def compress(self):
-        texture_path = self._vmt.get_string('$compress', None)
-        if texture_path is not None:
             return self.load_texture_or_default(texture_path, (0.3, 0.0, 0.3, 1.0))
         return None
     
@@ -78,19 +65,6 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
     @property
     def bumpstretch(self):
         texture_path = self._vmt.get_string('$bumpstretch', None)
-        if texture_path is not None:
-            image = self.load_texture_or_default(texture_path, (0.5, 0.5, 1.0, 1.0))
-            if image == self.basetexture:
-                return image
-            image = self.convert_normalmap(image)
-            image.colorspace_settings.is_data = True
-            image.colorspace_settings.name = 'Non-Color'
-            return image
-        return None
-
-    @property
-    def lightwarptexture(self):
-        texture_path = self._vmt.get_string('$lightwarptexture', None)
         if texture_path is not None:
             image = self.load_texture_or_default(texture_path, (0.5, 0.5, 1.0, 1.0))
             if image == self.basetexture:
@@ -288,8 +262,6 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
         if self.alphatest or self.translucent:
             self.set_blend_mode('BLEND' if self.translucent else 'HASHED',
                                 alpha_threshold=self.alphatestreference if self.alphatest else None)
-        if self.additive:
-            self.set_blend_mode('BLEND')
         uv = None
 
         compress = self.compress
@@ -550,23 +522,14 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
                 self.connect_nodes(phongwarp.outputs[0], closure_output.inputs['$phongwarptexture'])
                 closure_output.inputs['b_doPhongWarp'].default_value = True
 
+            final = self.apply_post_lighting(final)
+            if split_render_engine:
+                final_cycles = self.apply_post_lighting(final_cycles)
             if self.additive:
+                # $translucent then scales the added surface by alpha in the $alphatest group below
+                final = self.additive_blend(final)
                 if split_render_engine:
-                    add_eevee = self.create_node(Nodes.ShaderNodeAddShader)
-                    add_cycles = self.create_node(Nodes.ShaderNodeAddShader)
-                    transparent = self.create_node(Nodes.ShaderNodeBsdfTransparent)
-                    self.connect_nodes(sio_diffuse.outputs['EEVEE Pass'], add_eevee.inputs[1])
-                    self.connect_nodes(sio_diffuse.outputs['Cycles Pass'], add_cycles.inputs[1])
-                    self.connect_nodes(transparent.outputs[0], add_eevee.inputs[0])
-                    self.connect_nodes(transparent.outputs[0], add_cycles.inputs[0])
-                    final = add_eevee.outputs[0]
-                    final_cycles = add_cycles.outputs[0]
-                else:
-                    add = self.create_node(Nodes.ShaderNodeAddShader)
-                    transparent = self.create_node(Nodes.ShaderNodeBsdfTransparent)
-                    self.connect_nodes(final, add.inputs[1])
-                    self.connect_nodes(transparent.outputs[0], add.inputs[0])
-                    final = add.outputs[0]
+                    final_cycles = self.additive_blend(final_cycles)
 
             if self.alphatest or self.translucent:
                 alphatest_node = self.create_node_group("$alphatest", [250, 0])
@@ -575,7 +538,7 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
                 alphatest_node.inputs['$allowalphatocoverage [boolean]'].default_value = self.allowalphatocoverage
                 alphatest_node.inputs['$translucent'].default_value = self.translucent
                 if basetexture:
-                    self.connect_nodes(basetexture_node.outputs[1],
+                    self.connect_nodes(self._alpha_output(basetexture_node),
                                        alphatest_node.inputs['Alpha [basemap texture alpha]'])
                 self.connect_nodes(final, alphatest_node.inputs[0])
                 final = alphatest_node.outputs[0]
@@ -587,7 +550,7 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
                     alphatest_node.inputs['$allowalphatocoverage [boolean]'].default_value = self.allowalphatocoverage
                     alphatest_node.inputs['$translucent'].default_value = self.translucent
                     if basetexture:
-                        self.connect_nodes(basetexture_node.outputs[1],
+                        self.connect_nodes(self._alpha_output(basetexture_node),
                                            alphatest_node.inputs['Alpha [basemap texture alpha]'])
                     self.connect_nodes(final_cycles, alphatest_node.inputs[0])
                     final_cycles = alphatest_node.outputs[0]
@@ -611,33 +574,19 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
                 basetexture_node.image = self.basetexture
                 basetexture_node.id_data.nodes.active = basetexture_node
 
+                albedo = basetexture_node.outputs['Color']
+                if self.detail:
+                    albedo, _ = self.handle_detail(shader.inputs['Base Color'], albedo)
                 if self.color or self.color2:
                     color_mix = self.create_node(Nodes.ShaderNodeMixRGB)
                     color_mix.blend_type = 'MULTIPLY'
-                    self.connect_nodes(basetexture_node.outputs['Color'], color_mix.inputs['Color1'])
+                    self.connect_nodes(albedo, color_mix.inputs['Color1'])
                     color_mix.inputs['Color2'].default_value = (self.color or self.color2)
                     color_mix.inputs['Fac'].default_value = 1.0
-                    self.connect_nodes(color_mix.outputs['Color'], shader.inputs['Base Color'])
-                else:
-                    self.connect_nodes(basetexture_node.outputs['Color'], shader.inputs['Base Color'])
-                if self.translucent or self.alphatest:
-                    self.connect_nodes(basetexture_node.outputs['Alpha'], shader.inputs['Alpha'])
-
-                if self.additive:
-                    basetexture_invert_node = self.create_node(Nodes.ShaderNodeInvert)
-                    basetexture_additive_mix_node = self.create_node(Nodes.ShaderNodeMixRGB)
-                    self.insert_node(basetexture_node.outputs['Color'], basetexture_additive_mix_node.inputs['Color1'],
-                                     basetexture_additive_mix_node.outputs['Color'])
-                    basetexture_additive_mix_node.inputs['Color2'].default_value = (1.0, 1.0, 1.0, 1.0)
-
-                    self.connect_nodes(basetexture_node.outputs['Color'], basetexture_invert_node.inputs['Color'])
-                    if is_blender_4():
-                        self.connect_nodes(basetexture_invert_node.outputs['Color'],
-                                           shader.inputs['Transmission Weight'])
-                    else:
-                        self.connect_nodes(basetexture_invert_node.outputs['Color'], shader.inputs['Transmission'])
-                    self.connect_nodes(basetexture_invert_node.outputs['Color'],
-                                       basetexture_additive_mix_node.inputs['Fac'])
+                    albedo = color_mix.outputs['Color']
+                self.connect_nodes(albedo, shader.inputs['Base Color'])
+                if (self.translucent or self.alphatest) and not self.additive:
+                    self.connect_nodes(self._alpha_output(basetexture_node), shader.inputs['Alpha'])
 
             bumpmap = self.bumpmap
             if bumpmap:
@@ -667,6 +616,17 @@ class VertexLitGeneric(DetailSupportMixin, Source1ShaderBase):
                         self.connect_nodes(basetexture_node.outputs['Color'], shader.inputs['Emission'])
 
             self._setup_phong(shader, self.get_node('$basetexture'))
+
+            final = self.apply_post_lighting(shader.outputs['BSDF'])
+            if self.additive:
+                alpha = self._alpha_output(basetexture_node) if basetexture and self.translucent else None
+                final = self.additive_blend(final, alpha)
+            if final != shader.outputs['BSDF']:
+                self.connect_nodes(final, material_output.inputs['Surface'])
+
+    def _alpha_output(self, basetexture_node):
+        """Base alpha, or the alpha a detail blend mode replaced it with."""
+        return self.detail_alpha if self.detail_alpha is not None else basetexture_node.outputs['Alpha']
 
     def _setup_phong(self, shader, basetexture_node):
         """Approximate Source's Phong specular on a Principled BSDF.
