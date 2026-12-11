@@ -232,7 +232,7 @@ class ContentManager(ContentProvider, metaclass=SingletonMeta):
 
         if (self.first_import is not None) and (self.priority_list is None):
             for child in children:
-                if not isinstance(child, (Source1GameInfoProvider, Source2GameInfoProvider, LooseFilesContentProvider)):
+                if not isinstance(child, (Source1GameInfoProvider, Source2GameInfoProvider, LooseFilesContentProvider, VPKContentProvider)):
                     continue
                 provider_path = child.filepath
                 if provider_path.is_file():
@@ -242,6 +242,7 @@ class ContentManager(ContentProvider, metaclass=SingletonMeta):
                     priority = child
                     children.discard(child)
                     self.priority_list = [priority, *children]
+                    children = self.priority_list
                     break
             else:
                 self.priority_list = False # we tried. no point to keep trying any further
