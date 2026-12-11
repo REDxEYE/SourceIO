@@ -534,9 +534,17 @@ class _StringDictionary(list):
         elif string is None:
             self.__string_index_writer(out_file, 0xFFFF if self.index_size == 2 else -1)
         else:
-            assert (string in self)
-            string_index = self.index(string)
-            self.__string_index_writer(out_file, string_index)
+            assert (string in self._indices)
+            self.__string_index_writer(out_file, self._indices[string])
+
+    @cached_property
+    def _indices(self):
+        """Index of each string (its first occurrence); built on the first write, once the list is complete.
+        list.index scanned the whole list for every attribute name and string value written."""
+        indices = {}
+        for index, string in enumerate(self):
+            indices.setdefault(string, index)
+        return indices
 
     def write_dictionary(self, out_file):
         if not self.dummy:
@@ -859,6 +867,10 @@ class _BinaryCodec:
     def write(self, buffer: BinaryIO):
         header = header_format.format('binary', self.encoding_ver, self.format, self.format_ver)
         buffer.write(header.encode('ascii') + b'\n\x00')
+        # Element references by ID: list.index compared every element (by UUID) for each reference written
+        self.__element_index = {}
+        for index, element in enumerate(self.elements):
+            self.__element_index.setdefault(element.id, index)
 
         if self.encoding_ver >= 9:
             write_int(buffer, 1 if self.prefix_attributes else 0)
@@ -898,10 +910,8 @@ class _BinaryCodec:
         elif element.placeholder:
             write_int(file, -2)
             write_string(file, element.id.hex)
-        elif element not in self.elements:
-            write_int(file, -1)
         else:
-            write_int(file, self.elements.index(element))
+            write_int(file, self.__element_index.get(element.id, -1))
 
     def _write_value_v1(self, buffer, value):
         if isinstance(value, Element):
