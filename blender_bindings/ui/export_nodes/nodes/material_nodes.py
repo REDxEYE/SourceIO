@@ -295,6 +295,9 @@ class _VMTNodeMixin:
     rim_mask: bpy.props.BoolProperty(
         name='$rimmask',
         description='Mask the rim light by the exponent texture alpha')
+    ambient_occlusion: bpy.props.FloatProperty(
+        name='$ambientocclusion', default=1.0, min=0, max=1,
+        description="How much of SFM's screen space ambient occlusion the material takes")
     blend_tint_by_base_alpha: bpy.props.BoolProperty(
         name='$blendtintbybasealpha',
         description='Apply $color2 only where the base texture alpha is '
@@ -541,7 +544,8 @@ _VERTEX_LIT_PHONG_UI = _PHONG_UI + (
     Show('rimlight', phong_enabled),
     Show('rimlight_boost', rimlight_enabled),
     Show('rimlight_exponent', rimlight_enabled),
-    Show('rim_mask', rim_mask_available))
+    Show('rim_mask', rim_mask_available),
+    Show('ambient_occlusion'))
 _ENV_UI = shows('envmap') + shown(ENVMAP_PARAMS)
 _RAW_UI = shows('raw_parameters', 'proxy_parameters')
 

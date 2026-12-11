@@ -2327,6 +2327,17 @@ class ExportGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'\$blendtintbybasealpha uses the base alpha'):
             GraphResolver()(vmt.outputs['Material'])
 
+    def test_vertexlit_ambient_occlusion_is_written_only_when_changed(self):
+        material = bpy.data.materials.new('ao')
+        self.materials.append(material)
+        vmt = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
+        vmt.mat = material
+        text = GraphResolver()(vmt.outputs['Material']).vmt_text
+        self.assertNotIn('$ambientocclusion', text)  # SFM's own: full SSAO
+        vmt.ambient_occlusion = 0.25
+        text = GraphResolver()(vmt.outputs['Material']).vmt_text
+        self.assertIn('"$ambientocclusion" "0.25"', text)
+
     def test_combine_math_and_blend_normals_report_size_mismatch_until_fixed(self):
         small = np.full((2, 2), 0.5, np.float32)
         wide = np.full((2, 4), 0.5, np.float32)
