@@ -163,6 +163,19 @@ class ExportGraphTests(unittest.TestCase):
         self.assertEqual([socket.name for socket in vmt.inputs], expected)
         self.assertEqual(vmt.inputs['Normal texture'].links[0].from_node, source)  # links kept
 
+    def test_node_setting_named_like_a_blender_node_property_changes_the_fingerprint(self):
+        from SourceIO.blender_bindings.source1.export_graph.export_cache import node_fingerprint
+        solid = self.tree.nodes.new('SourceIOSolidColorNode')  # its `color` shadows Node.color
+        vtf = self.tree.nodes.new('SourceIOVTFOutputNode')
+        self.tree.links.new(solid.outputs['texture'], vtf.inputs['Texture'])
+        white = node_fingerprint(vtf)
+        solid.color = (0.5, 1.0, 0.4, 1.0)
+        self.assertNotEqual(node_fingerprint(vtf), white)  # else the compile keeps the old VTF
+        solid.color = (1.0, 1.0, 1.0, 1.0)
+        self.assertEqual(node_fingerprint(vtf), white)
+        vtf.location.x += 100.0  # Blender's own node settings still don't count
+        self.assertEqual(node_fingerprint(vtf), white)
+
     def test_live_textures_are_the_ones_the_compiled_files_dont_match(self):
         from SourceIO.blender_bindings.source1.export_graph.export_cache import node_fingerprint
         from SourceIO.blender_bindings.source1.export_graph.live_textures import (

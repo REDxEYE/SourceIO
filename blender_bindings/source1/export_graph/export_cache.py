@@ -38,10 +38,8 @@ CACHE_VERSION = 1
 CACHE_SUFFIX = '.sourceio-cache.json'
 
 
-# Node RNA properties that do not affect the exported result (the last two are
-# diagnostics written while exporting).
-_SKIPPED_PROPERTIES = (frozenset(bpy.types.Node.bl_rna.properties.keys())
-                       | {'rna_type', 'size_error', 'resize_warning'})
+# Node settings written while exporting (diagnostics): they don't change the result.
+_STATUS_PROPERTIES = frozenset({'size_error', 'resize_warning'})
 
 
 def cache_path(qc_path: Path) -> Path:
@@ -140,14 +138,24 @@ def _value(value):
         return repr(value)
 
 
-def _rna_values(struct, skipped=frozenset()):
+def _rna_values(struct):
     result = []
     for prop in struct.bl_rna.properties:
         name = prop.identifier
-        if name in skipped or name == 'rna_type' or prop.type == 'COLLECTION':
+        if name == 'rna_type' or prop.type == 'COLLECTION':
             continue
         result.append((name, _value(getattr(struct, name, None))))
     return tuple(result)
+
+
+def _node_values(node):
+    """The settings the node's class defines. Blender's own (location, name, ...) don't change
+    what it makes, but a class setting can share a name with one of them (Solid Color's
+    ``color`` and Node.color), so they're told apart by ``is_runtime``, not by name."""
+    return tuple((prop.identifier, _value(getattr(node, prop.identifier)))
+                 for prop in node.bl_rna.properties
+                 if prop.is_runtime and prop.type != 'COLLECTION'
+                 and prop.identifier not in _STATUS_PROPERTIES)
 
 
 def node_fingerprint(node) -> str:
@@ -160,8 +168,7 @@ def node_fingerprint(node) -> str:
         if current.name in seen:
             continue
         seen.add(current.name)
-        hasher.feed(current.name, current.bl_idname, current.mute,
-                    _rna_values(current, _SKIPPED_PROPERTIES))
+        hasher.feed(current.name, current.bl_idname, current.mute, _node_values(current))
         if current.bl_idname == 'SourceIOExternalTextureNode':
             hasher.feed(_file_marker(current.source_path))
         for socket in current.inputs:
