@@ -769,6 +769,11 @@ def _compiled_preview():
     return compiled_preview
 
 
+def _rig_jiggle():
+    from .. import rig_jiggle
+    return rig_jiggle
+
+
 class SourceIOPropModelNode(_PropNode, Node):
     bl_idname = "SourceIOPropModelNode"
     bl_label = "Source 1 model output"
@@ -892,10 +897,6 @@ class SourceIOPropModelNode(_PropNode, Node):
         description="Show the last compiled model in the 3D view with the chosen renderer (arrow), posed by the "
                     "armature and flexed by the controller sliders, in place of the exported meshes (hidden "
                     "meanwhile); refreshed by Compile. The 3D view sidebar edits its materials")
-    compiled_preview_jiggle: bpy.props.BoolProperty(
-        name="Simulate jiggle bones", default=False,
-        update=lambda self, context: _compiled_preview().jiggle_toggled(self, context),
-        description="Let HLMV spring the jiggle bones on top of the Blender pose in real time")
     compiled_preview_eye_look: bpy.props.BoolProperty(
         name="Eyes look at the view", default=False,
         update=lambda self, context: _compiled_preview().eye_look_toggled(self, context),
@@ -909,11 +910,17 @@ class SourceIOPropModelNode(_PropNode, Node):
     compiled_preview_mode: bpy.props.EnumProperty(
         name="Preview renderer", default='HLMV',
         items=(('HLMV', "HLMV preview", "HLMV renders the model offscreen and the 3D view shows its frame"),
-               ('GPU', "Preview", "Experimental: Blender's GPU draws the compiled model with SFM's shaders "
-                                  "(no jiggle simulation)")),
+               ('GPU', "Preview", "Experimental: Blender's GPU draws the compiled model with SFM's shaders")),
         update=lambda self, context: _compiled_preview().preview_toggled(self, context),
         description="Renderer used to show the compiled model in the 3D view")
     compiled_preview_error: bpy.props.StringProperty(description="Last compiled preview error")
+    simulate_rig_jiggle: bpy.props.BoolProperty(
+        name="Jiggle the rig", default=False,
+        update=lambda self, context: _rig_jiggle().toggled(self, context),
+        description="Spring the armature's jiggle bones in the 3D view in real time with Source's own simulation and "
+                    "the Jiggle bone nodes' settings, whether or not the timeline plays. Moving the rig or its bones "
+                    "swings them; turning this off puts them back")
+    rig_jiggle_error: bpy.props.StringProperty(description="Why the rig's jiggle bones don't simulate")
 
     def init(self, context):
         self.width = 290
@@ -960,13 +967,13 @@ class SourceIOPropModelNode(_PropNode, Node):
         mode = self.bl_rna.properties['compiled_preview_mode'].enum_items[self.compiled_preview_mode].name
         row.prop(self, "show_compiled_preview", toggle=True, icon='HIDE_OFF', text=mode)
         row.prop_menu_enum(self, "compiled_preview_mode", text="", icon='DOWNARROW_HLT')
-        sub = row.row(align=True)
-        sub.enabled = self.compiled_preview_mode == 'HLMV'
-        sub.prop(self, "compiled_preview_jiggle", toggle=True, text="", icon='FORCE_HARMONIC')
         row.prop(self, "compiled_preview_eye_look", toggle=True, text="", icon='CAMERA_DATA')
         row.prop(self, "compiled_preview_ambient_occlusion", toggle=True, text="", icon='SHADING_RENDERED')
         if self.compiled_preview_error:
             _label_wrapped(layout, self.compiled_preview_error)
+        layout.prop(self, "simulate_rig_jiggle", toggle=True, icon='FORCE_HARMONIC')
+        if self.simulate_rig_jiggle and self.rig_jiggle_error:
+            _label_wrapped(layout, self.rig_jiggle_error)
 
     def _draw_eye_settings(self, layout):
         layout.prop(self, "use_eye_position")

@@ -4,7 +4,7 @@ pylib's ``load_material_shader`` picks each material's SFM shader combo (the sam
 bodies plus the register plan; this module only feeds them: CPU-deformed geometry from ``CompiledPreview.deform``,
 textures decoded from the game's VTFs, and the frame registers HLMV fills (``src/hlmv/render/gl/sfm_shaders.cpp``).
 ``GpuViewer`` answers the OffscreenViewer calls the compiled preview makes (materials, pose, flex), so graph material
-sync works the same; jiggle bones need HLMV's simulation and stay still here.
+sync works the same.
 
 Textures decode on worker threads; until one arrives its material samples the plan's fallback colour.
 """
@@ -326,7 +326,7 @@ class GpuViewer:
         slot.material = material if material is not None else self._load_material(slot.name)[1]
         slot.planned = None
 
-    def set_pose(self, pose, jiggle=False):
+    def set_pose(self, pose):
         self.pose, self.vertices = np.ascontiguousarray(pose, np.float32), None
 
     def set_flex(self, values):

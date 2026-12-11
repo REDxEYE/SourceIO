@@ -7,7 +7,6 @@ composites its color and depth into every 3D view.
 from __future__ import annotations
 
 import re
-import time
 from math import cos, radians
 from pathlib import Path
 
@@ -128,7 +127,6 @@ class _Preview:
         self.graph_deflection = None  # max eye deflection cosine from the export graph
         self.up_axis = plan.up_axis
         self.state = None
-        self.jiggle = False
         self.matrix = np.diag((1 / self.scale,) * 3 + (1,))
         self.rig_world = None
 
@@ -188,7 +186,7 @@ class _Preview:
         self.state = state
         self.matrix = np.diag((1 / self.scale,) * 3 + (1,)) @ to_world
         if pose is not None:
-            self.viewer.set_pose(np.ascontiguousarray(pose[:, :3, :], dtype=np.float32), jiggle=self.jiggle)
+            self.viewer.set_pose(np.ascontiguousarray(pose[:, :3, :], dtype=np.float32))
         if controllers is not None:
             self.viewer.set_flex(controllers)
         return True
@@ -378,7 +376,7 @@ def hlmv_output():
     return preview_output(next(iter(_previews)))
 
 
-def _jiggle_fields(recipe) -> dict:
+def jiggle_fields(recipe) -> dict:
     """HLMV's JiggleParams fields (camelCase, angles in radians) studiomdl would compile a jiggle recipe to."""
     return {re.sub(r'_(\w)', lambda match: match.group(1).upper(), key): float(value) if key != 'flags' else value
             for key, value in jiggle_rule_values(recipe).items()}
@@ -425,7 +423,7 @@ def _sync_jiggles(preview, jiggles):
     compiled = preview.viewer.jiggles()
     for recipe in jiggles:
         bone = preview.blender_bones.index(recipe.bone) if recipe.bone in preview.blender_bones else -1
-        fields = _jiggle_fields(recipe)
+        fields = jiggle_fields(recipe)
         if bone not in compiled or fields == preview.graph_jiggles.get(bone):
             continue  # a jiggle bone added in the graph needs a compile
         try:
@@ -513,29 +511,6 @@ def poll_graph():
     return _GRAPH_POLL if hlmv_preview() is not None else None
 
 
-# Jiggle bones: HLMV simulates them on top of the Blender pose, stepped in real time by one timer
-_JIGGLE_STEP = 1 / 60  # seconds between steps
-_JIGGLE_MAX_STEP = 0.1  # longest simulated step, so a stall doesn't fling the bones
-_jiggle_clock = None
-
-
-def set_jiggle(preview, enabled: bool):
-    """Turn jiggle simulation of a preview on or off."""
-    preview.jiggle = enabled
-    preview.state = None  # resend the pose with the jiggle flag
-    preview.update(bpy.context.evaluated_depsgraph_get())
-    preview.revision += 1
-    if enabled and not bpy.app.timers.is_registered(step_jiggle):
-        bpy.app.timers.register(step_jiggle, persistent=True)
-    redraw_views()
-
-
-def jiggle_toggled(output, context):
-    preview = _previews.get((output.id_data.name, output.name))
-    if preview is not None:
-        set_jiggle(preview, output.compiled_preview_jiggle)
-
-
 def set_eye_look(preview, enabled: bool):
     """Aim the preview's eyes at the view camera, or (off) as the model sets them."""
     preview.viewer.set_eye_look(enabled)
@@ -560,23 +535,6 @@ def ambient_occlusion_toggled(output, context):
     preview = _previews.get((output.id_data.name, output.name))
     if preview is not None:
         set_ambient_occlusion(preview, output.compiled_preview_ambient_occlusion)
-
-
-def step_jiggle():
-    """Timer: advance the jiggling previews by the real time since the last step and redraw them."""
-    global _jiggle_clock
-    now = time.monotonic()
-    step = 0.0 if _jiggle_clock is None else min(now - _jiggle_clock, _JIGGLE_MAX_STEP)
-    jiggling = [preview for preview in _previews.values() if preview.jiggle]
-    for preview in jiggling:
-        preview.viewer.advance(step)
-        preview.revision += 1
-    if not jiggling:
-        _jiggle_clock = None
-        return None
-    _jiggle_clock = now
-    redraw_views()
-    return _JIGGLE_STEP
 
 
 def redraw_views():
@@ -660,8 +618,6 @@ def show_compiled_preview(output, plan) -> None:
     compiled_preview_ui.sync_material(wm)
     if not bpy.app.timers.is_registered(poll_graph):
         bpy.app.timers.register(poll_graph, first_interval=_GRAPH_POLL, persistent=True)
-    if output.compiled_preview_jiggle:
-        set_jiggle(preview, True)
     if output.compiled_preview_eye_look:
         set_eye_look(preview, True)
     if output.compiled_preview_ambient_occlusion:

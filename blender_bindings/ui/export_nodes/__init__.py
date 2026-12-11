@@ -183,20 +183,28 @@ def register_nodes():
     from SourceIO.blender_bindings.source1.export_graph.flex_sync import register_flex_sync
     from SourceIO.blender_bindings.source1.export_graph.procedural_graph import register_preview
     from .compiled_preview_ui import register_sidebar_props
+    from .flex_ui import register_keymaps
+    from .rig_jiggle import register_rig_jiggle
     for cls in (*classes, *_ui_classes()):
         register_class(cls)
     register_sidebar_props()
+    register_keymaps()
 
     nodeitems_utils.register_node_categories('SourceIO_Nodes', node_categories)
     register_flex_sync()
     register_preview()
     register_compiled_preview()
+    register_rig_jiggle()
 
 
 def unregister_nodes():
     from SourceIO.blender_bindings.source1.export_graph.flex_sync import unregister_flex_sync
     from SourceIO.blender_bindings.source1.export_graph.procedural_graph import unregister_preview
     from .compiled_preview_ui import unregister_sidebar_props
+    from .flex_ui import unregister_keymaps
+    from .rig_jiggle import unregister_rig_jiggle
+    unregister_keymaps()
+    unregister_rig_jiggle()
     nodeitems_utils.unregister_node_categories('SourceIO_Nodes')
     unregister_flex_sync()
     unregister_preview()

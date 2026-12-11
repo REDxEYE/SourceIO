@@ -18,16 +18,18 @@ def attach_to_bone(obj, armature, bone_name, rest_world):
     ``rest_world`` while the bone is in its rest pose.
     """
     pose_bone = armature.pose.bones[bone_name]
-    rest = armature.matrix_world @ pose_bone.bone.matrix_local
-    pose = armature.matrix_world @ pose_bone.matrix
-    # A bone parent sits at the tail of the bone.
-    parent = pose @ Matrix.Translation((0, pose_bone.bone.length, 0))
+    bone = pose_bone.bone
+    world = armature.matrix_world
+    deform = pose_bone.matrix @ bone.matrix_local.inverted()  # the bone's pose change, in armature space
+    if bone.use_relative_parent:
+        parent = deform  # Relative Parenting: children follow only that change
+    else:
+        parent = pose_bone.matrix @ Matrix.Translation((0, bone.length, 0))  # else they sit at the bone's tail
     obj.parent = armature
     obj.parent_type = 'BONE'
     obj.parent_bone = bone_name
     obj.matrix_parent_inverse = Matrix.Identity(4)
-    obj.matrix_basis = parent.inverted() @ (
-        pose @ rest.inverted() @ rest_world)
+    obj.matrix_basis = (world @ parent).inverted() @ world @ deform @ world.inverted() @ rest_world
 
 
 def _node_armature_bone(tree, node):

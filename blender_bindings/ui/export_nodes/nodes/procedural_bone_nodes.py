@@ -127,7 +127,7 @@ class SourceIOHelperBoneNode(SourceIOModelTreeNode, Node):
 
 
 def _jiggle_float(name, description, **options):
-    default = JIGGLE_DEFAULTS[name]
+    default = options.pop("default", JIGGLE_DEFAULTS[name])
     return bpy.props.FloatProperty(name=name.replace("_", " ").capitalize(), default=default, description=description,
                                    **options)
 
@@ -171,13 +171,13 @@ class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
     pitch_constraint: _jiggle_range(
         "pitch_constraint", "pitch_constraint: minimum and maximum pitch in degrees", (0.0, 0.0))
     yaw_stiffness: _jiggle_float("yaw_stiffness", "Flexible yaw spring stiffness", min=0.0, max=1000.0)
-    yaw_damping: _jiggle_float("yaw_damping", "Flexible yaw damping", min=0.0, max=1000.0)
+    yaw_damping: _jiggle_float("yaw_damping", "Flexible yaw damping", default=5.0, min=0.0, max=1000.0)
     pitch_stiffness: _jiggle_float("pitch_stiffness", "Flexible pitch spring stiffness", min=0.0, max=1000.0)
-    pitch_damping: _jiggle_float("pitch_damping", "Flexible pitch damping", min=0.0, max=1000.0)
+    pitch_damping: _jiggle_float("pitch_damping", "Flexible pitch damping", default=5.0, min=0.0, max=1000.0)
     along_stiffness: _jiggle_float("along_stiffness", "Flexible spring stiffness along the bone", min=0.0, max=1000.0)
-    along_damping: _jiggle_float("along_damping", "Flexible damping along the bone", min=0.0, max=1000.0)
+    along_damping: _jiggle_float("along_damping", "Flexible damping along the bone", default=5.0, min=0.0, max=1000.0)
     base_stiffness: _jiggle_float("base_stiffness", "Base spring stiffness", min=0.0, max=1000.0)
-    base_damping: _jiggle_float("base_damping", "Base spring damping", min=0.0, max=1000.0)
+    base_damping: _jiggle_float("base_damping", "Base spring damping", default=5.0, min=0.0, max=1000.0)
     base_mass: _jiggle_float("base_mass", "Base mass", min=0.0)
     base_left_friction: _jiggle_float("base_left_friction", "Friction at the base left limits", min=0.0)
     base_up_friction: _jiggle_float("base_up_friction", "Friction at the base up limits", min=0.0)

@@ -1230,6 +1230,32 @@ class JiggleBone:
     @property
     def model(self) -> Model: ...
 
+@final
+class JiggleSimulation:
+    """
+    Source's $jigglebone simulation on a skeleton: `parents[i]` is bone i's parent, -1 or a lower index.
+    """
+    def __new__(cls, parents: Sequence[int]) -> JiggleSimulation:
+        ...
+
+    def reset(self) -> None:
+        """
+        Forget all motion: bones start again from their next pose.
+        """
+        ...
+
+    def set_rule(self, bone: int, params: dict[str, float] | None) -> None:
+        """
+        Jiggle `bone` by the rule `params` ("flags" and OffscreenViewer.jiggles()' camelCase fields, angles in radians; unnamed fields keep HLMV's defaults), or stop jiggling it with None.
+        """
+        ...
+
+    def solve(self, bone_to_model: ArrayLike, time: float) -> numpy.ndarray:
+        """
+        Jiggle a (bones, 3, 4) bone-to-model pose, stepping the simulation to `time` (seconds; the same time again repeats the last step). Bones under a jiggled one move with it. Returns the jiggled pose as float32. Positions are in the rules' units: Source units for MDL rules.
+        """
+        ...
+
 class LayerFlag(IntFlag):
     """
     Support for integer-based Flags
@@ -2097,9 +2123,9 @@ class OffscreenViewer:
         """
         ...
 
-    def set_pose(self, bone_to_model: NDArray | None = None, *, jiggle: bool = False) -> None:
+    def set_pose(self, bone_to_model: NDArray | None = None) -> None:
         """
-        Bone-to-model matrices (bones, 3, 4); None plays the sequence. Jiggle runs in model space on top of the supplied pose and steps with advance().
+        Bone-to-model matrices (bones, 3, 4); None plays the sequence.
         """
         ...
 

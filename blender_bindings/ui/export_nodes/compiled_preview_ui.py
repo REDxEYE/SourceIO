@@ -321,9 +321,6 @@ class SOURCEIO_PT_hlmv_jiggle(bpy.types.Panel):
     def draw(self, context):
         wm = context.window_manager
         layout = self.layout
-        output = compiled_preview.hlmv_output()
-        if output is not None:
-            layout.prop(output, 'compiled_preview_jiggle')
         layout.prop(wm, 'sourceio_hlmv_jiggle_bone', text='')
         if not wm.sourceio_hlmv_jiggle_params:
             return

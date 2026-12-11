@@ -1184,24 +1184,10 @@ class ExportGraphTests(unittest.TestCase):
         green = rgba[depth < 1][:, :3].mean(axis=0)
         self.assertGreater(green[1], 100)
         self.assertLess(green[0], green[1] / 4)
-        # Jiggle bones spring on top of the Blender pose, stepped by real time
+        # The sidebar edits the compiled model's jiggle rules
         self.assertEqual(compiled_preview_ui.jiggle_enum(None, None), [('1', 'Arm', '')])
         wm.sourceio_hlmv_jiggle_bone = '1'
         self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'FLEXIBLE', 'LENGTH'})
-        self.output.compiled_preview_jiggle = True
-        self.assertTrue(preview.jiggle)
-        clock = iter(np.arange(0, 100, 1 / 60))
-        rig.pose.bones['Root'].rotation_mode = 'XYZ'
-        rig.pose.bones['Root'].rotation_euler = (0, 0, radians(60))
-        with patch.object(compiled_preview.time, 'monotonic', lambda: next(clock)):
-            bpy.context.evaluated_depsgraph_get().update()
-            for _ in range(3):
-                self.assertIsNotNone(compiled_preview.step_jiggle())
-            _, swinging = frame()
-            for _ in range(600):
-                compiled_preview.step_jiggle()
-            _, settled = frame()
-        self.assertGreater(((swinging < 1) != (settled < 1)).sum(), 20)
         # Flexible and Rigid exclude each other: the one just turned on wins, in the sidebar and in HLMV
         wm.sourceio_hlmv_jiggle_flags = {'FLEXIBLE', 'RIGID', 'LENGTH'}
         self.assertEqual(wm.sourceio_hlmv_jiggle_flags, {'RIGID', 'LENGTH'})
@@ -1230,8 +1216,6 @@ class ExportGraphTests(unittest.TestCase):
         self.assertAlmostEqual(rule['angleLimit'], radians(30), places=5)
         self.assertEqual(next(item.value for item in wm.sourceio_hlmv_jiggle_params if item.key == 'tipMass'), 7.0)
         self.assertIn('ANGLE', wm.sourceio_hlmv_jiggle_flags)
-        self.output.compiled_preview_jiggle = False
-        self.assertIsNone(compiled_preview.step_jiggle())
 
     def test_compiled_preview_hides_exported_meshes(self):
         from SourceIO.blender_bindings.ui.export_nodes import compiled_preview
@@ -2969,6 +2953,10 @@ class ExportGraphTests(unittest.TestCase):
             with bpy.context.temp_override(area=area):
                 self.assertEqual(bpy.ops.sourceio.edit_flex_group(action='BACK'), {'FINISHED'})
             self.assertEqual(area.spaces.active.edit_tree, self.tree)
+            for toggled in (inner, self.tree):  # Tab: into the entry's group, then back out
+                with bpy.context.temp_override(area=area):
+                    self.assertEqual(bpy.ops.sourceio.edit_flex_group(action='TOGGLE'), {'FINISHED'})
+                self.assertEqual(area.spaces.active.edit_tree, toggled)
             self.assertEqual({rule.shape_name for rule in inner.nodes if rule.bl_idname == 'SourceIOFlexShapeRuleNode'},
                              {'smile', 'blink'})
             blink = next(rule for rule in inner.nodes
@@ -3925,6 +3913,76 @@ class ExportGraphTests(unittest.TestCase):
                     "'UpperArm.R'"]))
         self.objects.append(chains['LEG', 'L'].pole_target.name)
         self.assertIs(chains['ARM', 'L'].pole_target, elbow)
+
+    def test_bone_attached_empties_land_on_target_with_relative_parenting(self):
+        from SourceIO.blender_bindings.source1.export_graph.scene_objects import attach_to_bone
+        rig = self._biped()
+        rig.matrix_world = Matrix.Translation((1, 2, 3)) @ Matrix.Rotation(0.5, 4, 'Z')
+        rig.pose.bones['Shin.L'].rotation_quaternion = (0.7071, 0.7071, 0, 0)
+        bpy.context.view_layer.update()
+        rest_world = Matrix.Translation((5, 1, -2))
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                rig.data.bones['Shin.L'].use_relative_parent = relative
+                empty = bpy.data.objects.new(f'attach_{relative}', None)
+                bpy.context.scene.collection.objects.link(empty)
+                self.objects.append(empty.name)
+                attach_to_bone(empty, rig, 'Shin.L', rest_world)
+                bpy.context.view_layer.update()
+                pose_bone = rig.pose.bones['Shin.L']
+                wanted = (rig.matrix_world @ pose_bone.matrix @ pose_bone.bone.matrix_local.inverted()
+                          @ rig.matrix_world.inverted() @ rest_world).translation
+                self.assertLess((empty.matrix_world.translation - wanted).length, 1e-4)
+
+    def test_rig_jiggle_swings_the_jiggle_bones_live_and_puts_them_back(self):
+        try:
+            from SourceIO.library.utils.pylib import studiomdl
+        except ImportError:
+            self.skipTest('pylib.studiomdl is not available')
+        if not hasattr(studiomdl, 'JiggleSimulation'):
+            self.skipTest('this pylib build has no JiggleSimulation')
+        from SourceIO.blender_bindings.ui.export_nodes import rig_jiggle
+        rig = self._biped()
+        rig.pose.bones['Tail0'].rotation_quaternion = (0.9659, 0.0, 0.2588, 0.0)  # the bones' own pose
+        authored = {name: rig.pose.bones[name].matrix_basis.copy() for name in ('Tail0', 'Tail1')}
+        for name in authored:
+            jiggle = self.tree.nodes.new('SourceIOJiggleBoneNode')
+            jiggle.bone, jiggle.flexible, jiggle.length = name, True, 40.0
+            self.tree.links.new(jiggle.outputs[0], self.output.inputs['Procedural bones'])
+        self.output.model_scale = 39.37
+        simulation = rig_jiggle._RigJiggle()
+        simulation.refresh(self.output)
+        self.assertEqual((simulation.rig, simulation.bones, simulation.parents, simulation.error),
+                         (rig.name, ('Tail0', 'Tail1'), (-1, 0), ''))
+
+        def step(seconds):
+            simulation.step(bpy.context.evaluated_depsgraph_get(), seconds)
+            return {name: rig.pose.bones[name].matrix_basis.copy() for name in authored}
+
+        rest = step(0.0)
+        for name, matrix in rest.items():  # nothing moved yet
+            self.assertTrue(rig_jiggle._same(matrix, authored[name]))
+        rig.location.x += 0.5
+        swung = step(1 / 60)
+        self.assertFalse(rig_jiggle._same(swung['Tail0'], authored['Tail0']))
+        # A step at the same time finds each bone's goal under the swing written before and writes it again
+        for name, matrix in step(0.0).items():
+            self.assertTrue(rig_jiggle._same(matrix, swung[name]))
+        for _ in range(600):
+            settled = step(1 / 60)
+        for name, matrix in settled.items():
+            self.assertLess(max(abs(a - b) for row_a, row_b in zip(matrix, authored[name])
+                                for a, b in zip(row_a, row_b)), 1e-3)
+        rig.location.x -= 0.5
+        step(1 / 60)
+        simulation.restore()
+        for name, matrix in authored.items():
+            self.assertTrue(rig_jiggle._same(rig.pose.bones[name].matrix_basis, matrix))
+
+        self.output.simulate_rig_jiggle = True  # the toggle runs the timer
+        self.assertTrue(bpy.app.timers.is_registered(rig_jiggle.step))
+        self.output.simulate_rig_jiggle = False
+        self.assertEqual(rig_jiggle._simulations, {})
 
     def test_sfm_rig_heel_attachments_are_created_once(self):
         rig = self._biped()

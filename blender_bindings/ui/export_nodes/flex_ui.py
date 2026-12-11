@@ -116,11 +116,12 @@ class SourceIO_OP_SyncFlexRules(bpy.types.Operator):
 class SourceIO_OP_EditFlexGroup(bpy.types.Operator):
     bl_idname = 'sourceio.edit_flex_group'
     bl_label = 'Edit flex rule group'
-    bl_description = 'Enter the flex rule group of this node, or go back to the model graph'
+    bl_description = 'Enter the flex rule group of this node, or go back to the model graph (Tab)'
     action: bpy.props.EnumProperty(
         description='Enter the flex rule group or go back to the model graph',
         items=(('ENTER', 'Enter', 'Open the flex rule group of this node'),
-               ('BACK', 'Back', 'Return to the model graph that contains the group')))
+               ('BACK', 'Back', 'Return to the model graph that contains the group'),
+               ('TOGGLE', 'Toggle', "Enter the active node's flex rule group, else go back to the model graph")))
 
     @classmethod
     def poll(cls, context):
@@ -136,19 +137,20 @@ class SourceIO_OP_EditFlexGroup(bpy.types.Operator):
 
     def execute(self, context):
         space = context.space_data
-        if self.action == 'BACK':
+        # Poll also passes inside a group's tree, where no node may be active.
+        group = context.active_node
+        if getattr(group, 'bl_idname', '') == 'SourceIOModelEntryNode':
+            group = entry_group(group)
+        if getattr(group, 'bl_idname', '') != 'SourceIOFlexGroupNode':
+            group = None
+        if self.action == 'BACK' or (self.action == 'TOGGLE' and group is None):
             owner = next(groups_for_tree(space.edit_tree), None)
             if owner is None:
                 return {'CANCELLED'}
             space.node_tree = owner[0]
             owner[0].nodes.active = owner[1]
             return {'FINISHED'}
-        # Poll also passes inside a group's tree, where no node may be
-        # active.
-        group = context.active_node
-        if getattr(group, 'bl_idname', '') == 'SourceIOModelEntryNode':
-            group = entry_group(group)
-        if getattr(group, 'bl_idname', '') != 'SourceIOFlexGroupNode':
+        if group is None:
             return {'CANCELLED'}
         if group.node_tree is None:
             create_inner_tree(group)
@@ -253,3 +255,22 @@ classes = (
     SourceIO_OP_EditFlexGroup, NODE_PT_sourceio_flex_rule_graph,
     NODE_PT_sourceio_flex_group_navigation,
 )
+
+_keymap_items = []
+
+
+def register_keymaps():
+    # Blender's Tab (node.group_edit) only handles its built-in tree types; this one takes over in model graphs.
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig is None:  # background mode has no add-on key configuration
+        return
+    keymap = keyconfig.keymaps.new(name='Node Editor', space_type='NODE_EDITOR')
+    item = keymap.keymap_items.new(SourceIO_OP_EditFlexGroup.bl_idname, 'TAB', 'PRESS')
+    item.properties.action = 'TOGGLE'
+    _keymap_items.append((keymap, item))
+
+
+def unregister_keymaps():
+    for keymap, item in _keymap_items:
+        keymap.keymap_items.remove(item)
+    _keymap_items.clear()
