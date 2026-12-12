@@ -4,7 +4,11 @@ import bpy
 
 
 def resolve_geometry_rig(source, rig=None):
-    """Resolve one export rig without changing the source scene."""
+    """Resolve one export rig without changing the source scene.
+
+    A given ``rig`` wins, also over the armatures the meshes are parented to or deformed by (a
+    Rigify control rig, with ``rig`` a copy of its deform bones): the capture samples the meshes
+    before skinning and weights them by bone name. Without one, the meshes' armatures must agree."""
     if rig is not None and rig.type != 'ARMATURE':
         raise ValueError('Geometry rig must be an Armature Object')
     objects = (source.all_objects
@@ -24,14 +28,13 @@ def resolve_geometry_rig(source, rig=None):
                     raise ValueError(f'{obj.name!r} Armature modifier does '
                                      'not reference an Armature')
                 attached.add(modifier.object)
-    if len(attached) > 1 or (rig is not None and attached
-                             and attached != {rig}):
+    if rig is not None:
+        return rig
+    if len(attached) > 1:
         raise ValueError(
             f'Geometry meshes refer to different armatures: {attached}')
     if attached:
         return next(iter(attached))
-    if rig is not None:
-        return rig
     if (isinstance(source, bpy.types.Collection)
             and any(obj.vertex_groups for obj in meshes)):
         candidates = [obj for obj in objects if obj.type == 'ARMATURE']

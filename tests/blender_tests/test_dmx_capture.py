@@ -287,6 +287,39 @@ class DMXCaptureTests(unittest.TestCase):
         result = capture_geometry(self.collection)  # rigid on its parent bone
         self.assertEqual(set(result.meshes[0].weights), {(('Child', 1.0),)})
 
+    def armature(self, name, bones):
+        """An armature object ``name`` with a chain of ``bones`` along +Y."""
+        data = bpy.data.armatures.new(name + ' data')
+        rig = bpy.data.objects.new(name, data)
+        self.collection.objects.link(rig)
+        self.objects.append(rig)
+        self.armatures.append(data)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        parent = None
+        for index, bone_name in enumerate(bones):
+            bone = data.edit_bones.new(bone_name)
+            bone.head, bone.tail, bone.parent = (0, index, 0), (0, index + 1, 0), parent
+            parent = bone
+        bpy.ops.object.mode_set(mode='OBJECT')
+        return rig
+
+    def test_given_rig_exports_meshes_deformed_by_another_armature(self):
+        # A Rigify control rig deforms the meshes; the export rig is a copy of its deform bones.
+        control = self.armature('Control rig', ('ORG-spine', 'DEF-spine', 'MCH-spine'))
+        game = self.armature('Game rig', ('DEF-spine',))
+        mesh = self.mesh('Rigged face')
+        mesh.vertex_groups.new(name='DEF-spine').add([0, 1, 2], 1.0, 'REPLACE')
+        mesh.parent = control
+        mesh.modifiers.new('Armature', 'ARMATURE').object = control
+        result = capture_geometry(self.collection, game)
+        self.assertEqual([bone.name for bone in result.rig.bones], ['DEF-spine'])
+        self.assertEqual(set(result.meshes[0].weights), {(('DEF-spine', 1.0),)})
+        other = self.mesh('Other face')
+        other.parent = game
+        with self.assertRaisesRegex(ValueError, 'different armatures'):  # no rig given: still ambiguous
+            capture_geometry(self.collection)
+
     def test_shape_that_retessellates_a_quad_keeps_base_triangles(self):
         obj = self.mesh('Dented quad', ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)), ((0, 1, 2, 3),))
         obj.shape_key_add(name='Basis')

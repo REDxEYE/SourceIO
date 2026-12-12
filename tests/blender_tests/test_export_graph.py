@@ -2327,10 +2327,11 @@ class ExportGraphTests(unittest.TestCase):
         vmt = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
         vmt.mat = material
         text = GraphResolver()(vmt.outputs['Material']).vmt_text
-        self.assertNotIn('$ambientocclusion', text)  # SFM's own: full SSAO
-        vmt.ambient_occlusion = 0.25
+        self.assertNotIn('$ambientocclusion', text)  # SFM's own: full SSAO, black
+        vmt.ambient_occlusion, vmt.ambient_occlusion_tint = 0.25, (0.5, 0.2, 0.1)
         text = GraphResolver()(vmt.outputs['Material']).vmt_text
         self.assertIn('"$ambientocclusion" "0.25"', text)
+        self.assertIn('"$ambientocclusiontint" "[0.5 0.2 0.1]"', text)
 
     def test_combine_math_and_blend_normals_report_size_mismatch_until_fixed(self):
         small = np.full((2, 2), 0.5, np.float32)
