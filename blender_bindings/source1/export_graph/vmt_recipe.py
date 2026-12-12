@@ -157,8 +157,9 @@ VERTEX_LIT_PARAMS = (
     Param('$rimlightboost', 'rimlight_boost', when=rimlight_enabled),
     Param('$rimlightexponent', 'rimlight_exponent', when=rimlight_enabled),
     Param('$rimmask', 'rim_mask', flag, False, rim_mask_available),
-    # SFM's screen space ambient occlusion: full strength (its tools-mode default) unless set.
+    # SFM's screen space ambient occlusion: full strength, darkening towards black, unless set.
     Param('$ambientocclusion', 'ambient_occlusion', default=1.0),
+    Param('$ambientocclusiontint', 'ambient_occlusion_tint', vector, (0.0, 0.0, 0.0)),
 )
 NORMAL_ALPHA_MASK = Param('$normalmapalphaenvmapmask', 'normal_alpha_envmap_mask', flag, False,
                           check=_check_normal_alpha_mask)
