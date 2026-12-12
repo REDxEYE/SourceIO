@@ -821,6 +821,12 @@ class ExportGraphTests(unittest.TestCase):
         self.assertEqual(plan_model(self.output).qc_text.count('$attachment "lefteye"'), 1)
 
     def test_compiled_preview_pose_matches_the_blender_deformed_mesh(self):
+        self._check_preview_skinning(False)
+
+    def test_compiled_preview_skinning_with_jiggle_axis_swap(self):
+        self._check_preview_skinning(True)
+
+    def _check_preview_skinning(self, swap):
         from SourceIO.blender_bindings.ui.export_nodes.compiled_preview import _Preview
         from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
         from SourceIO.library.models.vvd import Vvd
@@ -843,6 +849,10 @@ class ExportGraphTests(unittest.TestCase):
         obj.parent = rig
         obj.modifiers.new('Armature', 'ARMATURE').object = rig
         obj.vertex_groups.new(name='Arm').add([0, 1, 2], 1.0, 'REPLACE')
+        if swap:
+            node = self.tree.nodes.new('SourceIOJiggleBoneNode')
+            node.bone, node.flexible, node.y_forward = 'Arm', True, True
+            self.tree.links.new(node.outputs[0], self.output.inputs['Procedural bones'])
         self.model_entry(geometry)
         self.output.compiler_backend = 'DIRECT'
         self.output.model_scale = 2.0
@@ -3933,6 +3943,126 @@ class ExportGraphTests(unittest.TestCase):
                 wanted = (rig.matrix_world @ pose_bone.matrix @ pose_bone.bone.matrix_local.inverted()
                           @ rig.matrix_world.inverted() @ rest_world).translation
                 self.assertLess((empty.matrix_world.translation - wanted).length, 1e-4)
+
+    def test_jiggle_chain_decays_only_on_the_selected_path_in_preview_and_export(self):
+        from SourceIO.blender_bindings.source1.export_graph.plan import graph_jiggles
+        self._biped()
+        chain = self.tree.nodes.new('SourceIOJiggleChainNode')
+        chain.start_bone, chain.end_bone = 'Hips', 'Tail1'
+        chain.preset, chain.y_forward = 'Soft tissue', True
+        self.tree.links.new(chain.outputs[0], self.output.inputs['Procedural bones'])
+        self.assertEqual([r.yaw_damping for r in graph_jiggles(self.output)], [5, 5, 5])
+        chain.decay = .5
+        chain.pitch_damping = 22
+        chain.base_spring, chain.base_stiffness, chain.base_damping = True, 25, 0
+        chain.base_mass, chain.base_up_friction, chain.base_left_constraint = 3, 2, (-10, 10)
+        chain.allow_length_flex = True
+        rules = graph_jiggles(self.output)
+        self.assertEqual([r.bone for r in rules], ['Hips', 'Tail0', 'Tail1'])
+        self.assertEqual([r.yaw_damping for r in rules], [5, 8.75, 12.5])
+        self.assertEqual([r.pitch_damping for r in rules], [22, 22, 22])
+        self.assertEqual([r.base_damping for r in rules], [0, 2.5, 5])
+        self.assertEqual([r.along_damping for r in rules], [5, 8.75, 12.5])
+        self.assertTrue(all(r.y_forward and r.angle_constraint == 20 for r in rules))
+        for backend in ('DIRECT', 'BUILTIN'):
+            self.output.compiler_backend = backend
+            plan = plan_model(self.output, encode_textures=False)
+            self.assertEqual(plan.model.jiggle_bones, rules)
+            self.assertEqual(plan.qc_text.count('$jigglebone '), 3)
+            compile_plan(plan)
+        chain.decay = 1
+        self.assertEqual(graph_jiggles(self.output)[-1].yaw_damping, 20)
+        chain.flexible, chain.rigid, chain.base_spring = False, True, False
+        self.assertTrue(all(r.rigid and not r.yaw_damping for r in graph_jiggles(self.output)))
+
+    def test_jiggle_chain_rejects_bad_paths_and_overlapping_rules(self):
+        from SourceIO.blender_bindings.source1.export_graph.plan import graph_jiggles
+        chain = self.tree.nodes.new('SourceIOJiggleChainNode')
+        chain.flexible = True
+        self.tree.links.new(chain.outputs[0], self.output.inputs['Procedural bones'])
+        with self.assertRaisesRegex(GraphBuildError, 'armature'):
+            graph_jiggles(self.output)
+        self._biped()
+        chain.start_bone = 'Tail0'
+        for end in ('missing', 'Tail0', 'Hips', 'Spine'):
+            chain.end_bone = end
+            with self.assertRaisesRegex(GraphBuildError, 'not found|descendant'):
+                graph_jiggles(self.output)
+        chain.end_bone = 'Tail1'
+        other = self.tree.nodes.new('SourceIOJiggleBoneNode')
+        other.bone, other.flexible = 'Tail1', True
+        self.tree.links.new(other.outputs[0], self.output.inputs['Procedural bones'])
+        with self.assertRaisesRegex(GraphBuildError, 'only one'):
+            graph_jiggles(self.output)
+        with self.assertRaisesRegex(GraphBuildError, 'only one'):
+            plan_model(self.output)
+
+    def test_jiggle_presets_change_tip_springs_without_replacing_the_bone(self):
+        node = self.tree.nodes.new('SourceIOJiggleBoneNode')
+        node.bone, node.rigid, node.base_spring = 'Ear', True, True
+        node.length, node.tip_mass, node.base_damping = 12, 3, 8
+        node.yaw_friction, node.pitch_bounce = 2, 1
+        for name, stiffness, damping, angle in (
+                ('Soft tissue', 100, 5, 20), ('Ears', 150, 7, 30), ('Hair', 50, 5, 45),
+                ('Tail segments', 80, 6, 25), ('Loose accessories', 40, 3, 60), ('Stiff antenna', 400, 12, 15)):
+            node.preset = name
+            rule = node.recipe()
+            self.assertTrue(rule.flexible and not rule.rigid and rule.base_spring)
+            self.assertEqual((rule.bone, rule.length, rule.tip_mass, rule.base_damping), ('Ear', 12, 3, 8))
+            self.assertEqual((rule.yaw_stiffness, rule.pitch_stiffness), (stiffness, stiffness))
+            self.assertEqual((rule.yaw_damping, rule.pitch_damping, rule.angle_constraint), (damping, damping, angle))
+            self.assertEqual((rule.yaw_friction, rule.pitch_bounce), (0, 0))
+
+    def test_jiggle_axis_swap_bakes_only_the_selected_bind_frame(self):
+        from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
+        from SourceIO.library.utils import FileBuffer
+        rig = self._biped()
+        node = self.tree.nodes.new('SourceIOJiggleBoneNode')
+        node.bone, node.flexible = 'Tail0', True
+        self.tree.links.new(node.outputs[0], self.output.inputs['Procedural bones'])
+        tip = self.tree.nodes.new('SourceIOPropAttachmentNode')
+        tip.attachment_name, tip.bone, tip.position = 'tip', 'Tail0', (1, 2, 3)
+        self.tree.links.new(tip.outputs[0], self.output.inputs['Attachments'])
+        box = self.tree.nodes.new('SourceIOPropHitboxNode')
+        box.bone, box.minimum, box.maximum = 'Tail0', (1, 2, 3), (4, 5, 6)
+        self.tree.links.new(box.outputs[0], self.output.inputs['Hitboxes'])
+        child = self.tree.nodes.new('SourceIOJiggleBoneNode')
+        child.bone, child.flexible = 'Tail1', True
+        self.tree.links.new(child.outputs[0], self.output.inputs['Procedural bones'])
+        for backend, fmt in [('DIRECT', 'DMX'), ('BUILTIN', 'DMX'), ('BUILTIN', 'SMD')]:
+            self.output.compiler_backend, self.output.geometry_format = backend, fmt
+            frames = []
+            for node.y_forward in (False, True):
+                plan = plan_model(self.output, encode_textures=False)
+                compile_plan(plan)
+                mdl = MdlV49.from_buffer(FileBuffer(plan.model_file))
+                frames.append({b.name: np.linalg.inv(np.vstack((b.pose_to_bone.T, (0, 0, 0, 1)))) for b in mdl.bones})
+            before, after = frames
+            np.testing.assert_allclose(after['Tail0'][:3, 2], before['Tail0'][:3, 1], atol=1e-5)
+            np.testing.assert_allclose(after['Tail1'], before['Tail1'], atol=1e-4)
+            self.assertEqual(plan.model.attachments[0].position, (1, -3, 2))
+            self.assertEqual(plan.model.hitboxes[0].minimum, (1, -6, 2))
+            self.assertEqual(plan.model.hitboxes[0].maximum, (4, -3, 5))
+
+    def test_jiggle_axis_swap_changes_live_swing_without_rotating_the_rest_pose(self):
+        from SourceIO.blender_bindings.ui.export_nodes import rig_jiggle
+        rig = self._biped()
+        node = self.tree.nodes.new('SourceIOJiggleBoneNode')
+        node.bone, node.flexible, node.length = 'Tail0', True, 40
+        self.tree.links.new(node.outputs[0], self.output.inputs['Procedural bones'])
+        simulation = rig_jiggle._RigJiggle()
+        self.addCleanup(simulation.restore)
+        bone = rig.pose.bones['Tail0']
+        for swap in (False, True):
+            node.y_forward = swap
+            simulation.refresh(self.output)
+            simulation.step(bpy.context.evaluated_depsgraph_get(), 0)
+            self.assertTrue(rig_jiggle._same(bone.matrix_basis, Matrix.Identity(4)))
+            rig.location.x += .2
+            simulation.step(bpy.context.evaluated_depsgraph_get(), 1 / 60)
+            # A sideways translation deflects the selected tip axis, not the other one.
+            self.assertLess(bone.matrix_basis[0][1 if swap else 2], -.001)
+            self.assertAlmostEqual(bone.matrix_basis[0][2 if swap else 1], 0, places=5)
 
     def test_rig_jiggle_swings_the_jiggle_bones_live_and_puts_them_back(self):
         try:

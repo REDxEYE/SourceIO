@@ -667,6 +667,10 @@ class ModelRecipe:
             return self.models[0].geometry
         return next(entry for group in self.bodygroups for entry in group.entries if isinstance(entry, GeometryRecipe))
 
+    @property
+    def y_forward_bones(self) -> tuple[str, ...]:
+        return tuple(rule.bone for rule in self.jiggle_bones if rule.y_forward)
+
     def geometries(self) -> tuple[GeometryRecipe, ...]:
         """All distinct export jobs in first-use order; conflicting stems are errors."""
         candidates = [item.geometry for item in self.models]

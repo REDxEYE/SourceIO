@@ -482,6 +482,9 @@ JIGGLE_BASE = ("base_stiffness", "base_damping", "base_mass", "base_left_frictio
                "base_forward_friction")
 JIGGLE_COMMON_OPTIONAL = ("angle_constraint", "yaw_constraint", "pitch_constraint")
 JIGGLE_BASE_RANGES = ("base_left_constraint", "base_up_constraint", "base_forward_constraint")
+
+# HLMV's +Y-forward correction: Source's local (X, Y, Z) becomes Blender's (X, -Z, Y).
+JIGGLE_Y_FORWARD = ((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1))
 _JIGGLE_LIMITED = JIGGLE_FLEXIBLE + ("base_stiffness", "base_damping")  # studiomdl clamps these to 0..1000
 
 
@@ -517,6 +520,7 @@ class JiggleBoneRecipe:
     base_left_constraint: tuple[float, float] = JIGGLE_BASE_RANGE
     base_up_constraint: tuple[float, float] = JIGGLE_BASE_RANGE
     base_forward_constraint: tuple[float, float] = JIGGLE_BASE_RANGE
+    y_forward: bool = False
 
     def __post_init__(self):
         if not isinstance(self.bone, str) or not self.bone or '"' in self.bone or any(
@@ -548,6 +552,19 @@ class JiggleBoneRecipe:
                 default = JIGGLE_BASE_RANGE if setting in JIGGLE_BASE_RANGES else JIGGLE_DEFAULTS[setting]
                 if not enabled and getattr(self, setting) != default:
                     raise ValueError(f"Jiggle bone {self.bone!r}: {setting} needs the {name} section")
+
+
+@dataclass(frozen=True)
+class JiggleChainRecipe:
+    rules: tuple[JiggleBoneRecipe, ...]
+
+
+def expand_jiggle_chains(items):
+    for item in items:
+        if isinstance(item, JiggleChainRecipe):
+            yield from item.rules
+        else:
+            yield item
 
 
 def _jiggle_default(name: str):
@@ -588,7 +605,9 @@ def render_jiggle(recipe: JiggleBoneRecipe, bone: str) -> str:
     lines = [f'$jigglebone "{bone}"', "{"]
     for section, keys in jiggle_sections(recipe):
         lines += [f"\t{section}", "\t{"]
-        lines += [f"\t\t{key} {_jiggle_value(recipe, key)}".rstrip() for key in keys]
+        for key in keys:
+            token = key if key == "base_mass" else key.removeprefix("base_")
+            lines.append(f"\t\t{token} {_jiggle_value(recipe, key)}".rstrip())
         lines.append("\t}")
     lines.append("}")
     return "\n".join(lines)

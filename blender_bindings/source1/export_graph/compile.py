@@ -89,14 +89,14 @@ def build_direct(plan: BuildPlan):
             entry = entries.get(key)
             if key in mesh_keys and entry is not None and entry.flex_rule_set is not None:
                 capture = derive_rule_shapes(capture, entry.flex_rule_set.rules)
-            capture = transform_capture(capture, model.scale, dict(model.bone_names))
+            capture = transform_capture(capture, model.scale, dict(model.bone_names), model.y_forward_bones)
             captures[key] = orient_capture(capture, plan.up_axis)
         except (ValueError, TypeError, ReferenceError) as exc:
             raise GraphBuildError(f'Direct export {key!r}: {exc}') from exc
     helpers = ()
     if model.procedural_bones:
         armature = model_armature(model, rigs, 'Procedural bones')
-        helpers = helper_rows(model.procedural_bones, armature_rest_bones(armature),
+        helpers = helper_rows(model.procedural_bones, armature_rest_bones(armature, model.y_forward_bones),
                               dict(model.bone_names), model.scale)
     try:
         return build_model(studiomdl, model, captures, material_dirs=plan.material_dirs, helpers=helpers,

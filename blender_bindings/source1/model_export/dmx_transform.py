@@ -12,6 +12,7 @@ from math import isfinite
 import numpy as np
 
 from .dmx_types import Capture, Matrix4, Shape
+from .procedural_bones import JIGGLE_Y_FORWARD
 
 
 def _scaled_translation(matrix: Matrix4, scale: float) -> Matrix4:
@@ -33,7 +34,7 @@ def _scaled_shape(shape: Shape, scale: float) -> Shape:
 
 
 def transform_capture(capture: Capture, scale: float = 1.0,
-                      bone_names: Mapping[str, str] | None = None
+                      bone_names: Mapping[str, str] | None = None, y_forward_bones: tuple[str, ...] = ()
                       ) -> Capture:
     """Return a capture scaled to the target units with renamed bones.
 
@@ -48,18 +49,24 @@ def transform_capture(capture: Capture, scale: float = 1.0,
         raise ValueError(
             f'Model scale must be a positive number, got {scale!r}')
     names = dict(bone_names or {})
-    if scale == 1.0 and not names:
+    if scale == 1.0 and not names and not y_forward_bones:
         return capture
 
     def rename(name):
         return names.get(name, name) if name is not None else None
 
+    def rest(bone):
+        matrix = _scaled_translation(bone.matrix_local, scale)
+        if bone.name in y_forward_bones:
+            # These are armature-space matrices: leave the children's world frames untouched.
+            return tuple(map(tuple, np.asarray(matrix) @ JIGGLE_Y_FORWARD))
+        return matrix
+
     rig = capture.rig
     if rig is not None:
         bones = tuple(
             replace(bone, name=rename(bone.name), parent=rename(bone.parent),
-                    matrix_local=_scaled_translation(bone.matrix_local,
-                                                     scale))
+                    matrix_local=rest(bone))
             for bone in rig.bones)
         seen = {}
         for old, bone in zip(rig.bones, bones):

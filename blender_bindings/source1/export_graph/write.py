@@ -104,7 +104,7 @@ def _geometry_key(plan: BuildPlan, geometry, entry, joints: bool, advanced_text)
     """Fingerprint of a mesh's inputs and the export settings that shape it."""
     settings = (plan.geometry_format, plan.encoding_version,
                 plan.model_version, plan.up_axis, plan.model.scale,
-                plan.model.bone_names, plan.material_names, joints,
+                plan.model.bone_names, plan.model.y_forward_bones, plan.material_names, joints,
                 repr(entry), plan.trim_weights, advanced_text)
     try:
         return geometry_fingerprint(
@@ -121,7 +121,7 @@ def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool) -> 
             geometry.source, geometry.rig, material_names=dict(plan.material_names),
             include_shapes=False)
         capture = transform_capture(capture, plan.model.scale,
-                                    dict(plan.model.bone_names))
+                                    dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
         write_smd(capture, path, joints=joints)
     except (ValueError, TypeError) as exc:
@@ -146,7 +146,7 @@ def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_t
         if entry is not None and entry.flex_rule_set is not None:
             capture = derive_rule_shapes(capture, entry.flex_rule_set.rules)
         capture = transform_capture(capture, plan.model.scale,
-                                    dict(plan.model.bone_names))
+                                    dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
         write_dmx(capture, path, encoding_version=plan.encoding_version,
                   model_version=plan.model_version, entry=entry,

@@ -19,7 +19,8 @@ from SourceIO.blender_bindings.source1.model_export.dmx_builder import validate_
 from SourceIO.blender_bindings.source1.model_export.dmx_capture import export_shape_keys
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, validate_geometry_weights
 from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
-from SourceIO.blender_bindings.source1.model_export.procedural_bones import JiggleBoneRecipe, render_vrd
+from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
+    JiggleBoneRecipe, expand_jiggle_chains, render_vrd)
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import render_aims, render_axis_interp
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     EyeballRecipe, FlexControllerRecipe, GeometryRecipe, ModelEntryRecipe, ModelRecipe, eyes_attachment_aim, render_qc)
@@ -414,7 +415,8 @@ def _procedural_bones_vrd(model: ModelRecipe, rigs, qc_path: Path) -> tuple[Path
     text = ''
     if model.procedural_bones:
         armature = model_armature(model, rigs, 'Procedural bones')
-        text = render_vrd(model.procedural_bones, armature_rest_bones(armature), names, model.scale)
+        text = render_vrd(model.procedural_bones, armature_rest_bones(armature, model.y_forward_bones),
+                          names, model.scale)
     text += render_aims(model.aim_constraints, names, model.scale)
     return qc_path.with_suffix('.vrd'), text.encode('utf-8')
 
@@ -745,10 +747,13 @@ def graph_jiggles(output: SourceIOPropModelNode) -> tuple[JiggleBoneRecipe, ...]
     resolver = GraphResolver()
     try:
         recipes = [resolver(node.outputs[0]) for node in resolver.upstream(output)
-                   if node.bl_idname == 'SourceIOJiggleBoneNode' and not node.mute]
+                   if node.bl_idname in ('SourceIOJiggleBoneNode', 'SourceIOJiggleChainNode') and not node.mute]
     except (ValueError, KeyError, TypeError) as exc:
         raise GraphBuildError(str(exc)) from exc
-    return tuple(item for item in recipes if isinstance(item, JiggleBoneRecipe))
+    rules = tuple(expand_jiggle_chains(recipes))
+    if len({rule.bone.casefold() for rule in rules}) != len(rules):
+        raise GraphBuildError("A bone can have only one jiggle rule")
+    return rules
 
 
 def graph_eyeballs(output: SourceIOPropModelNode) -> tuple[EyeballRecipe, ...]:

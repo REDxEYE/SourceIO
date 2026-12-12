@@ -19,7 +19,7 @@ from mathutils import Matrix
 
 from ...source1.model_export.compiler import builtin_studiomdl
 from ...source1.model_export.geometry_rig import resolve_geometry_rig
-from ...source1.model_export.procedural_bones import jiggle_rule_values
+from ...source1.model_export.procedural_bones import JIGGLE_Y_FORWARD, jiggle_rule_values
 from .nodes.base_node import tag_redraw
 
 
@@ -111,6 +111,7 @@ class _Preview:
             if obj.type == 'MESH'))
         compiled = {target: source for source, target in plan.model.bone_names}
         self.blender_bones = [compiled.get(name, name) for name in session.bone_names]
+        self.y_forward_bones = set(plan.model.y_forward_bones)
         self.parents = list(session.bone_parents)
         self.bind = np.zeros((len(self.parents), 4, 4))
         self.bind[:, :3, :] = session.bind_pose
@@ -148,8 +149,13 @@ class _Preview:
                 rest.append(None)
                 pose.append(None)
                 continue
-            rest.append(_rigid(self.rig_world @ bone.matrix_local, self.scale))
-            pose.append(_scaled(world @ pose_bone.matrix, self.scale))
+            bind_frame = _rigid(self.rig_world @ bone.matrix_local, self.scale)
+            posed_frame = _scaled(world @ pose_bone.matrix, self.scale)
+            if name in self.y_forward_bones:
+                bind_frame = bind_frame @ JIGGLE_Y_FORWARD
+                posed_frame = posed_frame @ JIGGLE_Y_FORWARD
+            rest.append(bind_frame)
+            pose.append(posed_frame)
         mapped = next((index for index, matrix in enumerate(rest) if matrix is not None), None)
         if mapped is None:
             return None, np.eye(4)

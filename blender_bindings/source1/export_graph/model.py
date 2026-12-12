@@ -1,14 +1,16 @@
 """Resolve a model output node into its model recipe."""
 
-from math import atan2, cos, degrees, pi
+from dataclasses import replace
+from math import atan2, cos, degrees, pi, radians
 
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     GraphResolver, many_inputs, one_input, optional_many, optional_one, text_or_string, upstream_nodes)
 from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
-from SourceIO.blender_bindings.source1.model_export.procedural_bones import HelperBoneRecipe, JiggleBoneRecipe
+from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
+    JIGGLE_Y_FORWARD, HelperBoneRecipe, JiggleBoneRecipe, JiggleChainRecipe, expand_jiggle_chains)
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import AimRecipe, AxisInterpRecipe
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     AttachmentRecipe, BodygroupRecipe, BoneRenameRecipe, CollisionRecipe, FlexRuleSetRecipe, GeometryRecipe,
@@ -166,6 +168,43 @@ def _with_eye_attachments(attachments, models, eye_position):
     return attachments
 
 
+def _rebase_jiggle_offsets(model):
+    """Keep bone-local data in place when the exported rest frame changes."""
+    swapped = set(model.y_forward_bones)
+    if not swapped:
+        return model
+    basis = Matrix(JIGGLE_Y_FORWARD)
+    inverse = basis.transposed()
+
+    def attachment(item):
+        if item.bone not in swapped:
+            return item
+        pitch, yaw, roll = map(radians, item.rotation)
+        local = Euler((roll, pitch, yaw)).to_matrix().to_4x4()
+        local.translation = item.position
+        position, rotation = bone_space(None, item.bone, inverse @ local, item.name)
+        return replace(item, position=position, rotation=rotation)
+
+    def hitbox(item):
+        if item.bone not in swapped:
+            return item
+        lo, hi = item.minimum, item.maximum
+        return replace(item, minimum=(lo[0], -hi[2], lo[1]), maximum=(hi[0], -lo[2], hi[1]))
+
+    def helper(item):
+        if item.control not in swapped:
+            return item
+        triggers = []
+        for trigger in item.triggers:
+            rotation = Euler(trigger.control_rotation).to_matrix().to_4x4()
+            triggers.append(replace(trigger, control_rotation=tuple((inverse @ rotation @ basis).to_euler())))
+        return replace(item, triggers=tuple(triggers))
+
+    return replace(model, attachments=tuple(map(attachment, model.attachments)),
+                   hitboxes=tuple(map(hitbox, model.hitboxes)),
+                   procedural_bones=tuple(map(helper, model.procedural_bones)))
+
+
 def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
     """Resolve one output; callback receives each upstream output socket."""
     from SourceIO.blender_bindings.source1.export_graph.flex_rules import bind_flex_rules
@@ -175,8 +214,9 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
     models, flex_entries = bind_flex_rules(models, shared, bodygroups)
     renames = optional_one(output_node, "Bone names", resolve, BoneRenameRecipe)
     sfm_rig = optional_one(output_node, "SFM rig", resolve, IKRigRecipe)
-    procedural = optional_many(output_node, "Procedural bones", resolve,
-                               (HelperBoneRecipe, JiggleBoneRecipe, AxisInterpRecipe, AimRecipe))
+    procedural = tuple(expand_jiggle_chains(optional_many(
+        output_node, "Procedural bones", resolve,
+        (HelperBoneRecipe, JiggleBoneRecipe, JiggleChainRecipe, AxisInterpRecipe, AimRecipe))))
     procedural_bones = tuple(item for item in procedural if isinstance(item, HelperBoneRecipe))
     jiggle_bones = tuple(item for item in procedural if isinstance(item, JiggleBoneRecipe))
     idle = one_input(output_node, "Idle", resolve, IdleRecipe)
@@ -209,4 +249,4 @@ def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
         aim_constraints=tuple(item for item in procedural if isinstance(item, AimRecipe)),
     )
     result.geometries()
-    return result
+    return _rebase_jiggle_offsets(result)

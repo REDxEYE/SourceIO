@@ -6,11 +6,14 @@ Values are stored relative to the rest pose, as pose bones show them, so they su
 changes.
 """
 
+from math import sqrt
+
 import bpy
 from bpy.types import Node, PropertyGroup
 
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
-    DEFAULT_TOLERANCE, JIGGLE_BASE_RANGE, JIGGLE_DEFAULTS, HelperBoneRecipe, HelperTriggerRecipe, JiggleBoneRecipe)
+    DEFAULT_TOLERANCE, JIGGLE_BASE_RANGE, JIGGLE_DEFAULTS, HelperBoneRecipe, HelperTriggerRecipe, JiggleBoneRecipe,
+    JiggleChainRecipe)
 from .base_node import SourceIOModelTreeNode, draw_bone_prop
 from .prop_nodes import PropSocket
 
@@ -137,16 +140,45 @@ def _jiggle_range(name, description, default=JIGGLE_BASE_RANGE):
                                          description=description)
 
 
-class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
-    """A ``$jigglebone``: the engine springs the bone while the model plays. Source units and degrees, like the QC."""
-    bl_idname = "SourceIOJiggleBoneNode"
-    bl_label = "Jiggle bone"
-    bl_description = "Make a bone spring while the model plays ($jigglebone); degrees and Source units, like the QC"
+# Flexible tip presets shared with HLMV: stiffness, damping, angle in degrees.
+_JIGGLE_PRESETS = {
+    "Soft tissue": (100, 5, 20),
+    "Ears": (150, 7, 30),
+    "Hair": (50, 5, 45),
+    "Tail segments": (80, 6, 25),
+    "Loose accessories": (40, 3, 60),
+    "Stiff antenna": (400, 12, 15),
+}
+
+
+def _apply_jiggle_preset(node, context):
+    if node.preset == "NONE":
+        return
+    stiffness, damping, angle = _JIGGLE_PRESETS[node.preset]
+    node.property_unset("preset")
+    node.rigid = False
+    node.flexible = True
+    node.yaw_stiffness = node.pitch_stiffness = stiffness
+    node.yaw_damping = node.pitch_damping = damping
+    node.yaw_friction = node.pitch_friction = node.yaw_bounce = node.pitch_bounce = 0
+    node.use_angle_constraint = True
+    node.angle_constraint = angle
+
+
+class _JiggleMixin:
 
     armature: bpy.props.PointerProperty(
         name="Armature", type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE",
         description="Used to pick the bone; blank uses the rig of the connected model output")
-    bone: bpy.props.StringProperty(name="Bone", description="Bone the engine jiggles")
+    y_forward: bpy.props.BoolProperty(
+        name="Use +Y as tip", description="Simulate along the Blender bone from head to tail instead of local +Z "
+                                          "and bake this orientation into the exported skeleton")
+    preset: bpy.props.EnumProperty(
+        name="Flexible tip preset", description="Set the tip springs and angle limit and clear tip friction and bounce",
+        items=[("NONE", "Apply preset…", "")] + [
+            (name, name, f"Stiffness {k}, damping {d}, angle {angle}°")
+            for name, (k, d, angle) in _JIGGLE_PRESETS.items()],
+        options={"SKIP_SAVE"}, update=_apply_jiggle_preset)
     flexible: bpy.props.BoolProperty(name="Flexible", description="is_flexible: the bone swings on springs")
     rigid: bpy.props.BoolProperty(name="Rigid", description="is_rigid: the bone keeps its length and stays stiff")
     base_spring: bpy.props.BoolProperty(
@@ -189,12 +221,14 @@ class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
 
     def init(self, context):
         self.width = 260
-        self.outputs.new("SourceIOProceduralBoneSocket", "Jiggle bone")
+        self.outputs.new("SourceIOProceduralBoneSocket", self.bl_label)
 
     def draw_buttons(self, context, layout):
         from SourceIO.blender_bindings.source1.export_graph.procedural_graph import helper_armature
         layout.prop(self, "armature")
-        draw_bone_prop(layout, self, "bone", helper_armature(self))
+        self._draw_bones(layout, helper_armature(self))
+        layout.prop(self, "y_forward")
+        layout.prop(self, "preset", text="")
         row = layout.row(align=True)
         for name in ("flexible", "rigid", "base_spring"):
             row.prop(self, name, toggle=True)
@@ -235,14 +269,90 @@ class SourceIOJiggleBoneNode(SourceIOModelTreeNode, Node):
                 settings[f"base_{side}_constraint"] = tuple(getattr(self, f"base_{side}_constraint"))
         return settings
 
-    def recipe(self, resolve=None):
+    def _rule(self, bone, settings):
         try:
             return JiggleBoneRecipe(
-                self.bone.strip(), flexible=self.flexible, rigid=self.rigid, base_spring=self.base_spring,
-                allow_length_flex=self.allow_length_flex and self.flexible, **self._settings())
+                bone, flexible=self.flexible, rigid=self.rigid, base_spring=self.base_spring,
+                allow_length_flex=self.allow_length_flex and self.flexible, y_forward=self.y_forward, **settings)
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
 
 
+class SourceIOJiggleBoneNode(_JiggleMixin, SourceIOModelTreeNode, Node):
+    bl_idname = "SourceIOJiggleBoneNode"
+    bl_label = "Jiggle bone"
+    bl_description = "Make a bone spring while the model plays ($jigglebone); degrees and Source units, like the QC"
+
+    bone: bpy.props.StringProperty(name="Bone", description="Bone the engine jiggles")
+
+    def _draw_bones(self, layout, rig):
+        draw_bone_prop(layout, self, "bone", rig)
+
+    def recipe(self, resolve=None):
+        return self._rule(self.bone.strip(), self._settings())
+
+
+class SourceIOJiggleChainNode(_JiggleMixin, SourceIOModelTreeNode, Node):
+    bl_idname = "SourceIOJiggleChainNode"
+    bl_label = "Jiggle chain"
+    bl_description = "Apply one jiggle rule to each bone from start to end, excluding side branches"
+
+    start_bone: bpy.props.StringProperty(name="Start bone", description="First bone, with the original settings")
+    end_bone: bpy.props.StringProperty(name="End bone", description="Last bone, a descendant of the start bone")
+    decay: bpy.props.FloatProperty(
+        name="Jiggle decay", subtype="FACTOR", min=0, max=1, default=0,
+        description="Increase spring damping toward the end bone. At 1 the last spring reaches critical damping "
+                    "unless already more damped. Does not affect rigid tips")
+
+    def _draw_bones(self, layout, rig):
+        draw_bone_prop(layout, self, "start_bone", rig)
+        draw_bone_prop(layout, self, "end_bone", rig)
+        if self.flexible or self.base_spring:
+            layout.prop(self, "decay", slider=True)
+
+    def recipe(self, resolve=None):
+        from SourceIO.blender_bindings.source1.export_graph.procedural_graph import helper_armature
+
+        rig = helper_armature(self)
+        if rig is None:
+            raise ValueError(f"{self.name}: select an armature or connect to a rigged model")
+        start, end = self.start_bone.strip(), self.end_bone.strip()
+        bones = rig.data.bones
+        for name in (start, end):
+            if not name or name not in bones:
+                raise ValueError(f"{self.name}: bone {name!r} not found in {rig.name}")
+        path = [end]
+        for parent in bones[end].parent_recursive:
+            path.append(parent.name)
+            if parent.name == start:
+                break
+        else:
+            raise ValueError(f"{self.name}: {end!r} must be a descendant of {start!r}")
+
+        settings = self._settings()
+        increments = {}
+        if self.decay:
+            # Source's spring acceleration is k * displacement - d * velocity (unit mass).
+            axes = ["yaw", "pitch"] if self.flexible else []
+            if self.flexible and self.allow_length_flex:
+                axes.append("along")
+            if self.base_spring:
+                axes.append("base")
+            for axis in axes:
+                key = f"{axis}_damping"
+                critical = 2 * sqrt(settings[f"{axis}_stiffness"])
+                initial = settings[key]
+                increments[key] = initial, max(0, critical - initial) * self.decay / (len(path) - 1)
+        rules = []
+        for index, name in enumerate(reversed(path)):
+            for key, (initial, step) in increments.items():
+                settings[key] = initial + index * step
+            rules.append(self._rule(name, settings))
+        return JiggleChainRecipe(tuple(rules))
+
+
+for _node_type in (SourceIOJiggleBoneNode, SourceIOJiggleChainNode):
+    _node_type.__annotations__ = {**_JiggleMixin.__annotations__, **_node_type.__annotations__}
+
 sockets = (SourceIOProceduralBoneSocket,)
-classes = (SourceIO_PG_HelperTrigger, SourceIOHelperBoneNode, SourceIOJiggleBoneNode)
+classes = (SourceIO_PG_HelperTrigger, SourceIOHelperBoneNode, SourceIOJiggleBoneNode, SourceIOJiggleChainNode)

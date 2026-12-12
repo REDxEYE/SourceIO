@@ -15,9 +15,12 @@ from bpy.app.handlers import persistent
 from mathutils import Matrix
 
 from ...source1.model_export.compiler import builtin_studiomdl
+from ...source1.model_export.procedural_bones import JIGGLE_Y_FORWARD
+
+_Y_FORWARD = Matrix(JIGGLE_Y_FORWARD)
+_FROM_Y_FORWARD = _Y_FORWARD.transposed()
 
 _STEP = 1 / 60  # seconds between steps
-_MAX_STEP = 0.1  # longest simulated step, so a stall doesn't fling the bones
 _REFRESH = 0.25  # seconds between rereading the graph's jiggle nodes and rig
 _TOLERANCE = 1e-5
 
@@ -30,6 +33,7 @@ class _RigJiggle:
         self.bones = ()  # jiggle bone names, parents first
         self.parents = ()  # nearest jiggling ancestor's index, else -1
         self.scale = 1.0
+        self.y_forward = frozenset()
         self.simulation = None
         self.rules = {}  # bone index -> rule fields sent
         self.authored = {}  # bone name -> its own matrix_basis
@@ -60,9 +64,11 @@ class _RigJiggle:
         names = [bone.name for bone in rig.data.bones if bone.name in recipes] if rig is not None else []
         names.sort(key=lambda name: len(rig.data.bones[name].parent_recursive))
         rig_name, scale = (rig.name if rig is not None else None), output.model_scale
-        if (rig_name, tuple(names), scale) != (self.rig, self.bones, self.scale):
+        y_forward = frozenset(i for i, name in enumerate(names) if recipes[name].y_forward)
+        if (rig_name, tuple(names), scale, y_forward) != (self.rig, self.bones, self.scale, self.y_forward):
             self.restore()
             self.rig, self.bones, self.scale = rig_name, tuple(names), scale
+            self.y_forward = y_forward
             index = {name: position for position, name in enumerate(names)}
             self.parents = tuple(next((index[parent.name] for parent in rig.data.bones[name].parent_recursive
                                        if parent.name in index), -1) for name in names)
@@ -97,12 +103,18 @@ class _RigJiggle:
             goals.append(own if parent < 0 else goals[parent] @ current[parent].inverted() @ own)
             current.append(posed)
             bones.append(bone)
-        pose = np.array([scale @ goal for goal in goals], dtype=np.float32)[:, :3, :]
+        # Change frames only at the solver boundary; parent and child swings stay in Blender space.
+        inputs = [scale @ goal for goal in goals]
+        for i in self.y_forward:
+            inputs[i] = inputs[i] @ _Y_FORWARD
+        pose = np.array(inputs, dtype=np.float32)[:, :3, :]
         result = self.simulation.solve(pose, self.time)
         unscale = scale.inverted()
         jiggled = []
         for position, (bone, goal) in enumerate(zip(bones, goals)):
             matrix = Matrix(np.vstack((result[position], (0.0, 0.0, 0.0, 1.0))).tolist())
+            if position in self.y_forward:
+                matrix = matrix @ _FROM_Y_FORWARD
             jiggled.append(unscale @ matrix)
             parent = self.parents[position]
             follow = Matrix.Identity(4) if parent < 0 else goals[parent] @ jiggled[parent].inverted()
@@ -135,7 +147,8 @@ def step():
     """Timer: advance every jiggling rig by the real time since the last step."""
     global _clock
     now = time.monotonic()
-    seconds = 0.0 if _clock is None else min(now - _clock, _MAX_STEP)
+    # The native solver clamps the step and resets after gaps longer than half a second.
+    seconds = 0.0 if _clock is None else now - _clock
     depsgraph = bpy.context.evaluated_depsgraph_get()  # also evaluates the swing written last step
     for key in list(_simulations):
         output = _output(key)

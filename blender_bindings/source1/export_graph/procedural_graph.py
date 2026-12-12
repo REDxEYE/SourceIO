@@ -9,7 +9,7 @@ from bpy.app.handlers import persistent
 from mathutils import Euler, Matrix
 
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
-    JIGGLE_DEFAULTS, evaluate_helper, helpers_from_vrd, parse_vrd, pose_delta)
+    JIGGLE_DEFAULTS, JIGGLE_Y_FORWARD, evaluate_helper, helpers_from_vrd, parse_vrd, pose_delta)
 from SourceIO.blender_bindings.source1.model_export.prop_qc import BoneRenameRecipe
 from SourceIO.blender_bindings.ui.export_nodes.nodes.procedural_bone_nodes import (
     JIGGLE_ANGLE_LIMITS, JIGGLE_BASE_SIDES, SourceIOHelperBoneNode)
@@ -24,10 +24,15 @@ _previewing = False
 _PREVIEW_HANDLERS = (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.frame_change_post)
 
 
-def armature_rest_bones(armature):
+def armature_rest_bones(armature, y_forward_bones=()):
     """``bone -> (parent, matrix_local)`` of an armature for VRD rendering."""
-    return {bone.name: (bone.parent.name if bone.parent else None, np.array(bone.matrix_local))
-            for bone in armature.data.bones}
+    bones = {}
+    for bone in armature.data.bones:
+        rest = np.array(bone.matrix_local)
+        if bone.name in y_forward_bones:
+            rest = rest @ JIGGLE_Y_FORWARD
+        bones[bone.name] = (bone.parent.name if bone.parent else None, rest)
+    return bones
 
 
 def helper_armature(node):
@@ -205,6 +210,7 @@ def _fill_jiggle_node(node, armature, jiggle):
     node.label = node.bone = jiggle.bone
     node.flexible, node.rigid, node.base_spring = jiggle.flexible, jiggle.rigid, jiggle.base_spring
     node.allow_length_flex = jiggle.allow_length_flex
+    node.y_forward = jiggle.y_forward
     for name in JIGGLE_DEFAULTS:
         setattr(node, name, getattr(jiggle, name))
     for name in JIGGLE_ANGLE_LIMITS:

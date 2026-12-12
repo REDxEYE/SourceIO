@@ -65,6 +65,7 @@ node_categories = [
     SourceIONodeCategory('ProceduralBones', "Procedural bones", items=[
         NodeItem("SourceIOHelperBoneNode"),
         NodeItem("SourceIOJiggleBoneNode"),
+        NodeItem("SourceIOJiggleChainNode"),
         NodeItem("SourceIOAxisInterpNode"),
         NodeItem("SourceIOAimConstraintNode"),
     ]),
