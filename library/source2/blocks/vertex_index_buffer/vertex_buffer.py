@@ -81,6 +81,8 @@ class VertexAttribute:
             return np.uint16, (2,)
         elif self.format == DxgiFormat.R16G16_SNORM:
             return np.int16, (2,)
+        elif self.format == DxgiFormat.R10G10B10A2_UNORM:
+            return np.uint32, (1,)
         else:
             raise NotImplementedError(f"Unsupported DXGI format {self.format.name}")
 

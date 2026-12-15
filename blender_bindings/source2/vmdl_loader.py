@@ -18,7 +18,7 @@ from SourceIO.library.shared.app_id import SteamAppId
 from SourceIO.library.shared.content_manager import ContentManager
 from SourceIO.library.source2 import (CompiledMaterialResource, CompiledModelResource, CompiledMorphResource,
                                       CompiledPhysicsResource, CompiledTextureResource, CompiledMeshResource)
-from SourceIO.library.source2.common import convert_normals, convert_normals_2
+from SourceIO.library.source2.common import convert_normals, convert_oct_normals_101011, convert_oct_normals_101010
 from SourceIO.library.source2.blocks.kv3_block import KVBlock, custom_type_kvblock
 from SourceIO.library.source2.blocks.morph_block import MorphBlock
 from SourceIO.library.source2.blocks.phys_block import PhysBlock
@@ -473,6 +473,7 @@ def combine_vertex_buffers(vertex_buffers: list[VertexBuffer], mesh_resource: Co
     combined_dtype = []
     used_names = set()
     attr_counts = defaultdict(int)
+    metadata = {}
     for vb in vertex_buffers:
         for attr in vb.attributes:
             np_type, shape = attr.get_numpy_type()
@@ -483,9 +484,10 @@ def combine_vertex_buffers(vertex_buffers: list[VertexBuffer], mesh_resource: Co
 
             used_names.add(attr.name)
             combined_dtype.append((attr.name, np_type, shape))
+            metadata[attr.name] = {"dxgi": attr.format.name}
             all_attrs.append(attr)
 
-    combined_array = np.zeros(vertex_buffers[0].vertex_count, dtype=combined_dtype)
+    combined_array = np.zeros(vertex_buffers[0].vertex_count, dtype=np.dtype(combined_dtype, metadata=metadata))
     for vb in vertex_buffers:
         vertices = vb.get_vertices(mesh_resource)
 
@@ -568,9 +570,17 @@ def import_drawcall(content_manager: ContentManager, import_context: ImportConte
     normals = None
     if vertex_buffer.has_attribute('NORMAL'):
         normals = used_vertices['NORMAL']
+        if used_vertices.dtype.metadata:
+            meta = used_vertices.dtype.metadata["NORMAL"]
+            dxgi = meta["dxgi"]
+        else:
+            dxgi = None
         if use_compressed_normals(draw_call):
             if normals.dtype == np.uint32:
-                normals = convert_normals_2(normals)
+                if dxgi == "R10G10B10A2_UNORM":
+                    normals = convert_oct_normals_101010(normals)
+                else:
+                    normals = convert_oct_normals_101011(normals)
             else:
                 normals = convert_normals(normals)
 

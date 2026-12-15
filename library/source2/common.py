@@ -38,34 +38,33 @@ def convert_normals(input_array: np.ndarray):
     return output
 
 
-def convert_normals_2(input_array: np.ndarray):
-    # X Y Z
-    input_array = input_array.ravel()
-    output = np.zeros((len(input_array), 3), dtype=np.float32)
-    # sign_bit = input_array & 1
-    # tbits = (input_array >> 1) & 0x7ff
-    xbits = (input_array >> 12) & 0x3ff
-    ybits = (input_array >> 22) & 0x3ff
+def convert_oct_normals_101011(input_array: np.ndarray):
+    packed = input_array.ravel().astype(np.uint32, copy=False)
 
-    n_packed_frame_x = (xbits / 1023.0) * 2.0 - 1.0
-    n_packed_frame_y = (ybits / 1023.0) * 2.0 - 1.0
-    derived_normal_z = 1.0 - np.abs(n_packed_frame_x) - np.abs(n_packed_frame_y)
-    negative_z_compensation = np.clip(-derived_normal_z, 0.0, 1.0)
-    unpacked_normal_x_positive = np.zeros(len(input_array), float)
-    unpacked_normal_x_positive[(n_packed_frame_x >= 0.0)] = 1.0
-    unpacked_normal_y_positive = np.zeros(len(input_array), float)
-    unpacked_normal_y_positive[(n_packed_frame_y >= 0.0)] = 1.0
-    n_packed_frame_x += negative_z_compensation * (
-            1 - unpacked_normal_x_positive) + -negative_z_compensation * unpacked_normal_x_positive
-    n_packed_frame_y += negative_z_compensation * (
-        1 - unpacked_normal_y_positive) + -negative_z_compensation * unpacked_normal_y_positive
+    x = ((packed >> 12) & 0x3FF).astype(np.float32) / 1023 * 2 - 1
+    y = ((packed >> 22) & 0x3FF).astype(np.float32) / 1023 * 2 - 1
+    z = 1 - np.abs(x) - np.abs(y)
 
-    output[:, 0] = n_packed_frame_x
-    output[:, 1] = n_packed_frame_y
-    output[:, 2] = derived_normal_z
+    t = np.clip(-z, 0, 1)
+    x += np.where(x >= 0, -t, t)
+    y += np.where(y >= 0, -t, t)
 
-    sq = np.sqrt(np.sum(output ** 2, 1))
-    output[:, 0] /= sq
-    output[:, 1] /= sq
-    output[:, 2] /= sq
-    return output
+    normals = np.stack((x, y, z), axis=1)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    return normals
+
+def convert_oct_normals_101010(input_array: np.ndarray):
+    packed = input_array.ravel().astype(np.uint32, copy=False)
+
+    x = (packed & 0x3FF).astype(np.float32) / 511.5 - 1
+    y = ((packed >> 10) & 0x3FF).astype(np.float32) / 511.5 - 1
+
+    z = 1 - np.abs(x) - np.abs(y)
+
+    t = np.maximum(-z, 0)
+    x += np.where(x >= 0, -t, t)
+    y += np.where(y >= 0, -t, t)
+
+    normals = np.stack((x, y, z), axis=1)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    return normals
