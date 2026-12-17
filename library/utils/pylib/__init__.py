@@ -4,11 +4,26 @@ __all__ = [
 ]
 
 import importlib
+import platform
 import sys
 
 
 def _plat_pkg() -> str:
-    sysplat = sys.platform  # 'win32', 'linux', 'darwin'
+    sysplat = sys.platform  # 'win32', 'linux', 'darwin', 'android'
+    # CPython 3.13+ reports 'android'; older Android builds (e.g. Termux) report 'linux' but have getandroidapilevel.
+    if sysplat == "android" or hasattr(sys, "getandroidapilevel"):
+        arch = {"aarch64": "arm64", "x86_64": "x86_64"}.get(platform.machine())
+        if arch is None:
+            raise ImportError(f"{__name__}: unsupported Android architecture {platform.machine()}")
+        # The module needs libpython3.so, which Blender's Android port does not ship and Termux keeps off the
+        # linker's search path. A bundled stub with that soname, depending on this version's (already loaded)
+        # libpython3.X.so, stands in for it: once loaded by path the linker matches the dependency by soname.
+        import ctypes, os
+        stub = os.path.join(os.path.dirname(__file__), f"android_{arch}",
+                            "python{}.{}".format(*sys.version_info[:2]), "libpython3.so")
+        if os.path.isfile(stub):
+            ctypes.CDLL(stub)
+        return f".android_{arch}.pylib"
     if sysplat == "win32":
         return ".windows.pylib"
     if sysplat.startswith("linux"):
