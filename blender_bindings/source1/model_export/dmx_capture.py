@@ -166,8 +166,8 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
                 raise ValueError(
                     f'{label!r} has {len(missing)} vertices with no weights '
                     f'for the selected rig (evaluated vertex indices: '
-                    f'{shown}); assign them to a bone group (Weight Paint > '
-                    'Select Ungrouped)')
+                    f'{shown}); assign them to a bone group (Edit Mode > Select > '
+                    'Select All by Trait > Ungrouped Vertices finds the ones in no group)')
         balance = None
         if balance_group is not None:
             group = obj.vertex_groups.get(balance_group)
