@@ -15,7 +15,7 @@ from SourceIO.blender_bindings.source1.model_export.compiler import (
     direct_command, validate_source_tools_compiler)
 from SourceIO.blender_bindings.source1.model_export.direct_build import build_model
 from SourceIO.blender_bindings.source1.model_export.dmx_axis import orient_capture
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import capture_geometry
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import capture_geometry
 from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_collection_capture
 from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rule_shapes
 from SourceIO.blender_bindings.source1.model_export.dmx_transform import transform_capture

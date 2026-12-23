@@ -15,7 +15,7 @@ from SourceIO.blender_bindings.source1.export_graph.textures import (
     cached_textures, linked_materials, material_artifacts, protect_source_textures, stub_textures)
 from SourceIO.blender_bindings.source1.model_export.dmx_axis import orient_capture
 from SourceIO.blender_bindings.source1.model_export.dmx_builder import write_dmx, write_vca_sequences
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import capture_geometry, capture_vertex_animations
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import capture_geometry, capture_vertex_animations
 from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_collection_capture
 from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rule_shapes
 from SourceIO.blender_bindings.source1.model_export.dmx_transform import transform_capture

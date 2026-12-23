@@ -1,4 +1,4 @@
-"""Snapshot Source 1 geometry as immutable values.
+"""Snapshot evaluated Blender geometry as immutable values.
 
 Mesh positions remain object-local and pre-skin; world and parent transforms
 are retained. Other evaluated modifiers are kept.
@@ -109,8 +109,42 @@ def _generated_uvs(positions, vertices, normals):
     return (positions[vertices[:, :, None], axes] - origin[axes]) / span[axes]
 
 
+def material_key(material: bpy.types.Material) -> int:
+    """Identify a Blender material, including linked datablocks, within this session."""
+    return material.session_uid
+
+
+def _loop_tangents(mesh, uv, positions, vertices, loops, normals, coords):
+    def read(source, indices):
+        vectors = _foreach(source.loops, 'tangent', np.float32, 3)[indices]
+        signs = _foreach(source.loops, 'bitangent_sign', np.float32)[indices]
+        tangents = np.empty((*signs.shape, 4), dtype=np.float32)
+        tangents[..., :3] = vectors
+        tangents[..., 3] = signs
+        tangents.setflags(write=False)
+        return tangents
+
+    if not np.any(_foreach(mesh.polygons, 'loop_total', np.int32) > 4):
+        mesh.calc_tangents(uvmap=uv.name)
+        return read(mesh, loops)
+
+    # Blender's tangent generator rejects n-gons; give it the already
+    # captured tessellation, with the original UVs and split normals.
+    triangles = bpy.data.meshes.new('SourceIO tangent capture')
+    try:
+        triangles.from_pydata(positions.tolist(), (), vertices.tolist())
+        layer = triangles.uv_layers.new()
+        layer.data.foreach_set('uv', coords.ravel())
+        triangles.normals_split_custom_set(normals[loops].reshape(-1, 3).tolist())
+        triangles.calc_tangents(uvmap=layer.name)
+        return read(triangles, slice(None, None)).reshape(*loops.shape, 4)
+    finally:
+        bpy.data.meshes.remove(triangles)
+
+
 def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
-            label: str, balance_group: str | None = None):
+            label: str, balance_group: str | None = None, *,
+            include_tangents=False, include_material_keys=False):
     """Evaluate positions, triangles, weights and balance of ``obj``.
 
     Also returns the loop indices of every triangle, shape (triangles, 3).
@@ -127,8 +161,11 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
         positions = _frozen(coordinates)
         normals = _foreach(mesh.corner_normals, 'vector', np.float32, 3)
         uv = mesh.uv_layers.active
+        tangents = None
         if uv is not None:
             coords = _foreach(uv.data, 'uv', np.float32, 2)[loops]
+            if include_tangents:
+                tangents = _loop_tangents(mesh, uv, positions, vertices, loops, normals, coords)
         else:
             coords = _generated_uvs(coordinates.astype(np.float64), vertices,
                                     triangle_normals)
@@ -136,6 +173,8 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
         slots = [slot.material for slot in obj.material_slots]
         slot_names = tuple(material_names.get(material.name, material.name)
                            if material else None for material in slots) + (None,)
+        slot_keys = (tuple(material_key(material) if material else None for material in slots) + (None,)
+                     if include_material_keys else ())
         faces = np.empty(len(vertices), dtype=dmx_types.FACE_DTYPE)
         faces['vertices'] = vertices
         faces['normals'] = normals[loops]
@@ -177,7 +216,7 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
             balance = tuple(next((item.weight for item in vertex.groups
                                   if item.group == group.index), 0.0)
                             for vertex in mesh.vertices)
-        return positions, faces, slot_names, weights, loops, balance
+        return positions, faces, slot_names, weights, loops, balance, tangents, slot_keys
     finally:
         evaluated.to_mesh_clear()
 
@@ -251,7 +290,7 @@ def export_shape_keys(keys):
 
 
 def _capture_mesh(obj, depsgraph, material_names, rig_bones,
-                  balance_group=None, *, include_shapes=True):
+                  balance_group=None, *, include_shapes=True, include_tangents=False, include_material_keys=False):
     if obj.type == 'CURVE' and obj.data.shape_keys is not None:
         raise ValueError(f'{obj.name!r} curve shape keys are not supported')
     keys = obj.data.shape_keys if obj.type == 'MESH' else None
@@ -297,9 +336,9 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
                         data.shape_keys.key_blocks[0].frame)
             depsgraph.update()
         source = clone or obj
-        positions, faces, materials, weights, base_loops, balance = _sample(
+        positions, faces, materials, weights, base_loops, balance, tangents, slot_keys = _sample(
             source, depsgraph, material_names, rig_bones, obj.name,
-            balance_group)
+            balance_group, include_tangents=include_tangents, include_material_keys=include_material_keys)
         if shape_names:
             _, _, base_order = _sample_shape(source, depsgraph, obj.name)
         shapes = []
@@ -329,7 +368,7 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
             obj.parent.name if obj.parent else None,
             obj.parent_type if obj.parent else None,
             obj.parent_bone if obj.parent_type == 'BONE' else None,
-            positions, faces, materials, weights, tuple(shapes), balance)
+            positions, faces, materials, weights, tuple(shapes), balance, tangents, slot_keys)
     finally:
         if clone is not None:
             bpy.data.objects.remove(clone, do_unlink=True)
@@ -342,7 +381,8 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
 def capture_geometry(source, rig=None, *,
                      material_names: Mapping[str, str] | None = None,
                      stereo_balance_groups: Mapping[str, str] | None = None,
-                     include_shapes: bool = True) -> dmx_types.Capture:
+                     include_shapes: bool = True, include_tangents: bool = False,
+                     include_material_keys: bool = False) -> dmx_types.Capture:
     """Evaluate an object or nested collection into immutable values.
 
     The active scene, frame, original shape values/modifiers, and source mesh
@@ -375,7 +415,8 @@ def capture_geometry(source, rig=None, *,
                          f'{sorted(unknown)[0]!r}')
     meshes = tuple(_capture_mesh(obj, depsgraph, material_names or {},
                                  bone_names, balances.get(obj.name),
-                                 include_shapes=include_shapes)
+                                 include_shapes=include_shapes, include_tangents=include_tangents,
+                                 include_material_keys=include_material_keys)
                    for obj in members)
     return dmx_types.Capture(source.name, meshes, rig_snapshot)
 

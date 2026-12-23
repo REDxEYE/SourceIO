@@ -45,8 +45,9 @@ def _consumer_geometries(node):
     """Geometry of every model entry and bodygroup mesh fed by ``node``.
 
     ``node``'s Flex Rules linked straight to a Model entry: that entry.
-    Linked to the model output: all its entries and bodygroup choices (SFM
-    can carry flexes on bodygroup meshes).
+    Linked to a model output (any node with a Models input, so other add-ons'
+    outputs too): all its entries and bodygroup choices (SFM can carry flexes
+    on bodygroup meshes).
     """
     entries = []
     geometries = []
@@ -62,9 +63,10 @@ def _consumer_geometries(node):
             pending.extend(target.outputs[0].links)
         elif target.bl_idname == 'SourceIOModelEntryNode':
             entries.append(target)
-        elif target.bl_idname == 'SourceIOPropModelNode':
-            entries.extend(_feeding_nodes(target.inputs['Models'], 'SourceIOModelEntryNode'))
-            geometries.extend(_bodygroup_geometries(target.inputs['Bodygroups']))
+        elif (models := target.inputs.get('Models')) is not None:
+            entries.extend(_feeding_nodes(models, 'SourceIOModelEntryNode'))
+            if (bodygroups := target.inputs.get('Bodygroups')) is not None:
+                geometries.extend(_bodygroup_geometries(bodygroups))
     for entry in dict.fromkeys(entries):
         try:
             geometries.append(linked_geometry(entry.inputs['Geometry']))
@@ -724,13 +726,16 @@ _EXTRA_RANGE_NODES = frozenset(('SourceIOFlexShapeRuleNode', 'SourceIOFlexStereo
 
 @persistent
 def restore_graph_nodes(_=None):
-    """Load handler: re-add sockets that nodes saved by an older SourceIO lack."""
+    """Load handler: migrate sockets and recipe identities on older graphs."""
     _shape_signatures.clear()
     for tree in bpy.data.node_groups:
         if tree.bl_idname == 'sourceio.model_definition':
             # Export graphs are often in no editor; keep them from being dropped on save
             tree.use_fake_user = True
+            from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import PersistentRecipeNode
             for node in tree.nodes:
+                if isinstance(node, PersistentRecipeNode):
+                    node.ensure_node_id()
                 if node.bl_idname in _EXTRA_RANGE_NODES:
                     node.sync_extra_range()
                 elif callable(getattr(node, 'ensure_texture_sockets', None)):

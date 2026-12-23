@@ -16,7 +16,7 @@ from SourceIO.blender_bindings.source1.export_graph.textures import (
 from SourceIO.blender_bindings.source1.model_export.direct_build import (
     AdvancedFlex, Issue, check_joint_collision, direct_support, parse_advanced_flex)
 from SourceIO.blender_bindings.source1.model_export.dmx_builder import validate_versions
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import export_shape_keys
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import export_shape_keys
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, validate_geometry_weights
 from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
@@ -150,7 +150,7 @@ def _muted_flex_names(geometry):
             for obj in geometry_objects(geometry) if obj.type == 'MESH' and obj.data.shape_keys}
 
 
-def _omit_muted_entry_flexes(entry):
+def omit_muted_entry_flexes(entry):
     if not (entry.flex_controllers or entry.flex_rule_set is not None or entry.flex_controller_source):
         return entry
     muted = set().union(*_muted_flex_names(entry.geometry).values())
@@ -495,8 +495,8 @@ class _FormatSettings:
 def _collect_checked_model(output: SourceIOPropModelNode, resolver: GraphResolver) -> ModelRecipe:
     """The output's model recipe, minus muted flex shapes, after the checks that need no scene or disk."""
     model = collect_model(output, resolver)
-    model = replace(model, models=tuple(map(_omit_muted_entry_flexes, model.models)),
-                    flex_entries=tuple(map(_omit_muted_entry_flexes, model.flex_entries)))
+    model = replace(model, models=tuple(map(omit_muted_entry_flexes, model.models)),
+                    flex_entries=tuple(map(omit_muted_entry_flexes, model.flex_entries)))
     check_joint_collision(model)
     if not output.native_settings_confirmed:
         raise GraphBuildError('Review geometry up axis, collection merge '

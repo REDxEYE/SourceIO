@@ -17,7 +17,7 @@ from bpy.types import Node, NodeSocket, PropertyGroup
 
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     many_inputs, one_input, optional_many, optional_one, text_or_string)
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import rest_world_matrix
 from SourceIO.blender_bindings.source1.model_export.dmx_types import VertexAnimationRange
 from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
@@ -486,6 +486,9 @@ class SourceIOPropSkinFamilyNode(_PropNode, Node):
             layout.prop(self, "material_names", text="Names")
 
     def recipe(self, resolve=None):
+        if (getattr(resolve, 'external_model', False)
+                and resolve.links(self.inputs["Materials"])):
+            raise ValueError(f"{self.name}: linked VMT materials are Source 1 only; use named replacements")
         linked = many_inputs(self, "Materials", resolve, MaterialRecipe)
         if linked:
             return SkinFamilyRecipe(tuple(PurePosixPath(mat.vmt_path).stem
@@ -619,7 +622,7 @@ class SourceIOPropAttachmentNode(_PropNode, Node):
                 "sourceio.spawn_attachment_empty", icon='EMPTY_ARROWS'
             ).node_name = self.name
 
-    def _empty_transform(self):
+    def _empty_transform(self, resolve=None):
         """Position and QC angles of the empty in the space of the bone."""
         from SourceIO.blender_bindings.source1.export_graph.model import bone_space, connected_armature
         armature = self.armature
@@ -628,12 +631,13 @@ class SourceIOPropAttachmentNode(_PropNode, Node):
                 parent.type == 'ARMATURE'):
             armature = parent
         if armature is None:
-            armature = connected_armature(self.id_data, self)
+            armature = (resolve.attachment_armature if getattr(resolve, 'external_model', False)
+                        else connected_armature(self.id_data, self))
         return bone_space(armature, self.bone.strip(), rest_world_matrix(self.empty), self.name)
 
     def recipe(self, resolve=None):
         if self.empty is not None:
-            position, rotation = self._empty_transform()
+            position, rotation = self._empty_transform(resolve)
         else:
             position = tuple(self.position)
             rotation = tuple(degrees(angle) for angle in self.rotation)

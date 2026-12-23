@@ -3,10 +3,10 @@ import math
 import bpy
 import numpy as np
 
-from SourceIO.blender_bindings.source1.model_export.material_assets import ProceduralTexture
+from SourceIO.blender_bindings.source1.model_export.material_assets import ClampedTexture, ProceduralTexture
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
     SourceIOTextureTreeNode)
-from SourceIO.blender_bindings.source1.export_graph.resolver import ANY_KIND_SOCKET, CHANNEL, TEXTURE
+from SourceIO.blender_bindings.source1.export_graph.resolver import ANY_KIND_SOCKET, CHANNEL, TEXTURE, GraphBuildError
 from SourceIO.library.utils.math_utilities import (
     by_rows as _by_rows, ensure_f32, linear_to_srgb, srgb_to_linear)
 
@@ -908,6 +908,40 @@ class SourceIOTextureResizeNode(_AutoKindNode, SourceIOTextureTreeNode):
             return {"Result": ensure_f32(src)}
         _check_output_size(src, width, height)
         return {"Result": _resize(src, width, height, self.filter == 'NEAREST')}
+
+
+class SourceIOTextureClampNode(_AutoKindNode, SourceIOTextureTreeNode):
+    """Pass a texture or channel on unchanged, marked to clamp at its edges."""
+    bl_idname = "SourceIOTextureClampNode"
+    bl_label = "Texture Clamp"
+    bl_description = ("Stop the texture from repeating outside 0 to 1. "
+                      "Connect it last, right before the material or VTF Output")
+
+    clamp_u: bpy.props.BoolProperty(
+        name="Clamp U", default=True, description="Clamp horizontal texture coordinates instead of repeating")
+    clamp_v: bpy.props.BoolProperty(
+        name="Clamp V", default=True, description="Clamp vertical texture coordinates instead of repeating")
+
+    def init(self, context):
+        self._add_kind_sockets()
+
+    def draw_buttons(self, context, layout):
+        row = layout.row(align=True)
+        row.prop(self, "clamp_u")
+        row.prop(self, "clamp_v")
+
+    def recipe(self, resolve):
+        socket = self.inputs["Input"]
+        if not socket.is_linked:
+            raise GraphBuildError(f'{self.name}: connect a texture or channel')
+        value = resolve(socket)
+        clamp_u, clamp_v = self.clamp_u, self.clamp_v
+        if not (clamp_u or clamp_v):
+            return value
+        if isinstance(value, ClampedTexture):
+            clamp_u, clamp_v = clamp_u or value.clamp_u, clamp_v or value.clamp_v
+            value = value.value
+        return ClampedTexture(value, clamp_u, clamp_v, self.name)
 
 
 class SourceIOTextureTileNode(SourceIOTextureTreeNode):

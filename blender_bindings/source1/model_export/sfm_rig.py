@@ -23,7 +23,7 @@ Nothing here touches Blender: the armature is described by a
 ``bone -> parent`` mapping.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from math import isfinite
@@ -86,6 +86,7 @@ class IKChainRecipe:
     group: str = ""
     heel_attachment: str = ""
     pole: tuple[float, float, float] | None = None
+    node_id: str = field(default='', compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.match(self.name):
@@ -115,6 +116,7 @@ class FKChainRecipe:
     start: str
     end: str = ""
     group: str = ""
+    node_id: str = field(default='', compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.match(self.name):
@@ -140,6 +142,7 @@ class FingerRecipe:
     axis: tuple[float, float, float] = (1.0, 0.0, 0.0)
     angle: float = 90.0
     default: float = 0.2
+    node_id: str = field(default='', compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not _NAME.match(self.name):
@@ -178,6 +181,7 @@ class ConstraintRecipe:
     degrees: float = 90.0
     default: float = 0.5
     group: str = ""
+    node_id: str = field(default='', compare=False, repr=False)
 
     def __post_init__(self):
         if self.kind not in CONSTRAINT_KINDS:
@@ -233,6 +237,7 @@ class IKRigRecipe:
     # handle while other bones stay visible.
     hide_driven_bones: bool = True
     hidden_bones: tuple[str, ...] = ()
+    node_id: str = field(default='', compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.hidden_bones, tuple):
@@ -458,6 +463,8 @@ class ResolvedRig:
     curls: tuple[tuple, ...] = ()
     # slider, control group, degrees per slider unit, slider default, axis in
     # each bone's frame, handles from the finger root down
+    # Generated control name -> persistent producer ID, when the recipe carries one.
+    node_ids: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
 
     def driven_bones(self) -> tuple[str, ...]:
         """Bones moved by the rig's own handles (each may only be driven
@@ -514,10 +521,18 @@ def resolve_rig(recipe: IKRigRecipe, parents) -> ResolvedRig:
     # bone -> handle its descendants hang from (None below an IK solved joint)
     anchor = {}
     fixed_parent = {"rig_pelvis": "rig_root"}
+    node_ids = {}
 
-    def add_fk(handle, bone, group):
+    def record(node_id, *handles):
+        if node_id:
+            node_ids.update(dict.fromkeys(handles, node_id))
+
+    record(recipe.node_id, "rig_root", "rig_hips")
+
+    def add_fk(handle, bone, group, node_id=recipe.node_id):
         fk.append((handle, bone, group))
         anchor[bone] = handle
+        record(node_id, handle)
 
     pelvis = known(recipe.pelvis.strip(), "pelvis")
     add_fk("rig_pelvis", pelvis, "RigBody")
@@ -551,7 +566,7 @@ def resolve_rig(recipe: IKRigRecipe, parents) -> ResolvedRig:
         for index, bone in enumerate(bones):
             names.append(f"rig_{chain.name}" if len(bones) == 1
                          else f"rig_{chain.name}_{index}")
-            add_fk(names[-1], bone, group)
+            add_fk(names[-1], bone, group, chain.node_id)
         return group, tuple(names)
 
     names = [part.name for part in recipe.fk_chains + recipe.fingers]
@@ -593,7 +608,7 @@ def resolve_rig(recipe: IKRigRecipe, parents) -> ResolvedRig:
             if parents.get(start) != known(collar, "collar"):
                 raise ValueError(f"SFM IK rig: collar {collar!r} must be the "
                                  f"parent of {start!r}")
-            add_fk(f"rig_collar_{name}", collar, group)
+            add_fk(f"rig_collar_{name}", collar, group, chain.node_id)
         toe_handle = ""
         if toe:
             if parents.get(known(toe, "toe")) != end:
@@ -603,6 +618,7 @@ def resolve_rig(recipe: IKRigRecipe, parents) -> ResolvedRig:
             helper = f"rig_footHelper_{name}"
             helpers.append((helper, end))
             fk.append((toe_handle, toe, group))
+            record(chain.node_id, helper, toe_handle)
             fixed_parent[toe_handle] = helper
             anchor[toe] = toe_handle
         anchor.setdefault(start, None)
@@ -612,6 +628,7 @@ def resolve_rig(recipe: IKRigRecipe, parents) -> ResolvedRig:
                 if toe_handle else "")
         limbs.append([kind, name, end_handle, pole_handle, start, middle, end,
                       toe_handle, "", group, heel])
+        record(chain.node_id, end_handle, pole_handle)
         if chain.pole is not None:
             poles.append((pole_handle, middle, chain.pole))
 
@@ -683,8 +700,11 @@ def resolve_rig(recipe: IKRigRecipe, parents) -> ResolvedRig:
                        for child, (parent, colour) in groups.items()
                        if parent == name)
 
+    for finger, curl in zip(recipe.fingers, curls):
+        if finger.node_id:
+            node_ids.setdefault(curl[0], finger.node_id)
     result = ResolvedRig(fk, limbs, tuple(helpers), tuple(ordered),
-                         tuple(constraints), tuple(poles), tuple(curls))
+                         tuple(constraints), tuple(poles), tuple(curls), node_ids)
     bones = result.driven_bones()
     repeated = sorted({name for name in bones if bones.count(name) > 1})
     if repeated:

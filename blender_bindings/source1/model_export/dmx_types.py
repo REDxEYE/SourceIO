@@ -62,6 +62,10 @@ class Mesh:
     weights: tuple[tuple[tuple[str, float], ...], ...]
     shapes: tuple[Shape, ...]
     balance: tuple[float, ...] | None = None
+    # Optional read-only (triangles, 3 corners, 4) float32: local tangent XYZ and Blender bitangent sign.
+    tangents: np.ndarray | None = None
+    # Session-local Blender material IDs, aligned with materials, when requested.
+    material_keys: tuple[int | None, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

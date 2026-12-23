@@ -6,7 +6,7 @@ from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.source1.export_graph.model import connected_armature
 from SourceIO.blender_bindings.source1.export_graph.resolver import upstream_nodes
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import rest_world_matrix
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import SourceIOEyeballNode
 
 # Custom property marking the empty "Place eye position" created; only that one is deleted when storing.

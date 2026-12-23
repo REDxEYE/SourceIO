@@ -7,7 +7,7 @@ import bpy
 
 from SourceIO.blender_bindings.source1.export_graph.flex_expressions import (
     bounded, identifier, scale_extra_range, stereo_pairs)
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import export_shape_keys
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import export_shape_keys
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     FLEX_REFERENCE, FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe, ModelEntryRecipe,
     StereoFlexRuleRecipe, corrective_parts, flex_reference, flex_references)

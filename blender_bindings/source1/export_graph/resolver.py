@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
-    ExternalTextureSourceRecipe, ImageSourceRecipe, ProceduralTexture, bake_procedural, texture_pixels)
+    ClampedTexture, ExternalTextureSourceRecipe, ImageSourceRecipe, ProceduralTexture, bake_procedural, texture_pixels)
 
 
 class GraphBuildError(RuntimeError):
@@ -19,6 +19,8 @@ ANY_KIND_SOCKET = 'SourceIOTextureOrChannelSocket'
 
 def value_kind(value) -> str | None:
     """TEXTURE for HxWx3/4 pixels or a generated texture, CHANNEL for HxW values, else None (a number, a recipe)."""
+    if isinstance(value, ClampedTexture):
+        value = value.value
     if isinstance(value, np.ndarray):
         return {3: TEXTURE, 2: CHANNEL}.get(value.ndim)
     return TEXTURE if isinstance(value, ProceduralTexture) else None
@@ -133,7 +135,15 @@ class GraphResolver:
 
     def _process(self, node, socket):
         """Run a texture/flex process node; every output it produces is cached, the asked one is returned."""
-        inputs = {item.name: self.pixels_for(self(item)) for item in node.inputs if item.enabled}
+        inputs = {}
+        for item in node.inputs:
+            if not item.enabled:
+                continue
+            value = self(item)
+            if isinstance(value, ClampedTexture):
+                raise GraphBuildError(f'{node.name}: its input comes from {value.node_name or "a Texture Clamp node"}, '
+                                      f'whose clamping would be lost here; put the clamp node last, after {node.name}')
+            inputs[item.name] = self.pixels_for(value)
         if not getattr(node, 'accepts_procedural', False):
             inputs = bake_procedural(inputs)
         try:

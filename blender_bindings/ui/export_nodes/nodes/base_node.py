@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 import bpy
 from bpy.types import Node
 
@@ -22,6 +24,19 @@ class SourceIOModelTreeNode:
     @classmethod
     def poll(cls, ntree):
         return ntree.bl_idname == 'sourceio.model_definition'
+
+
+class PersistentRecipeNode:
+    """Save recipe provenance on the producer, not in a graph traversal."""
+
+    def ensure_node_id(self):
+        node_id = self.get('sourceio_node_id', '')
+        if not node_id and self.id_data.is_editable:
+            node_id = self['sourceio_node_id'] = str(uuid4())
+        return node_id
+
+    def copy(self, source):
+        self['sourceio_node_id'] = str(uuid4())
 
 
 class SourceIOTextureTreeNode(Node, SourceIOModelTreeNode):

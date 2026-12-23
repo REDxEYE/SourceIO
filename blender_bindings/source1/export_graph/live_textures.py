@@ -14,7 +14,7 @@ import numpy as np
 from SourceIO.blender_bindings.source1.export_graph.export_cache import node_fingerprint, ramp_marker
 from SourceIO.blender_bindings.source1.export_graph.plan import model_cache, root
 from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, GraphResolver, upstream_nodes
-from SourceIO.blender_bindings.source1.model_export.material_assets import material_asset_path
+from SourceIO.blender_bindings.source1.model_export.material_assets import ClampedTexture, material_asset_path
 
 
 VTF_OUTPUT = 'SourceIOVTFOutputNode'
@@ -144,6 +144,10 @@ def _texture(vtf, name, studiomdl, srgb):
         return studiomdl.Texture.from_vtf_bytes(GraphResolver()(vtf.outputs['VTF']).artifact.data, name=name)
     resolver = GraphResolver()
     pixels = resolver(vtf.inputs['Texture'].links[0].from_socket)
+    clamp_s, clamp_t = vtf.clamp_s, vtf.clamp_t
+    if isinstance(pixels, ClampedTexture):
+        clamp_s, clamp_t = clamp_s or pixels.clamp_u, clamp_t or pixels.clamp_v
+        pixels = pixels.value
     if hasattr(pixels, 'bake'):  # a generated texture: at its own size, as VTF Output bakes it
         pixels = pixels.bake()
     pixels = np.asarray(resolver.pixels_for(pixels), np.float32)
@@ -152,7 +156,7 @@ def _texture(vtf, name, studiomdl, srgb):
     if pixels.shape[2] == 3:
         pixels = np.concatenate((pixels, np.ones(pixels.shape[:2] + (1,), np.float32)), axis=2)
     return studiomdl.Texture.from_pixels(np.ascontiguousarray(pixels[::-1]), name=name, srgb=srgb,
-                                         normal=vtf.is_normal, clamp_s=vtf.clamp_s, clamp_t=vtf.clamp_t,
+                                         normal=vtf.is_normal, clamp_s=clamp_s, clamp_t=clamp_t,
                                          mipmaps=vtf.generate_mipmaps)  # Blender's rows run bottom up
 
 

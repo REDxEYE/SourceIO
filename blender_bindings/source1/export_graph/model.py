@@ -7,7 +7,7 @@ from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     GraphResolver, many_inputs, one_input, optional_many, optional_one, text_or_string, upstream_nodes)
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import rest_world_matrix
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     JIGGLE_Y_FORWARD, HelperBoneRecipe, JiggleBoneRecipe, JiggleChainRecipe, expand_jiggle_chains)
@@ -205,10 +205,14 @@ def _rebase_jiggle_offsets(model):
                    procedural_bones=tuple(map(helper, model.procedural_bones)))
 
 
+def collect_model_entries(output, resolve) -> tuple[ModelEntryRecipe, ...]:
+    return many_inputs(output, "Models", resolve, ModelEntryRecipe)
+
+
 def collect_model(output_node: SourceIOPropModelNode, resolve) -> ModelRecipe:
     """Resolve one output; callback receives each upstream output socket."""
     from SourceIO.blender_bindings.source1.export_graph.flex_rules import bind_flex_rules
-    models = many_inputs(output_node, "Models", resolve, ModelEntryRecipe)
+    models = collect_model_entries(output_node, resolve)
     bodygroups = many_inputs(output_node, "Bodygroups", resolve, BodygroupRecipe)
     shared = optional_many(output_node, "Flex Rules", resolve, FlexRuleSetRecipe)
     models, flex_entries = bind_flex_rules(models, shared, bodygroups)

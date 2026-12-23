@@ -122,6 +122,305 @@ class ExportGraphTests(unittest.TestCase):
         self.tree.links.new(entry.outputs['Model'], (output or self.output).inputs['Models'])
         return entry
 
+    def test_external_recipe_provenance_survives_reroutes_and_saved_graphs(self):
+        from uuid import UUID
+
+        from SourceIO.blender_bindings.source1.export_graph.flex_sync import restore_graph_nodes
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        rig = self.tree.nodes.new('SourceIOSfmIkRigNode')
+        rig.pelvis = 'hips'
+        rig.chest = 'chest'
+        ik = self.tree.nodes.new('SourceIOSfmIkChainNode')
+        ik.kind, ik.chain_name = 'LEG', 'leg'
+        ik.start_bone, ik.end_bone, ik.toe_bone = 'upper', 'foot', 'toe'
+        fk = self.tree.nodes.new('SourceIOSfmFkChainNode')
+        fk.start_bone, fk.end_bone = 'tail', 'tip'
+        finger = self.tree.nodes.new('SourceIOSfmFingerNode')
+        finger.start_bone = 'digit'
+        constraint = self.tree.nodes.new('SourceIOSfmConstraintNode')
+        constraint.slave, constraint.targets = 'marker', 'hips'
+        image = self.tree.nodes.new('SourceIOImageSourceNode')
+        image.image = bpy.data.images.new('Provenance image', 1, 1)
+        self.images.append(image.image)
+        disk = self.tree.nodes.new('SourceIOExternalTextureNode')
+        disk.source_path = '//texture.png'
+
+        def reroute(source):
+            node = self.tree.nodes.new('NodeReroute')
+            self.tree.links.new(source.outputs[0], node.inputs[0])
+            return node
+
+        for producer, socket in ((ik, 'IK chains'), (fk, 'FK chains'),
+                                 (finger, 'Constraints'), (constraint, 'Constraints')):
+            self.tree.links.new(reroute(producer).outputs[0], rig.inputs[socket])
+        outputs = (rig, reroute(image), reroute(disk))
+        producers = (rig, ik, fk, finger, constraint, image, disk)
+        for node in producers:
+            del node['sourceio_node_id']
+        legacy = self.root / 'legacy-provenance.blend'
+        bpy.data.libraries.write(str(legacy), {self.tree})
+        restore_graph_nodes()
+
+        def recipes(graph):
+            resolve = GraphResolver()
+            r, i, d = (resolve(graph.nodes[node.name].outputs[0]) for node in outputs)
+            return r, r.chains[0], r.fk_chains[0], r.fingers[0], r.constraints[0], i, d
+
+        expected = tuple(node['sourceio_node_id'] for node in producers)
+        self.assertEqual(len({UUID(value) for value in expected}), len(producers))
+        self.assertEqual(tuple(recipe.node_id for recipe in recipes(self.tree)), expected)
+        restore_graph_nodes()
+        image.name = 'Renamed image producer'
+        disk.source_path = '//moved.png'
+        self.assertEqual(tuple(recipe.node_id for recipe in recipes(self.tree)), expected)
+
+        parents = {'hips': None, 'chest': 'hips', 'upper': 'hips', 'lower': 'upper', 'foot': 'lower',
+                   'toe': 'foot', 'tail': 'hips', 'tip': 'tail', 'digit': 'chest', 'marker': 'hips'}
+        layout = external.resolve_rig(recipes(self.tree)[0], parents)
+        self.assertEqual(layout.node_ids, {
+            **dict.fromkeys(('rig_root', 'rig_hips', 'rig_pelvis', 'rig_chest'), expected[0]),
+            **dict.fromkeys(('rig_foot_leg', 'rig_knee_leg', 'rig_footHelper_leg', 'rig_toe_leg'), expected[1]),
+            **dict.fromkeys(('rig_tail_0', 'rig_tail_1'), expected[2]),
+            **dict.fromkeys(('rig_index_R', 'rig_curl_index_R'), expected[3]),
+        })
+
+        with bpy.data.libraries.load(str(legacy), link=True) as (_, target):
+            target.node_groups = [self.tree.name]
+        linked, = target.node_groups
+        self.addCleanup(bpy.data.libraries.remove, linked.library)
+        self.assertEqual(tuple(recipe.node_id for recipe in recipes(linked)), ('',) * len(producers))
+
+        saved = self.root / 'provenance.blend'
+        bpy.data.libraries.write(str(saved), {self.tree})
+        with bpy.data.libraries.load(str(saved)) as (_, target):
+            target.node_groups = [self.tree.name]
+        reopened, = target.node_groups
+        self.addCleanup(bpy.data.node_groups.remove, reopened)
+        self.assertEqual(tuple(recipe.node_id for recipe in recipes(reopened)), expected)
+
+        area = bpy.context.screen.areas[0]
+        original_type = area.type
+        try:
+            area.type = 'NODE_EDITOR'
+            area.ui_type = external.MODEL_TREE_ID
+            area.spaces.active.pin = True
+            area.spaces.active.node_tree = self.tree
+            for node in self.tree.nodes:
+                node.select = node in producers
+            self.tree.nodes.active = rig
+            previous = set(self.tree.nodes)
+            with bpy.context.temp_override(area=area, region=next(r for r in area.regions if r.type == 'WINDOW')):
+                self.assertEqual(bpy.ops.node.duplicate(), {'FINISHED'})
+            copies = set(self.tree.nodes) - previous
+            self.assertEqual(len(copies), len(producers))
+            duplicate_ids = {UUID(node['sourceio_node_id']) for node in copies}
+            self.assertEqual(len(duplicate_ids), len(producers))
+            self.assertTrue(duplicate_ids.isdisjoint(map(UUID, expected)))
+            self.assertEqual(tuple(recipe.node_id for recipe in recipes(self.tree)), expected)
+        finally:
+            area.type = original_type
+
+    def test_external_output_collects_bodygroups_skins_and_geometry(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        class SourceIOTestForeignOutput(bpy.types.Node):
+            bl_idname = 'SourceIOTestForeignOutput'
+            bl_label = 'Foreign output for test'
+
+            def init(self, context):
+                for name, socket_id, multi in external.MODEL_INPUT_SOCKETS:
+                    self.inputs.new(socket_id, name, use_multi_input=multi)
+
+        bpy.utils.register_class(SourceIOTestForeignOutput)
+        output = None
+        try:
+            self.assertTrue(external.is_ready())
+            output = self.tree.nodes.new(SourceIOTestForeignOutput.bl_idname)
+            geometry = self.mesh_node('alternate')
+            group = self.tree.nodes.new('SourceIOPropBodygroupNode')
+            group.bodygroup_name = 'hat'
+            blank = self.tree.nodes.new('SourceIOPropBlankNode')
+            self.tree.links.new(geometry.outputs[0], group.inputs[0])
+            self.tree.links.new(blank.outputs[0], group.inputs[0])
+            self.tree.links.new(group.outputs[0], output.inputs['Bodygroups'])
+            for names in ('base\ntrim', 'red\nsilver'):
+                skin = self.tree.nodes.new('SourceIOPropSkinFamilyNode')
+                skin.material_names = names
+                self.tree.links.new(skin.outputs[0], output.inputs['Skin families'])
+            # The unrelated Source 1 output has no geometry and would not plan.
+            recipe = external.collect_model(output)
+            self.assertEqual(recipe.models, ())
+            self.assertEqual([family.materials for family in recipe.skinfamilies],
+                             [('red', 'silver'), ('base', 'trim')])
+            self.assertIsInstance(recipe.bodygroups[0].entries[0], external.BlankRecipe)
+            self.assertIs(recipe.bodygroups[0].entries[1], recipe.geometries[0])
+            captured, = external.capture_geometry(recipe.geometries[0]).meshes
+            self.assertEqual(captured.materials, (None,))
+            self.assertEqual(captured.faces['material'].tolist(), [0])
+
+            vmt = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
+            self.tree.links.new(vmt.outputs['Material'], skin.inputs['Materials'])
+            with self.assertRaisesRegex(ValueError, 'linked VMT materials are Source 1 only'):
+                external.collect_model(output)
+        finally:
+            if output is not None:
+                self.tree.nodes.remove(output)
+            bpy.utils.unregister_class(SourceIOTestForeignOutput)
+
+    def _foreign_output(self):
+        """An output node another add-on would register, with all shared model inputs."""
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        class SourceIOTestFlexOutput(bpy.types.Node):
+            bl_idname = 'SourceIOTestFlexOutput'
+            bl_label = 'Foreign flex output for test'
+
+            def init(self, context):
+                for name, socket_id, multi in external.MODEL_INPUT_SOCKETS:
+                    self.inputs.new(socket_id, name, use_multi_input=multi)
+
+        bpy.utils.register_class(SourceIOTestFlexOutput)
+        self.addCleanup(bpy.utils.unregister_class, SourceIOTestFlexOutput)
+        output = self.tree.nodes.new(SourceIOTestFlexOutput.bl_idname)
+        self.addCleanup(self.tree.nodes.remove, output)
+        return output
+
+    def test_external_output_binds_flex_rules_to_entries_and_bodygroups(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        output = self._foreign_output()
+        collector, face, teeth = self._flex_rules()
+        for obj in (face, teeth):
+            geometry = self.tree.nodes.new('SourceIOPropGeometryNode')
+            geometry.basename, geometry.obj = obj.name, obj
+            if obj == face:
+                self.model_entry(geometry, output=output)
+            else:
+                group = self.tree.nodes.new('SourceIOPropBodygroupNode')
+                group.bodygroup_name = 'mouth'
+                self.tree.links.new(geometry.outputs[0], group.inputs[0])
+                self.tree.links.new(group.outputs[0], output.inputs['Bodygroups'])
+        self.tree.links.new(collector.outputs['Flex Rules'], output.inputs['Flex Rules'])
+
+        model = external.collect_model(output)
+        entry, = model.models
+        flex_entry, = model.flex_entries
+        self.assertEqual({(rule.shape_name, rule.expression) for rule in entry.flex_rule_set.rules},
+                         {('smile', 'smile'), ('blink.L', 'left_blink'), ('blink.R', 'right_blink')})
+        self.assertEqual([control.name for control in entry.flex_rule_set.controls
+                          if control.name.endswith('_blink')], ['right_blink', 'left_blink'])
+        self.assertIs(flex_entry.geometry, model.bodygroups[0].entries[0])
+        self.assertEqual([rule.shape_name for rule in flex_entry.flex_rule_set.rules], ['open'])
+        setup = external.flex_setup(external.capture_geometry(flex_entry.geometry, include_shapes=True), flex_entry)
+        self.assertEqual([(kind, flex) for kind, flex, _ in setup.rules], [('expression', 'open')])
+
+        face.data.shape_keys.key_blocks['smile'].mute = True
+        entry, = external.collect_model(output).models
+        self.assertNotIn('smile', {rule.shape_name for rule in entry.flex_rule_set.rules})
+
+        self.tree.links.remove(output.inputs['Bodygroups'].links[0])
+        with self.assertRaisesRegex(ValueError, 'match no .*teeth:open'):
+            external.collect_model(output)
+
+    def test_external_output_without_rules_keeps_shape_keys_and_advanced_text(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        output = self._foreign_output()
+        entry_node = self.model_entry(self._flex_object('plain', {'smile': {4: 1.0}}), output=output)
+        model = external.collect_model(output)
+        self.assertIsNone(model.models[0].flex_rule_set)
+        capture = external.capture_geometry(model.geometries[0], include_shapes=True)
+        self.assertEqual([(control.name, control.raw) for control in
+                          external.flex_setup(capture, model.models[0]).controls], [('smile', ('smile',))])
+
+        text = bpy.data.texts.new('external flex')
+        self.addCleanup(bpy.data.texts.remove, text)
+        text.from_string(advanced_flex_text('smile', 0.6))
+        entry_node.flex_controller_text = text
+        model = external.collect_model(output)
+        parsed, errors = external.advanced_flex(model)
+        self.assertEqual(errors, {})
+        setup = external.flex_setup(capture, model.models[0], parsed[model.geometries[0].key])
+        self.assertAlmostEqual(setup.controls[0].maximum, 0.6)
+
+    def test_flex_group_on_an_external_output_follows_its_shape_keys(self):
+        output = self._foreign_output()
+        entry_geometry = self._flex_object('head', {'smile': {4: 1.0}})
+        self.model_entry(entry_geometry, output=output)
+        choice = self._flex_object('jaw', {'open': {1: 1.0}})
+        bodygroup = self.tree.nodes.new('SourceIOPropBodygroupNode')
+        bodygroup.bodygroup_name = 'mouth'
+        self.tree.links.new(choice.outputs[0], bodygroup.inputs[0])
+        self.tree.links.new(bodygroup.outputs[0], output.inputs['Bodygroups'])
+        group = self.tree.nodes.new('SourceIOFlexGroupNode')
+        reroute = self.tree.nodes.new('NodeReroute')
+        self.tree.links.new(group.outputs['Flex Rules'], reroute.inputs[0])
+        self.tree.links.new(reroute.outputs[0], output.inputs['Flex Rules'])
+        from SourceIO.blender_bindings.source1.export_graph.flex_sync import sync_flex_graph
+
+        self.assertEqual(sync_flex_graph(self.tree, create=True), [])
+        rules = {node.obj.name: node for node in group.node_tree.nodes
+                 if node.bl_idname == 'SourceIOFlexShapeRuleNode'}
+        self.assertEqual({name: rule.shape_name for name, rule in rules.items()},
+                         {entry_geometry.obj.name: 'smile', choice.obj.name: 'open'})
+        entry_geometry.obj.data.shape_keys.key_blocks['smile'].name = 'grin'
+        bpy.context.view_layer.update()
+        self.assertEqual(rules[entry_geometry.obj.name].shape_name, 'grin')
+        self.assertFalse(rules[entry_geometry.obj.name].orphaned)
+
+    def test_external_material_recipe_resolves_texture_and_channel_links(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        class SourceIOTestMaterialSocket(bpy.types.NodeSocket):
+            bl_idname = 'SourceIOTestMaterialSocket'
+            bl_label = 'Fixture PBR recipe'
+
+            def draw(self, context, layout, node, text):
+                layout.label(text=text)
+
+            def draw_color(self, context, node):
+                return (1.0, 1.0, 1.0, 1.0)
+
+        class SourceIOTestMaterialNode(bpy.types.Node):
+            bl_idname = 'SourceIOTestMaterialNode'
+            bl_label = 'Fixture PBR node'
+
+            def init(self, context):
+                self.inputs.new(external.TEXTURE_OR_CHANNEL_SOCKET_ID, 'Map')
+                self.outputs.new(SourceIOTestMaterialSocket.bl_idname, 'Material')
+
+            def recipe(self, resolve):
+                return (resolve(self.inputs['Map']),)
+
+        bpy.utils.register_class(SourceIOTestMaterialSocket)
+        bpy.utils.register_class(SourceIOTestMaterialNode)
+        try:
+            material = self.tree.nodes.new(SourceIOTestMaterialNode.bl_idname)
+            image = bpy.data.images.new('Fixture image', 1, 2, float_buffer=True)
+            self.images.append(image)
+            image.pixels[:] = (0.25, 0.5, 0.75, 1, 0.1, 0.2, 0.3, 0.4)
+            source = self.tree.nodes.new('SourceIOImageSourceNode')
+            source.image = image
+            self.tree.links.new(source.outputs[0], material.inputs['Map'])
+            resolve = external.GraphResolver()
+            recipe, = resolve(material.outputs['Material'])
+            self.assertIsInstance(recipe, external.ImageSourceRecipe)
+            np.testing.assert_allclose(external.image_pixels(recipe.image),
+                                       [[[0.25, 0.5, 0.75, 1]], [[0.1, 0.2, 0.3, 0.4]]])
+            split = self.tree.nodes.new('SourceIOTextureSplitChannelsNode')
+            self.tree.links.new(source.outputs[0], split.inputs[0])
+            self.tree.links.new(split.outputs[0], material.inputs['Map'])
+            resolve = external.GraphResolver()
+            channel, = resolve(material.outputs['Material'])
+            self.assertEqual(external.value_kind(channel), 'CHANNEL')
+            self.assertEqual(channel.shape, (2, 1))
+        finally:
+            if 'material' in locals():
+                self.tree.nodes.remove(material)
+            bpy.utils.unregister_class(SourceIOTestMaterialNode)
+            bpy.utils.unregister_class(SourceIOTestMaterialSocket)
+
     def material_node(self, material, filename):
         node = self.tree.nodes.new('SourceIOVertexLitGenericVMTNode')
         node.mat = material
@@ -2694,6 +2993,119 @@ class ExportGraphTests(unittest.TestCase):
         self.tree.links.remove(link)
         node.show_textures = False
         self.assertTrue(node.inputs['Base texture'].hide)
+
+    def test_texture_clamp_marks_the_recipe_and_must_come_last(self):
+        from SourceIO.blender_bindings.source1.export_graph.live_textures import _texture
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        def new(node_type, source=None):
+            node = self.tree.nodes.new(node_type)
+            if source is not None:
+                self.tree.links.new(source, node.inputs[0])
+            return node
+
+        def resolved(socket):
+            return GraphResolver()(socket)
+
+        image = bpy.data.images.new('clamp_source', width=4, height=4)
+        image.pixels[:] = [0.75, 0.4, 0.7, 1.0] * 16
+        self.images.append(image)
+        source = new('SourceIOImageSourceNode')
+        source.image = image
+        clamp = new('SourceIOTextureClampNode')
+        with self.assertRaisesRegex(GraphBuildError, 'connect a texture'):
+            resolved(clamp.outputs[0])
+        self.tree.links.new(source.outputs[0], clamp.inputs[0])
+        clamp.clamp_v = False
+        value = resolved(clamp.outputs[0])
+        self.assertIsInstance(value, external.ClampedTexture)
+        self.assertIsInstance(value.value, external.ImageSourceRecipe)
+        self.assertEqual((value.clamp_u, value.clamp_v), (True, False))
+        self.assertEqual(socket_kind(clamp.outputs[0]), 'TEXTURE')
+
+        # A second clamp merges, through a reroute; a muted or empty one changes nothing.
+        second = new('SourceIOTextureClampNode', new('NodeReroute', clamp.outputs[0]).outputs[0])
+        second.clamp_u = False
+        merged = resolved(second.outputs[0])
+        self.assertIsInstance(merged.value, external.ImageSourceRecipe)
+        self.assertEqual((merged.clamp_u, merged.clamp_v), (True, True))
+        second.mute = True
+        passed = resolved(second.outputs[0])
+        self.assertEqual((passed.clamp_u, passed.clamp_v), (True, False))
+        clamp.clamp_u = False
+        self.assertIsInstance(resolved(clamp.outputs[0]), external.ImageSourceRecipe)
+        clamp.clamp_u = True
+
+        # A channel keeps its kind, so a texture-only input still refuses it.
+        split = new('SourceIOTextureSplitChannelsNode', source.outputs[0])
+        channel = new('SourceIOTextureClampNode', split.outputs['R'])
+        self.assertEqual(socket_kind(channel.outputs[0]), 'CHANNEL')
+        self.assertEqual(external.value_kind(resolved(channel.outputs[0])), 'CHANNEL')
+        invert = new('SourceIOTextureInvertChannelsNode', channel.outputs[0])
+        with self.assertRaisesRegex(GraphBuildError, 'needs a texture'):
+            resolved(invert.outputs[0])
+
+        # Texture nodes after the clamp stop, naming both nodes.
+        clamp.name, split.name = 'My clamp', 'My split'
+        self.tree.links.new(new('NodeReroute', clamp.outputs[0]).outputs[0], split.inputs[0])
+        with self.assertRaisesRegex(GraphBuildError, 'My split.*My clamp.*put the clamp node last'):
+            resolved(split.outputs['R'])
+
+        # VTF Output adds the clamps to its own, for encoded, copied and in-memory textures.
+        def edges(vtf_node):
+            vtf = VTFFile()
+            data = resolved(vtf_node.outputs[0]).artifact.data
+            vtf.load_bytes(data)
+            return data, (vtf.get_flag(TextureFlags.CLAMPS), vtf.get_flag(TextureFlags.CLAMPT))
+
+        plain = new('SourceIOVTFOutputNode', source.outputs[0])
+        output = new('SourceIOVTFOutputNode', clamp.outputs[0])
+        data, flags = edges(plain)
+        self.assertEqual(flags, (False, False))
+        self.assertEqual(edges(output)[1], (True, False))
+        path = self.root / 'unclamped.vtf'
+        path.write_bytes(data)
+        disk = new('SourceIOExternalTextureNode')
+        disk.source_path = str(path)
+        self.tree.links.new(disk.outputs[0], clamp.inputs[0])
+        self.assertEqual(edges(output)[1], (True, False))
+        output.clamp_t = True
+        self.assertEqual(edges(output)[1], (True, True))
+
+        class Studiomdl:
+            class Texture:
+                @staticmethod
+                def from_pixels(pixels, **settings):
+                    return pixels, settings
+
+        live, settings = _texture(output, 'live', Studiomdl, False)
+        self.assertEqual((settings['clamp_s'], settings['clamp_t']), (True, True))
+        self.assertEqual(live.shape, (4, 4, 4))
+
+    def test_texture_preview_ignores_the_clamp(self):
+        image = bpy.data.images.new('clamp_preview', width=2, height=1)
+        image.pixels[:] = [0.2, 0.4, 0.8, 1.0, 0.6, 0.2, 0.0, 1.0]
+        self.images.append(image)
+        source = self.tree.nodes.new('SourceIOImageSourceNode')
+        source.image = image
+        clamp = self.tree.nodes.new('SourceIOTextureClampNode')
+        preview = self.tree.nodes.new('SourceIOTexturePreviewNode')
+        self.tree.links.new(source.outputs[0], clamp.inputs[0])
+        self.tree.links.new(clamp.outputs[0], preview.inputs['texture'])
+        area = bpy.context.screen.areas[0]
+        original_type = area.type
+        try:
+            area.type = 'NODE_EDITOR'
+            area.ui_type = self.tree.bl_idname
+            area.spaces.active.pin = True
+            area.spaces.active.node_tree = self.tree
+            self.tree.nodes.active = preview
+            with bpy.context.temp_override(area=area, region=next(r for r in area.regions if r.type == 'WINDOW')):
+                self.assertEqual(bpy.ops.sourceio.evaluate_texture_preview(), {'FINISHED'})
+        finally:
+            area.type = original_type
+        self.images.append(preview.preview_image)
+        np.testing.assert_allclose(preview.preview_image.pixels[:], image.pixels[:], atol=1 / 255)
 
     def test_existing_vtf_can_be_copied_or_processed(self):
         image = bpy.data.images.new('external_src', width=4, height=4)

@@ -5,10 +5,10 @@ import bpy
 from bpy.types import Node
 
 from SourceIO.blender_bindings.source1.export_graph.resolver import many_inputs
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import rest_world_matrix
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import rest_world_matrix
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import (
     BONE_FIELDS, DEFAULT_HIDDEN_GROUPS, ConstraintRecipe, FingerRecipe, FKChainRecipe, IKChainRecipe, IKRigRecipe)
-from .base_node import SourceIOModelTreeNode, draw_bone_prop
+from .base_node import PersistentRecipeNode, SourceIOModelTreeNode, draw_bone_prop
 from .prop_nodes import PropSocket
 
 
@@ -66,7 +66,7 @@ def _bone_property(label, description=""):
     return bpy.props.StringProperty(name=label, description=description)
 
 
-class SourceIOSfmIkRigNode(SourceIOModelTreeNode, Node):
+class SourceIOSfmIkRigNode(PersistentRecipeNode, SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmIkRigNode"
     bl_label = "SFM IK rig"
     bl_description = "Collect IK chains, FK chains and constraints into an SFM rig script written next to the model"
@@ -112,6 +112,7 @@ class SourceIOSfmIkRigNode(SourceIOModelTreeNode, Node):
         "Head", "Bones between it and the chest get neck controls")
 
     def init(self, context):
+        self.ensure_node_id()
         self.width = 260
         for socket_type, name in RIG_INPUTS:
             self.inputs.new(socket_type, name, use_multi_input=True)
@@ -152,6 +153,7 @@ class SourceIOSfmIkRigNode(SourceIOModelTreeNode, Node):
                 hidden_groups=_csv(self.hidden_groups),
                 hide_driven_bones=self.hide_driven_bones,
                 hidden_bones=_csv(self.hidden_bones),
+                node_id=self.ensure_node_id(),
                 **{name: getattr(self, name).strip() for name in BONE_FIELDS})
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
@@ -166,7 +168,7 @@ def _rig_armature(node):
     return None
 
 
-class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
+class SourceIOSfmIkChainNode(PersistentRecipeNode, SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmIkChainNode"
     bl_label = "SFM IK chain"
     bl_description = "A limb with an IK handle and pole control in the SFM rig"
@@ -207,6 +209,7 @@ class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
     pole_target: _pole_property("Pole target")
 
     def init(self, context):
+        self.ensure_node_id()
         self.width = 240
         self.outputs.new("SourceIOSfmIkChainSocket", "IK chain")
 
@@ -235,12 +238,12 @@ class SourceIOSfmIkChainNode(SourceIOModelTreeNode, Node):
                 group=self.group.strip(),
                 heel_attachment=(self.heel_attachment.strip()
                                  if self.kind == "LEG" else ""),
-                pole=_pole(self.pole_target))
+                pole=_pole(self.pole_target), node_id=self.ensure_node_id())
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
 
 
-class SourceIOSfmFkChainNode(SourceIOModelTreeNode, Node):
+class SourceIOSfmFkChainNode(PersistentRecipeNode, SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmFkChainNode"
     bl_label = "SFM FK chain"
     bl_description = "A chain of bones that each get an FK control in the SFM rig"
@@ -259,6 +262,7 @@ class SourceIOSfmFkChainNode(SourceIOModelTreeNode, Node):
         description="SFM control group; blank uses RigExtra")
 
     def init(self, context):
+        self.ensure_node_id()
         self.width = 220
         self.outputs.new("SourceIOSfmFkChainSocket", "FK chain")
 
@@ -273,7 +277,7 @@ class SourceIOSfmFkChainNode(SourceIOModelTreeNode, Node):
         try:
             return FKChainRecipe(
                 self.chain_name.strip(), self.start_bone.strip(),
-                self.end_bone.strip(), self.group.strip())
+                self.end_bone.strip(), self.group.strip(), node_id=self.ensure_node_id())
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
 
@@ -283,7 +287,7 @@ _CURL_AXES = {"X": (1.0, 0.0, 0.0), "-X": (-1.0, 0.0, 0.0),
               "Z": (0.0, 0.0, 1.0), "-Z": (0.0, 0.0, -1.0)}
 
 
-class SourceIOSfmFingerNode(SourceIOModelTreeNode, Node):
+class SourceIOSfmFingerNode(PersistentRecipeNode, SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmFingerNode"
     bl_label = "SFM finger"
     bl_description = "A finger with per-bone controls and a curl slider in the SFM rig"
@@ -315,6 +319,7 @@ class SourceIOSfmFingerNode(SourceIOModelTreeNode, Node):
                     "the finger back")
 
     def init(self, context):
+        self.ensure_node_id()
         self.width = 220
         self.outputs.new("SourceIOSfmConstraintSocket", "Constraint")
 
@@ -334,12 +339,12 @@ class SourceIOSfmFingerNode(SourceIOModelTreeNode, Node):
                 self.finger_name.strip(), self.start_bone.strip(),
                 self.end_bone.strip(), self.group.strip(),
                 _CURL_AXES[self.curl_axis], float(self.curl_angle),
-                float(self.curl_default))
+                float(self.curl_default), node_id=self.ensure_node_id())
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
 
 
-class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
+class SourceIOSfmConstraintNode(PersistentRecipeNode, SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOSfmConstraintNode"
     bl_label = "SFM constraint"
     bl_description = "A point, orient, parent or aim constraint, or a rotation slider, on a bone in the SFM rig"
@@ -384,6 +389,7 @@ class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
         description="Group of the slider; blank uses RigExtra")
 
     def init(self, context):
+        self.ensure_node_id()
         self.width = 240
         self.outputs.new("SourceIOSfmConstraintSocket", "Constraint")
 
@@ -415,13 +421,14 @@ class SourceIOSfmConstraintNode(SourceIOModelTreeNode, Node):
         return ConstraintRecipe(
             "ROTATION", self.slave.strip(), name=self.slider_name.strip(),
             axis=tuple(float(self.axis == axis) for axis in "XYZ"), degrees=self.degrees,
-            default=self.slider_default, group=self.group.strip())
+            default=self.slider_default, group=self.group.strip(), node_id=self.ensure_node_id())
 
     def recipe(self, resolve=None):
         try:
             if self.kind == "ROTATION":
                 return self._rotation_recipe()
-            return ConstraintRecipe(self.kind, self.slave.strip(), self._targets(), self.maintain_offset)
+            return ConstraintRecipe(self.kind, self.slave.strip(), self._targets(), self.maintain_offset,
+                                    node_id=self.ensure_node_id())
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
 

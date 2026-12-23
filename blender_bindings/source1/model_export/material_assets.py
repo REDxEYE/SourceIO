@@ -6,7 +6,7 @@ writing and deduplicating them; none of these functions write to disk.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import bpy
@@ -27,11 +27,13 @@ class BinaryArtifact:
 @dataclass(frozen=True)
 class ImageSourceRecipe:
     image: bpy.types.Image
+    node_id: str = field(default='', compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class ExternalTextureSourceRecipe:
     path: str
+    node_id: str = field(default='', compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -134,7 +136,8 @@ def _append_pairs(block: KV1Block, pairs: tuple[KVPair, ...]) -> None:
         block.append(pair.key, value, pair.condition)
 
 
-def _image_pixels(image: bpy.types.Image) -> np.ndarray:
+def image_pixels(image: bpy.types.Image) -> np.ndarray:
+    """Copy Blender-native image rows and RGBA values without color conversion."""
     width, height = map(int, image.size)
     if width < 1 or height < 1:
         raise ValueError(f'Image {image.name!r} has no pixels')
@@ -142,7 +145,11 @@ def _image_pixels(image: bpy.types.Image) -> np.ndarray:
     # channels.
     data = np.empty(width * height * 4, dtype=np.float32)
     image.pixels.foreach_get(data)
-    data = data.reshape((height, width, 4))
+    return data.reshape((height, width, 4))
+
+
+def _image_pixels(image: bpy.types.Image) -> np.ndarray:
+    data = image_pixels(image)
     # Float buffers (16-bit PNG/TIFF, EXR) of an sRGB image hold linear values;
     # 8-bit images expose their stored values, so re-encode to match them.
     if image.is_float and image.colorspace_settings.name == 'sRGB':
@@ -193,6 +200,16 @@ class ProceduralTexture:
         """Pixels at ``size``, else the texture's own size, else DEFAULT_PROCEDURAL_SIZE."""
         width, height = size or self.size or DEFAULT_PROCEDURAL_SIZE
         return self.render(width, height)
+
+
+@dataclass(frozen=True, eq=False)
+class ClampedTexture:
+    """A texture or channel sampled up to its edge texels, per axis, instead of repeating. Never nested.
+    ``node_name`` is the node that asked for it, for errors."""
+    value: ImageSourceRecipe | ExternalTextureSourceRecipe | ProceduralTexture | np.ndarray
+    clamp_u: bool
+    clamp_v: bool
+    node_name: str = field(default='', repr=False)
 
 
 def bake_procedural(values: dict) -> dict:

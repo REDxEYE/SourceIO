@@ -11,8 +11,9 @@ from SourceIO.blender_bindings.source1.export_graph.vmt_recipe import (
     UV_SLOTS, VERTEX_LIT_PARAMS, Param, autofill_vmt_path, fresnel_enabled, linked_recipe, material_recipe,
     phong_enabled, phong_exponent_linked, rim_mask_available, rimlight_enabled, uv_params, vector)
 from SourceIO.blender_bindings.source1.model_export.material_assets import (
-    BinaryArtifact, ExternalTextureSourceRecipe, ImageSourceRecipe, VTFRecipe, material_asset_path, render_vtf)
-from .base_node import SourceIOModelTreeNode
+    BinaryArtifact, ClampedTexture, ExternalTextureSourceRecipe, ImageSourceRecipe, VTFRecipe, material_asset_path,
+    render_vtf)
+from .base_node import PersistentRecipeNode, SourceIOModelTreeNode
 
 
 _FORMAT_ITEMS = [(name, name, '') for name in (
@@ -25,7 +26,7 @@ _FILTER_ITEMS = [(name, name, '') for name in (
     'HAMMING', 'BLACKMAN', 'KAISER')]
 
 
-class SourceIOImageSourceNode(Node, SourceIOModelTreeNode):
+class SourceIOImageSourceNode(PersistentRecipeNode, Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIOImageSourceNode'
     bl_label = 'Image Source'
     bl_description = 'Use a Blender image as the pixel source for a VTF texture'
@@ -34,6 +35,7 @@ class SourceIOImageSourceNode(Node, SourceIOModelTreeNode):
                                      description='Blender image whose pixels become the texture')
 
     def init(self, context):
+        self.ensure_node_id()
         self.outputs.new('SourceIOTextureSocket', 'Texture')
 
     def draw_buttons(self, context, layout):
@@ -42,10 +44,10 @@ class SourceIOImageSourceNode(Node, SourceIOModelTreeNode):
     def recipe(self, resolve=None) -> ImageSourceRecipe:
         if self.image is None:
             raise ValueError('Image Source requires a Blender Image')
-        return ImageSourceRecipe(self.image)
+        return ImageSourceRecipe(self.image, node_id=self.ensure_node_id())
 
 
-class SourceIOExternalTextureNode(Node, SourceIOModelTreeNode):
+class SourceIOExternalTextureNode(PersistentRecipeNode, Node, SourceIOModelTreeNode):
     bl_idname = 'SourceIOExternalTextureNode'
     bl_label = 'External Texture Source'
     bl_description = 'Use an image or VTF file on disk as the pixel source for a VTF texture'
@@ -55,6 +57,7 @@ class SourceIOExternalTextureNode(Node, SourceIOModelTreeNode):
                                           description='Path to the image or VTF file to read the texture from')
 
     def init(self, context):
+        self.ensure_node_id()
         self.outputs.new('SourceIOTextureSocket', 'Texture')
 
     def draw_buttons(self, context, layout):
@@ -64,7 +67,7 @@ class SourceIOExternalTextureNode(Node, SourceIOModelTreeNode):
         if not self.source_path.strip():
             raise ValueError('External Texture Source requires an image or '
                              'VTF file path')
-        return ExternalTextureSourceRecipe(self.source_path)
+        return ExternalTextureSourceRecipe(self.source_path, node_id=self.ensure_node_id())
 
 
 class SourceIOExternalVTFNode(Node, SourceIOModelTreeNode):
@@ -144,12 +147,16 @@ class SourceIOVTFOutputNode(Node, SourceIOModelTreeNode):
         if source is None:
             raise ValueError('VTF Output requires a linked Image, external '
                              'file, or pixel array')
+        clamp_s, clamp_t = self.clamp_s, self.clamp_t
+        if isinstance(source, ClampedTexture):
+            clamp_s, clamp_t = clamp_s or source.clamp_u, clamp_t or source.clamp_v
+            source = source.value
         warnings = []
         result = render_vtf(source, self.vtf_name, self.img_format,
                             self.mip_filter, self.generate_mipmaps,
                             self.is_normal, self.linear_space,
                             on_resize=warnings.append,
-                            clamp_s=self.clamp_s, clamp_t=self.clamp_t)
+                            clamp_s=clamp_s, clamp_t=clamp_t)
         self.resize_warning = warnings[0] if warnings else ''
         return result
 

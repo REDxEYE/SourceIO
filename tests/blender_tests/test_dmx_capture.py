@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -9,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 import bpy
 import numpy as np
 
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import (capture_geometry, capture_vertex_animations,
-                                                                   rest_world_matrix)
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import (
+    capture_geometry, capture_vertex_animations, rest_world_matrix)
 from SourceIO.blender_bindings.source1.model_export.dmx_types import VertexAnimationRange, face_array
 
 
@@ -63,6 +64,121 @@ class DMXCaptureTests(unittest.TestCase):
 
     def counts(self):
         return (len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.collections), len(bpy.data.shape_keys))
+
+    def test_capture_tangents_follow_blender_uv_and_keep_local_basis(self):
+        obj = self.mesh('Tangent basis')
+        self.assertIsNone(capture_geometry(obj, include_tangents=True).meshes[0].tangents)
+        layer = obj.data.uv_layers.new(name='UVMap')
+        for loop, uv in zip(layer.data, ((0, 0), (1, 0), (0, -1))):
+            loop.uv = uv
+        obj.scale.x = -1
+        self.assertIsNone(capture_geometry(obj).meshes[0].tangents)
+        captured = capture_geometry(obj, include_tangents=True).meshes[0]
+        np.testing.assert_allclose(captured.tangents, [[(1, 0, 0, -1)] * 3], atol=1e-6)
+        self.assertFalse(captured.tangents.flags.writeable)
+        self.assertLess(captured.matrix_world[0][0], 0)
+
+    def test_capture_ngon_tangents_use_exported_triangles(self):
+        xy = ((0, 0), (1, 0), (2, 1), (1, 2), (0, 1))
+        obj = self.mesh('Tangent pentagon', tuple((*point, 0) for point in xy), ((0, 1, 2, 3, 4),))
+        layer = obj.data.uv_layers.new()
+        for loop, (u, v) in zip(layer.data, xy):
+            loop.uv = (u, -v)
+        before = self.counts()
+        mesh = capture_geometry(obj, include_tangents=True).meshes[0]
+        np.testing.assert_allclose(mesh.tangents, [[(1, 0, 0, -1)] * 3] * 3, atol=1e-6)
+        self.assertFalse(mesh.tangents.flags.writeable)
+        self.assertEqual(self.counts(), before)
+
+    def test_external_capture_takes_shapes_and_tangents_together(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        quad = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))
+        ngon = ((0, 0, 0), (1, 0, 0), (2, 1, 0), (1, 2, 0), (0, 1, 0))
+        for name, points in (('Shaped quad', quad), ('Shaped pentagon', ngon)):
+            with self.subTest(name):
+                obj = self.mesh(name, points, (tuple(range(len(points))),))
+                layer = obj.data.uv_layers.new()
+                for loop, point in zip(layer.data, points):
+                    loop.uv = point[:2]
+                obj.vertex_groups.new(name='balance').add([0], 0.25, 'REPLACE')
+                obj.shape_key_add(name='Basis')
+                raised = obj.shape_key_add(name='raised')
+                raised.data[0].co.z = 1.0
+                raised.value = 0.5
+                obj.shape_key_add(name='muted').mute = True
+                geometry = external.GeometryRecipe(obj, 'shaped', stereo_balance_groups=((obj.name, 'balance'),))
+                before = self.counts()
+                bind, = external.capture_geometry(geometry).meshes
+                mesh, = external.capture_geometry(geometry, include_shapes=True).meshes
+                self.assertEqual(self.counts(), before)
+                self.assertEqual(bind.shapes, ())
+                self.assertEqual([shape.name for shape in mesh.shapes], ['raised'])
+                np.testing.assert_array_equal(mesh.positions, bind.positions)
+                np.testing.assert_allclose(mesh.tangents, bind.tangents, atol=1e-6)
+                np.testing.assert_allclose(mesh.tangents[..., :3], np.broadcast_to((1, 0, 0), (len(points) - 2, 3, 3)),
+                                           atol=1e-6)
+                delta = np.asarray(mesh.shapes[0].positions) - mesh.positions
+                np.testing.assert_allclose(delta, [(0, 0, 1)] + [(0, 0, 0)] * (len(points) - 1), atol=1e-6)
+                self.assertEqual(mesh.shapes[0].normals.shape, mesh.faces['normals'].shape)
+                np.testing.assert_allclose(external.stereo_balance(mesh), [0.25] + [0.0] * (len(points) - 1))
+                self.assertAlmostEqual(raised.value, 0.5)
+
+    def test_external_capture_keeps_distinct_same_name_material_bindings(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        obj = self.mesh('Linked material face')
+        local = bpy.data.materials.new('Shared material name')
+        self.materials.append(local)
+        with TemporaryDirectory() as folder:
+            library_path = str(Path(folder) / 'material.blend')
+            bpy.data.libraries.write(library_path, {local})
+            with bpy.data.libraries.load(library_path, link=True) as (_, target):
+                target.materials = [local.name]
+            linked, = target.materials
+            self.addCleanup(bpy.data.libraries.remove, linked.library)
+            self.materials.append(linked)
+            for material in (local, linked, local):
+                obj.data.materials.append(material)
+            obj.material_slots[2].material = None
+            obj.data.polygons[0].material_index = 1
+            mesh, = external.capture_geometry(external.GeometryRecipe(obj, 'linked')).meshes
+            self.assertEqual(mesh.materials, (local.name, local.name, None, None))
+            self.assertNotEqual(external.material_key(local), external.material_key(linked))
+            self.assertEqual(mesh.material_keys,
+                             (external.material_key(local), external.material_key(linked), None, None))
+            self.assertEqual(mesh.faces['material'].tolist(), [1])
+
+    def test_external_capture_is_independent_of_the_animated_pose(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        rig = self.armature('Animated rig', ('Root', 'Child'))
+        obj = self.mesh('Animated face')
+        obj.parent, obj.parent_type, obj.parent_bone = rig, 'BONE', 'Child'
+        obj.vertex_groups.new(name='Child').add([0, 1, 2], 1.0, 'REPLACE')
+        obj.modifiers.new('Skin', 'ARMATURE').object = rig
+        obj.shape_key_add(name='Basis')
+        shape = obj.shape_key_add(name='Authored morph')
+        shape.data[0].co.z = 0.5
+        shape.value = 0.75
+        geometry = external.GeometryRecipe(obj, 'animated', auto_merge=True)
+        self.assertTrue(geometry.auto_merge)
+        self.assertEqual([key.name for key in external.export_shape_keys(obj.data.shape_keys)], ['Authored morph'])
+        before = external.capture_geometry(geometry)
+        pose = rig.pose.bones['Child']
+        pose.location.x = 0
+        pose.keyframe_insert('location', frame=1)
+        pose.location.x = 2
+        pose.keyframe_insert('location', frame=8)
+        self.scene.frame_set(8, subframe=0.25)
+        posed = external.capture_geometry(geometry)
+        self.assertEqual((self.scene.frame_current, self.scene.frame_subframe), (8, 0.25))
+        self.assertAlmostEqual(pose.location.x, 2)
+        self.assertAlmostEqual(shape.value, 0.75)
+        self.assertEqual(posed.rig, before.rig)
+        np.testing.assert_allclose(posed.meshes[0].matrix_world, before.meshes[0].matrix_world, atol=1e-6)
+        np.testing.assert_array_equal(posed.meshes[0].positions, before.meshes[0].positions)
+        self.assertEqual(posed.meshes[0].shapes, ())
 
     def test_nested_mesh_curve_material_uv_and_original_state(self):
         nested = bpy.data.collections.new('Nested capture')

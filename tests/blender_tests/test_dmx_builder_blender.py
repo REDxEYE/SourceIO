@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 import bpy
 import numpy as np
 
-from SourceIO.blender_bindings.source1.model_export.dmx_capture import (capture_geometry, capture_vertex_animations)
+from SourceIO.blender_bindings.source1.model_export.geometry_capture import capture_geometry, capture_vertex_animations
 from SourceIO.blender_bindings.source1.model_export.dmx_builder import (_split_transform, build_document, write_dmx,
                                                                         write_vca_sequences)
 from SourceIO.blender_bindings.source1.model_export.dmx_types import VertexAnimationRange

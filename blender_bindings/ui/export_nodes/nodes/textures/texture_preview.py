@@ -1,7 +1,7 @@
 import bpy
 import numpy as np
 
-from SourceIO.blender_bindings.source1.model_export.material_assets import bake_procedural
+from SourceIO.blender_bindings.source1.model_export.material_assets import ClampedTexture, bake_procedural
 from SourceIO.blender_bindings.source1.export_graph.resolver import GraphResolver
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import (
     SourceIOTextureTreeNode)
@@ -35,7 +35,10 @@ class SourceIO_OP_EvaluatePreview(bpy.types.Operator):
                 for socket in node.inputs:
                     if not socket.is_linked:
                         continue
-                    inputs[socket.name] = resolver.pixels_for(resolver(socket))
+                    value = resolver(socket)
+                    if isinstance(value, ClampedTexture):
+                        value = value.value
+                    inputs[socket.name] = resolver.pixels_for(value)
                 node.process(bake_procedural(inputs))
         except (ValueError, OSError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))

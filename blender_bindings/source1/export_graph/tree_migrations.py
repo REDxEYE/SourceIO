@@ -27,7 +27,7 @@ class _Wrapper:
     input_name: str
     output_name: str
     target_name: str
-    name_property: str | None
+    name_property: str | None = None
 
 
 _WRAPPERS = {
@@ -78,7 +78,7 @@ def _mismatched(link) -> bool:
 
 
 def _classify_links(tree):
-    """Split the links into (invalid ones, links to wrap as (link, wrapper type, rank), texture links to route
+    """Split the links into (invalid ones, links to wrap as (link, wrapper type, spec, rank), texture links to route
     through a VTF Output as (link, parameter))."""
     seen = set()
     invalid, wrappers, vtf_links = [], [], []
@@ -89,9 +89,15 @@ def _classify_links(tree):
             continue
         seen.add(endpoints)
         wrapper_type = _wrapper_type(link)
-        if wrapper_type is not None:
+        spec = _WRAPPERS.get(wrapper_type)
+        if spec is None and (routes := getattr(link.to_node, 'sourceio_link_wrappers', None)):
+            target_name = link.to_socket.name
+            if route := routes.get((link.from_socket.bl_idname, target_name)):
+                wrapper_type, input_name, output_name = route
+                spec = _Wrapper(input_name, output_name, target_name)
+        if spec is not None:
             rank = sum(other.multi_input_sort_id > link.multi_input_sort_id for other in link.to_socket.links)
-            wrappers.append((link, wrapper_type, rank))
+            wrappers.append((link, wrapper_type, spec, rank))
         elif (link.from_socket.bl_idname == 'SourceIOTextureSocket'
               and link.to_socket.bl_idname == 'SourceIOTextureVtfSocket'):
             parameter = _vtf_parameter(link)
@@ -126,9 +132,8 @@ def _restore_rank(target, new_link, rank) -> None:
         index = next_index
 
 
-def _wrap_link(tree, link, node_type, rank) -> None:
+def _wrap_link(tree, link, node_type, spec, rank) -> None:
     """Replace a bare link into a model output by a wrapper node (model entry, bodygroup, skin family)."""
-    spec = _WRAPPERS[node_type]
     source, output = link.from_node, link.to_node
     source_socket = link.from_socket
     tree.links.remove(link)
@@ -172,8 +177,8 @@ def fix_links(tree) -> None:
     invalid, wrappers, vtf_links = _classify_links(tree)
     for link in invalid:
         tree.links.remove(link)
-    for link, node_type, rank in wrappers:
-        _wrap_link(tree, link, node_type, rank)
+    for link, node_type, spec, rank in wrappers:
+        _wrap_link(tree, link, node_type, spec, rank)
     for node in tree.nodes:
         if isinstance(node, VMT_NODE_TYPES):
             node.autofill_vmt_path()
