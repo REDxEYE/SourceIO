@@ -123,6 +123,28 @@ class DMXBuilderTests(unittest.TestCase):
         self.assertEqual(list(vertex['jointIndices']), [2, 3, 1, 4, 1, 0, 0, 0, 1, 2, 0, 0])
         np.testing.assert_allclose(vertex['jointWeights'], [.4, .3, .2, .1, 1, 0, 0, 0, .5, .5, 0, 0])
 
+    def test_bone_rest_rounding_is_snapped_and_real_scale_is_rejected(self):
+        # Blender's float32 rest matrix of a bone turned back towards its parent can be ~8e-5 off orthonormal.
+        turn = np.array(((0., -1., 0.), (1., 0., 0.), (0., 0., 1.)))
+
+        def rig(stretch):
+            rest = np.eye(4)
+            rest[:3, :3] = turn @ np.diag((1 + stretch, 1., 1.))
+            rest[:3, 3] = (0., 0., 1.)
+            return Rig('Rig', IDENTITY, (Bone('Root', None, IDENTITY), Bone('Back', 'Root', tuple(map(tuple, rest)))))
+
+        attached = panel(parent='Rig', parent_type='BONE', parent_bone='Root', weights=((('Root', 1.),),) * 3)
+        model = build_document(Capture('Scene', (attached,), rig(4e-5)), encoding_version=5,
+                               model_version=18).root['model']
+        back = model['children'][1]['children'][0]
+        base = next(item for item in model['baseStates'][0]['transforms'] if item.name == 'Back')
+        for transform in (back['transform'], base):
+            self.assertAlmostEqual(float(np.linalg.norm(transform['orientation'])), 1., places=6)  # float32
+            np.testing.assert_allclose(rotation(transform['orientation']), turn, atol=1e-6)
+            np.testing.assert_allclose(transform['position'], (0, 0, 1))
+        with self.assertRaisesRegex(ValueError, 'Back has a non-rigid joint transform'):
+            build_document(Capture('Scene', (attached,), rig(.01)), encoding_version=5, model_version=18)
+
     def test_sparse_position_and_corner_normal_shape_deltas(self):
         base = panel(shapes=(Shape('smile', ((0.2, 0., 0.), (1., 0., 0.), (0., 1., 0.)),
                                    (((0., 1., 0.), (0., 0., 1.), (0., 0., 1.)),)),

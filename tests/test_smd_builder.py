@@ -90,6 +90,19 @@ class SMDBuilderTests(unittest.TestCase):
         np.testing.assert_allclose(child_pose.position, (2., 0., 0.), atol=1e-10)
         np.testing.assert_allclose(child_pose.rotation, (0., 0., 0.), atol=1e-10)
 
+    def test_bone_rest_rounding_is_snapped_and_real_scale_is_rejected(self):
+        # Blender's float32 rest matrix of a bone turned back towards its parent can be ~8e-5 off orthonormal.
+        def rig(stretch):
+            rest = ((0., -1., 0., 0.), (1. + stretch, 0., 0., 2.), (0., 0., 1., 0.), (0., 0., 0., 1.))
+            return Rig('Rig', IDENTITY, (Bone('Root', None, IDENTITY), Bone('Back', 'Root', rest)))
+
+        attached = panel(parent='Rig', parent_type='BONE', parent_bone='Root')
+        _, back = build_document(Capture('Model', (attached,), rig(4e-5))).skeleton[0]
+        np.testing.assert_allclose(back.rotation, (0., 0., np.pi / 2), atol=1e-12)
+        np.testing.assert_allclose(back.position, (0., 2., 0.))
+        with self.assertRaisesRegex(ValueError, 'Back has a non-rigid joint transform'):
+            build_document(Capture('Model', (attached,), rig(.01)))
+
     def test_inverse_transpose_uv_seams_and_reflected_winding(self):
         world = ((-2., 0., 0., 5.), (0., 1., 0., 0.), (0., 0., 3., 0.), (0., 0., 0., 1.))
         normal = tuple(np.array((1., 0., 1.)) / np.sqrt(2))

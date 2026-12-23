@@ -20,6 +20,10 @@ from .prop_qc import ModelEntryRecipe
 
 _VERSIONS = {1, 15, 18}
 _IDENTITY = np.eye(4, dtype=np.float64)
+# Blender's float32 rest matrices drift up to ~8e-5 from orthonormal (bones
+# turned 6-11 degrees short of facing back along their parent); real scale
+# or shear is far beyond this.
+_RIGID_TOLERANCE = 1e-3
 
 
 def _matrix(value, label: str):
@@ -32,13 +36,17 @@ def _matrix(value, label: str):
 
 
 def _rigid(matrix, label: str):
+    """``matrix`` with its rotation snapped to the nearest orthonormal one."""
     axes = matrix[:3, :3]
-    if not np.allclose(axes.T @ axes, np.eye(3), atol=5e-5):
+    if not np.allclose(axes.T @ axes, np.eye(3), atol=_RIGID_TOLERANCE):
         raise ValueError(f'{label} has a non-rigid joint transform')
     if np.linalg.det(axes) < 0:
         raise ValueError(
             f'{label} has a negative determinant joint transform')
-    return matrix
+    u, _, vt = np.linalg.svd(axes)
+    result = matrix.copy()
+    result[:3, :3] = u @ vt
+    return result
 
 
 def _split_transform(matrix, label: str):
@@ -309,10 +317,9 @@ class _Builder:
         def add_joint(name, parent, matrix):
             path = f'joint/{name}'
             joint = self.element(name, 'DmeJoint', path)
-            relative = (np.linalg.inv(rigid_by_name[parent]) @ matrix
-                        if parent else matrix)
-            transform = self.transform(name, _rigid(relative, name),
-                                       f'{path}/transform')
+            relative = _rigid(np.linalg.inv(rigid_by_name[parent]) @ matrix
+                              if parent else matrix, name)
+            transform = self.transform(name, relative, f'{path}/transform')
             joint['transform'] = transform
             joint['children'] = dm.ElementArray()
             if parent:
