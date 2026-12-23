@@ -78,7 +78,7 @@ class SourceIOTextureChannelSocket(_ValueSocket, NodeSocket):
     default_value: bpy.props.FloatProperty(
         name='Default Value',
         description='Default channel value when no texture is connected',
-        default=0.0,
+        default=0.0, soft_min=0.0, soft_max=1.0, subtype='FACTOR', precision=3,
     )
     circle_color = (0.5, 0.5, 0.5, 1.0)
 
