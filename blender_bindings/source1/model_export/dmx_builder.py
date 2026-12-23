@@ -455,7 +455,33 @@ def build_document(capture: Capture, *, encoding_version: int,
         from .dmx_flex import attach_flex
         attach_flex(document, capture, builder.mesh_elements, entry=entry,
                     advanced_text=advanced_text)
+        _drop_static_shapes(document, capture, builder.mesh_elements)
     return document
+
+
+def _drop_static_shapes(document: dm.DataModel, capture: Capture, mesh_elements) -> None:
+    """Remove shape deltas that move no vertex and change no normal.
+
+    StudioMDL drops them from the model anyway, but only after counting each
+    against its 512 flex keys. Controls and rules naming them stay. Vertex
+    animation frames are kept: their sequences name every frame.
+    """
+    dropped = set()
+    for mesh in capture.meshes:
+        element = mesh_elements[mesh.name]
+        shapes = {shape.name for shape in mesh.shapes}
+        deltas = element.get('deltaStates')
+        if not shapes or not deltas:
+            continue
+        kept = [delta for delta in deltas
+                if delta.name not in shapes or len(delta['positionsIndices']) or len(delta['normalsIndices'])]
+        if len(kept) != len(deltas):
+            kept_ids = {delta.id for delta in kept}
+            dropped.update(delta.id for delta in deltas if delta.id not in kept_ids)
+            element['deltaStates'] = dm.ElementArray(kept)
+            _Builder._zero_delta_weights(element)
+    if dropped:
+        document.elements[:] = [item for item in document.elements if item.id not in dropped]
 
 
 def write_dmx(capture: Capture, destination: str | Path, *,

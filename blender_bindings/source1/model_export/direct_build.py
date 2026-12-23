@@ -277,6 +277,10 @@ def geometry_arrays(capture: Capture, *, joints: bool = False,
         raise ValueError(f"{capture.source_name!r} has invalid transformed positions")
     baked_shapes = []
     for name, pieces in shapes.items():
+        if not any(len(piece[0]) for piece in pieces):
+            # Moves no vertex of any object: StudioMDL drops it from the model, but only after counting it
+            # against its 512 flex keys. Its controller and rule stay.
+            continue
         wrinkle = np.ascontiguousarray(np.concatenate([piece[3] for piece in pieces]), dtype=np.float32)
         baked_shapes.append((name, *(np.ascontiguousarray(np.concatenate([piece[index] for piece in pieces]),
                                                           dtype=dtype)
