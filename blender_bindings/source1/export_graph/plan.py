@@ -9,7 +9,7 @@ import bpy
 
 from SourceIO.blender_bindings.source1.export_graph.export_cache import ExportCache, cache_path
 from SourceIO.blender_bindings.source1.export_graph.flex_rules import geometry_objects
-from SourceIO.blender_bindings.source1.export_graph.model import collect_model
+from SourceIO.blender_bindings.source1.export_graph.model import collect_model, recipe_bones
 from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, GraphResolver, many_inputs
 from SourceIO.blender_bindings.source1.export_graph.textures import (
     cached_textures, linked_materials, material_artifacts, protect_source_textures, stub_textures)
@@ -68,6 +68,8 @@ class BuildPlan:
     fit_weight_poses: int = 0
     # Existing VMTs on disk are left as they are (hand-edited ones survive an export)
     keep_vmts: bool = False
+    # Blender bones to export even with Deform off (see ``_used_bones``)
+    used_bones: frozenset[str] = frozenset()
 
     @property
     def model_file(self) -> Path:
@@ -387,6 +389,22 @@ def model_armature(model: ModelRecipe, rigs, feature: str):
     if len(armatures) != 1:
         raise GraphBuildError(f'{feature} needs the model entries to use exactly one armature')
     return armatures[0]
+
+
+def _used_bones(model: ModelRecipe, geometries, rigs) -> frozenset[str]:
+    """``recipe_bones`` of a Source 1 model, and the bones its hand-written QC names (as exported)."""
+    armature = model_armature(model, rigs, 'SFM IK rig') if model.sfm_rig is not None else None
+    used = recipe_bones(
+        model.models, (*model.procedural_bones, *model.axis_interps, *model.jiggle_bones, *model.aim_constraints,
+                       *model.attachments, *model.hitboxes),
+        model.sfm_rig, armature, ((geometry, rigs[geometry.key]) for geometry in geometries))
+    qc = '\n'.join([item.text for item in model.raw_snippets] + ([model.collision.joint_qc] if model.collision else []))
+    names = dict(model.bone_names)
+    if qc.strip():
+        for rig in {rig for rig in rigs.values() if rig is not None}:
+            used.update(bone.name for bone in rig.data.bones if re.search(
+                rf'(?<![\w.]){re.escape(names.get(bone.name, bone.name))}(?![\w.])', qc, re.IGNORECASE))
+    return frozenset(used)
 
 
 def _sfm_rig_script(model: ModelRecipe, rigs,
@@ -720,7 +738,7 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
             trim_weights=settings.trim_weights, material_dirs=explicit,
             direct_issues=_direct_issues(model) if direct else (),
             fit_weight_poses=output.fit_weight_poses if output.compiler_backend in _BUILTIN_BACKENDS else 0,
-            keep_vmts=output.keep_existing_vmts)
+            keep_vmts=output.keep_existing_vmts, used_bones=_used_bones(model, geometries, rigs))
         if check_shared:
             _check_sibling_outputs(output, plan)
         return plan

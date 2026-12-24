@@ -1352,6 +1352,115 @@ class ExportGraphTests(unittest.TestCase):
         viewer.set_ambient_occlusion(True, bias=-0.05)
         self.assertLess(frame().mean(), plain.mean() - 10)
 
+    def test_unused_bones_with_deform_off_are_not_exported(self):
+        from dataclasses import replace
+
+        from SourceIO.blender_bindings.source1.export_graph.export_cache import geometry_fingerprint
+        from SourceIO.blender_bindings.source1.export_graph.plan import _used_bones
+        from SourceIO.blender_bindings.source1.export_graph.write import export_geometry
+        from SourceIO.blender_bindings.source1.model_export.geometry_capture import capture_geometry
+        from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
+            HelperBoneRecipe, HelperTriggerRecipe, JiggleBoneRecipe)
+        from SourceIO.blender_bindings.source1.model_export.procedural_constraints import AimRecipe, AxisInterpRecipe
+        from SourceIO.blender_bindings.source1.model_export.prop_qc import (
+            AttachmentRecipe, EyeballRecipe, HitboxRecipe, RawQcRecipe)
+        from SourceIO.blender_bindings.source1.model_export.sfm_rig import FKChainRecipe, IKRigRecipe
+
+        data = bpy.data.armatures.new('helper_rig')
+        rig = bpy.data.objects.new('helper_rig', data)
+        bpy.context.scene.collection.objects.link(rig)
+        self.addCleanup(lambda: (bpy.data.objects.remove(rig, do_unlink=True), bpy.data.armatures.remove(data)))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        for name, parent in (('Root', None), ('Link', 'Root'), ('Tip', 'Link'), ('Weighted', 'Root'),
+                             ('Deform_leaf', 'Root'), ('Loose', None), ('Loose_child', 'Loose'),
+                             ('Loose_tip', 'Loose_child')):
+            bone = data.edit_bones.new(name)
+            bone.head, bone.tail = (0, 0, 0), (0, 1, 0)
+            bone.parent = data.edit_bones[parent] if parent else None
+            bone.use_deform = name in ('Root', 'Tip', 'Deform_leaf')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        geometry = self._flex_object('helper_face', {})
+        obj = geometry.obj
+        obj.parent = rig
+        obj.modifiers.new('Armature', 'ARMATURE').object = rig
+        obj.vertex_groups.new(name='Root').add(list(range(9)), 1.0, 'REPLACE')
+        obj.vertex_groups.new(name='Weighted').add([0], 0.5, 'REPLACE')
+        obj.vertex_groups.new(name='Loose')  # no vertices
+        obj.vertex_groups.new(name='Loose_child').add([1], 0.0, 'REPLACE')
+        self.model_entry(geometry)
+        expected = {'Root', 'Link', 'Tip', 'Weighted', 'Deform_leaf'}
+        for file_format in ('SMD', 'DMX'):
+            with self.subTest(file_format=file_format):
+                self.output.geometry_format = file_format
+                plan = plan_model(self.output, encode_textures=False)
+                export_geometry(plan)
+                written = plan.geometry[0][1].read_bytes()
+                self.assertNotIn(b'Loose', written)
+                for name in expected:
+                    self.assertIn(name.encode(), written)
+
+        def bones(model):
+            keep = _used_bones(model, model.geometries(), {item.key: rig for item in model.geometries()})
+            return {bone.name for bone in capture_geometry(obj, keep_bones=keep).rig.bones} - expected
+
+        model, chain = plan.model, {'Loose', 'Loose_child'}
+        self.assertEqual(bones(model), set())
+        name, zero, one = 'Loose_child', (0, 0, 0), (1, 0, 0)
+        entry = model.models[0]
+        for changes in (
+                dict(attachments=(AttachmentRecipe('point', name, zero),)),
+                dict(hitboxes=(HitboxRecipe(0, name, zero, one),)),
+                dict(jiggle_bones=(JiggleBoneRecipe(name, rigid=True),)),
+                dict(procedural_bones=(HelperBoneRecipe('Tip', name, (HelperTriggerRecipe(),)),)),
+                dict(axis_interps=(AxisInterpRecipe('Tip', name, 1, ((zero, zero),) * 6),)),
+                dict(aim_constraints=(AimRecipe('Tip', 'Link', name, False, one, (0, 0, 1), zero),)),
+                dict(models=(replace(entry, eyeballs=(EyeballRecipe('eye', name, zero, 'iris', 1.0),)),)),
+                dict(sfm_rig=IKRigRecipe(pelvis='Root', fk_chains=(FKChainRecipe('prop', name),))),
+                dict(raw_snippets=(RawQcRecipe(f'$bonemerge "{name}"'),)),
+                dict(raw_snippets=(RawQcRecipe('$bonemerge "renamed"'),), bone_names=((name, 'renamed'),))):
+            with self.subTest(reference=next(iter(changes))):
+                self.assertEqual(bones(replace(model, **changes)), chain)
+        # A rename table lists every bone of the rig: that is no use of them.
+        self.assertEqual(bones(replace(model, bone_names=((name, 'renamed'),))), set())
+        obj.parent_type, obj.parent_bone = 'BONE', name
+        self.assertEqual(bones(model), chain)
+
+        before = geometry_fingerprint(model.models[0].geometry, rig, ())
+        data.bones['Loose_tip'].use_deform = True
+        self.assertNotEqual(geometry_fingerprint(model.models[0].geometry, rig, ()), before)
+        self.assertEqual(bones(model), chain | {'Loose_tip'})
+
+    def test_external_used_bones_cover_recipes_and_weights(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        data = bpy.data.armatures.new('external_rig')
+        rig = bpy.data.objects.new('external_rig', data)
+        bpy.context.scene.collection.objects.link(rig)
+        self.addCleanup(lambda: (bpy.data.objects.remove(rig, do_unlink=True), bpy.data.armatures.remove(data)))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        for name in ('Root', 'Jiggle', 'Point', 'Weighted', 'Unused'):
+            bone = data.edit_bones.new(name)
+            bone.head, bone.tail, bone.use_deform = (0, 0, 0), (0, 1, 0), name == 'Root'
+            bone.parent = data.edit_bones['Root'] if name != 'Root' else None
+        bpy.ops.object.mode_set(mode='OBJECT')
+        geometry = self._flex_object('external_face', {})
+        geometry.obj.parent = rig
+        geometry.obj.vertex_groups.new(name='Root').add(list(range(9)), 1.0, 'REPLACE')
+        geometry.obj.vertex_groups.new(name='Weighted').add([0], 0.5, 'REPLACE')
+        geometry.obj.vertex_groups.new(name='Unused')
+        recipe = external.GeometryRecipe(geometry.obj, 'external_face')
+        inputs = external.ModelInputs(
+            (external.ModelEntryRecipe('face', recipe),), (), (),
+            (external.AttachmentRecipe('point', 'Point', (0, 0, 0)),),
+            (external.JiggleChainRecipe((external.JiggleBoneRecipe('Jiggle', rigid=True),)),),
+            external.IKRigRecipe(pelvis='Root'), (recipe,))
+        keep = external.used_bones(inputs)
+        self.assertEqual(keep, {'Root', 'Jiggle', 'Point', 'Weighted'})
+        self.assertEqual({bone.name for bone in external.capture_geometry(recipe, keep_bones=keep).rig.bones}, keep)
+        self.assertEqual(len(external.capture_geometry(recipe).rig.bones), 5)
+
     def test_aim_constraint_at_an_unweighted_bone_compiles_with_both_backends(self):
         from SourceIO.library.models.mdl.structs.bone import ProceduralBoneType
         from SourceIO.library.models.mdl.v49.mdl_file import MdlV49

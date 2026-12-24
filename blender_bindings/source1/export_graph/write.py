@@ -105,7 +105,7 @@ def _geometry_key(plan: BuildPlan, geometry, entry, joints: bool, advanced_text)
     settings = (plan.geometry_format, plan.encoding_version,
                 plan.model_version, plan.up_axis, plan.model.scale,
                 plan.model.bone_names, plan.model.y_forward_bones, plan.material_names, joints,
-                repr(entry), plan.trim_weights, advanced_text)
+                repr(entry), plan.trim_weights, advanced_text, sorted(plan.used_bones))
     try:
         return geometry_fingerprint(
             geometry, resolve_geometry_rig(geometry.source, geometry.rig), settings)
@@ -119,7 +119,7 @@ def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool) -> 
     try:
         capture = capture_geometry(
             geometry.source, geometry.rig, material_names=dict(plan.material_names),
-            include_shapes=False)
+            include_shapes=False, keep_bones=plan.used_bones)
         capture = transform_capture(capture, plan.model.scale,
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
@@ -134,7 +134,7 @@ def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_t
     try:
         options = dict(
             material_names=dict(plan.material_names),
-            stereo_balance_groups=dict(geometry.stereo_balance_groups))
+            stereo_balance_groups=dict(geometry.stereo_balance_groups), keep_bones=plan.used_bones)
         if geometry.vertex_animations:
             capture = capture_vertex_animations(
                 source, geometry.vertex_animations, rig, **options)

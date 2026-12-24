@@ -81,7 +81,7 @@ def build_direct(plan: BuildPlan):
             rigs[key] = resolve_geometry_rig(geometry.source, geometry.rig)
             capture = capture_geometry(geometry.source, geometry.rig, material_names=dict(plan.material_names),
                                        stereo_balance_groups=dict(geometry.stereo_balance_groups),
-                                       include_shapes=key in mesh_keys)
+                                       include_shapes=key in mesh_keys, keep_bones=plan.used_bones)
             if geometry.auto_merge:
                 capture = merge_collection_capture(capture)
                 if key in entries:

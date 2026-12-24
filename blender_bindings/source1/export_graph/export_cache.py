@@ -270,7 +270,7 @@ def geometry_fingerprint(geometry, rig, settings) -> str | None:
         hasher.feed(rig.name, _value(rig.matrix_world))
         for bone in rig.data.bones:
             hasher.feed(bone.name, bone.parent.name if bone.parent else None,
-                        _value(bone.matrix_local))
+                        bone.use_deform, _value(bone.matrix_local))
         if rig.pose is not None:
             for bone in rig.pose.bones:
                 hasher.feed(bone.name, _value(bone.matrix))

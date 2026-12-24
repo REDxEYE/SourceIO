@@ -7,7 +7,7 @@ are retained. Other evaluated modifiers are kept.
 from __future__ import annotations
 
 from contextlib import ExitStack
-from typing import Mapping
+from typing import Collection, Mapping
 
 import bpy
 import numpy as np
@@ -78,6 +78,22 @@ def _rig_snapshot(rig, depsgraph):
         add_bone(root)
     world = _matrix(rig.evaluated_get(depsgraph).matrix_world)
     return dmx_types.Rig(rig.name, world, tuple(result))
+
+
+def _without_unused_bones(snapshot, rig, meshes, keep_bones):
+    """Drop the bones with Deform off that neither are nor lead to a deforming, weighted or kept bone."""
+    parents = {bone.name: bone.parent for bone in snapshot.bones}
+    used = {bone.name for bone in rig.data.bones if bone.use_deform}
+    used.update(keep_bones)
+    used.update(mesh.parent_bone for mesh in meshes)
+    used.update(name for mesh in meshes for vertex in mesh.weights for name, _ in vertex)
+    kept = set()
+    for name in used:
+        while name in parents and name not in kept:
+            kept.add(name)
+            name = parents[name]
+    return dmx_types.Rig(snapshot.name, snapshot.matrix_world,
+                         tuple(bone for bone in snapshot.bones if bone.name in kept))
 
 
 def _foreach(items, name: str, dtype, width: int = 1) -> np.ndarray:
@@ -382,8 +398,12 @@ def capture_geometry(source, rig=None, *,
                      material_names: Mapping[str, str] | None = None,
                      stereo_balance_groups: Mapping[str, str] | None = None,
                      include_shapes: bool = True, include_tangents: bool = False,
-                     include_material_keys: bool = False) -> dmx_types.Capture:
+                     include_material_keys: bool = False,
+                     keep_bones: Collection[str] | None = None) -> dmx_types.Capture:
     """Evaluate an object or nested collection into immutable values.
+
+    With ``keep_bones`` (Blender names of the bones the model refers to), bones with Deform off that nothing uses are
+    left out of the rig; without it every bone is captured.
 
     The active scene, frame, original shape values/modifiers, and source mesh
     datablocks are preserved after success or failure. Temporary copies for
@@ -418,13 +438,16 @@ def capture_geometry(source, rig=None, *,
                                  include_shapes=include_shapes, include_tangents=include_tangents,
                                  include_material_keys=include_material_keys)
                    for obj in members)
+    if rig_snapshot is not None and keep_bones is not None:
+        rig_snapshot = _without_unused_bones(rig_snapshot, rig, meshes, keep_bones)
     return dmx_types.Capture(source.name, meshes, rig_snapshot)
 
 
 def capture_vertex_animations(
         source, ranges, rig=None, *,
         material_names: Mapping[str, str] | None = None,
-        stereo_balance_groups: Mapping[str, str] | None = None
+        stereo_balance_groups: Mapping[str, str] | None = None,
+        keep_bones: Collection[str] | None = None
 ) -> dmx_types.Capture:
     """Capture end-exclusive frame ranges against local bind geometry."""
     ranges = tuple(ranges)
@@ -453,7 +476,7 @@ def capture_vertex_animations(
     try:
         capture = capture_geometry(
             source, rig, material_names=material_names,
-            stereo_balance_groups=stereo_balance_groups)
+            stereo_balance_groups=stereo_balance_groups, keep_bones=keep_bones)
         if not ranges:
             return capture
         objects = (source.all_objects

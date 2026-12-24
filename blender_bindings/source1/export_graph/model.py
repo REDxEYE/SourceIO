@@ -5,6 +5,7 @@ from math import atan2, cos, degrees, pi, radians
 
 from mathutils import Euler, Matrix, Vector
 
+from SourceIO.blender_bindings.source1.export_graph.flex_rules import geometry_objects
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     GraphResolver, many_inputs, one_input, optional_many, optional_one, text_or_string, upstream_nodes)
 from SourceIO.blender_bindings.source1.model_export.geometry_capture import rest_world_matrix
@@ -16,7 +17,7 @@ from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     AttachmentRecipe, BodygroupRecipe, BoneRenameRecipe, CollisionRecipe, FlexRuleSetRecipe, GeometryRecipe,
     HitboxRecipe, IdleRecipe, LODRecipe, ModelEntryRecipe, ModelRecipe, RawQcRecipe, SkinFamilyRecipe,
     eyes_attachment_aim)
-from SourceIO.blender_bindings.source1.model_export.sfm_rig import IKRigRecipe
+from SourceIO.blender_bindings.source1.model_export.sfm_rig import IKRigRecipe, resolve_rig
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import (
     SourceIOPropGeometryNode, SourceIOPropModelNode)
 
@@ -203,6 +204,38 @@ def _rebase_jiggle_offsets(model):
     return replace(model, attachments=tuple(map(attachment, model.attachments)),
                    hitboxes=tuple(map(hitbox, model.hitboxes)),
                    procedural_bones=tuple(map(helper, model.procedural_bones)))
+
+
+def recipe_bones(models, items, sfm_rig, armature, geometry_rigs) -> set[str]:
+    """Blender names of the bones a model needs even with Deform off: those its eyeballs, ``items`` (attachments,
+    hitboxes, procedural bones) and SFM rig (on ``armature``) name, those with weights and those exported objects are
+    parented to. ``geometry_rigs``: (geometry, rig) of all of them, so that every mesh gets the same bones."""
+    used = {eye.bone for entry in models for eye in entry.eyeballs}
+    for item in expand_jiggle_chains(items):
+        used.add(item.bone)
+        if isinstance(item, (HelperBoneRecipe, AxisInterpRecipe)):
+            used.add(item.control)
+        elif isinstance(item, AimRecipe):
+            used.add(item.parent)
+            if not item.attachment:
+                used.add(item.target)
+    if sfm_rig is not None:
+        parents = {bone.name: bone.parent.name if bone.parent else None for bone in armature.data.bones}
+        used.update(resolve_rig(sfm_rig, parents).bones(), sfm_rig.hidden_bones)
+    for geometry, rig in geometry_rigs:
+        if rig is None:
+            continue
+        for obj in geometry_objects(geometry):
+            if obj.parent_type == 'BONE':
+                used.add(obj.parent_bone)
+            if obj.type != 'MESH':
+                continue
+            groups = {group.index: group.name for group in obj.vertex_groups
+                      if group.name in rig.data.bones and not rig.data.bones[group.name].use_deform}
+            if groups:
+                used.update(groups[item.group] for vertex in obj.data.vertices for item in vertex.groups
+                            if item.weight > 0 and item.group in groups)
+    return used
 
 
 def collect_model_entries(output, resolve) -> tuple[ModelEntryRecipe, ...]:

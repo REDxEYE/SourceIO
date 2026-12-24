@@ -18,6 +18,9 @@ Flexes: ``collect_model`` binds the linked flex rules to the entries. Per
 geometry, capture with ``include_shapes=True``, apply ``derive_rule_shapes``
 with the rules of the entry's ``flex_rule_set`` (if any), then ``flex_setup``
 gives the controls and rules, also for shape keys without authored rules.
+
+Bones: pass ``used_bones(inputs)`` as ``keep_bones`` to every capture of a model
+to leave out bones with Deform off that nothing in it uses (IK helpers).
 """
 
 from dataclasses import dataclass
@@ -25,7 +28,7 @@ from dataclasses import dataclass
 import bpy
 
 from SourceIO.blender_bindings.source1.export_graph.flex_rules import bind_flex_rules, complete_flex_rules
-from SourceIO.blender_bindings.source1.export_graph.model import collect_model_entries
+from SourceIO.blender_bindings.source1.export_graph.model import collect_model_entries, recipe_bones
 from SourceIO.blender_bindings.source1.export_graph.plan import advanced_flex, omit_muted_entry_flexes
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     ANY_KIND_SOCKET, GraphBuildError, GraphResolver, linked_inputs, many_inputs, one_input,
@@ -69,7 +72,8 @@ MODEL_INPUT_SOCKETS = (
 __all__ = (
     'API_VERSION', 'MODEL_TREE_ID', 'MODEL_INPUT_SOCKETS',
     'TEXTURE_SOCKET_ID', 'TEXTURE_CHANNEL_SOCKET_ID', 'TEXTURE_OR_CHANNEL_SOCKET_ID',
-    'is_ready', 'is_model_tree', 'ModelInputs', 'collect_model', 'capture_geometry', 'material_key', 'export_shape_keys',
+    'is_ready', 'is_model_tree', 'ModelInputs', 'collect_model', 'used_bones', 'capture_geometry', 'material_key',
+    'export_shape_keys',
     'GraphBuildError', 'GraphResolver', 'linked_inputs', 'many_inputs', 'one_input',
     'Bone', 'Capture', 'Mesh', 'Rig', 'AttachmentRecipe', 'BlankRecipe', 'BodygroupRecipe',
     'GeometryRecipe', 'ModelEntryRecipe', 'SkinFamilyRecipe', 'AimRecipe', 'AxisInterpRecipe',
@@ -166,8 +170,18 @@ def collect_model(output, resolve: GraphResolver | None = None) -> ModelInputs:
     )
 
 
+def used_bones(inputs: ModelInputs) -> frozenset[str]:
+    """Names of the bones the model's recipes name, or that have weights or exported objects on them."""
+    rigs = [(geometry, resolve_geometry_rig(geometry.source, geometry.rig)) for geometry in inputs.geometries]
+    armature = next((rig for _, rig in rigs if rig is not None), None)
+    if inputs.sfm_rig is not None and armature is None:
+        raise ValueError('SFM IK rig needs geometry with an armature')
+    return frozenset(recipe_bones(inputs.models, (*inputs.procedural, *inputs.attachments), inputs.sfm_rig,
+                                  armature, rigs))
+
+
 def capture_geometry(geometry: GeometryRecipe, *, include_tangents: bool = True,
-                     include_shapes: bool = False) -> Capture:
+                     include_shapes: bool = False, keep_bones: frozenset[str] | None = None) -> Capture:
     """Capture bind geometry on the Blender main thread; no Blender handles in the result.
 
     Positions, normals and tangents are mesh-local; UVs and bitangent signs
@@ -180,8 +194,9 @@ def capture_geometry(geometry: GeometryRecipe, *, include_tangents: bool = True,
     Mesh/rig transforms are world matrices and bone rest matrices are in
     armature space; all are row-indexed and act on column vectors. Blender
     units, no axis conversion, Source material remap, or weight trimming.
+    Every bone is captured, unless ``keep_bones`` (see ``used_bones``) is given.
     """
     return _capture_geometry(
         geometry.source, geometry.rig, include_shapes=include_shapes, include_tangents=include_tangents,
         stereo_balance_groups=dict(geometry.stereo_balance_groups) if include_shapes else None,
-        include_material_keys=True)
+        include_material_keys=True, keep_bones=keep_bones)
