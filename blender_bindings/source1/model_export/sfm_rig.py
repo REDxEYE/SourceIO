@@ -354,13 +354,20 @@ _CONTROL_TOKENS = {"ik", "mch", "ctrl", "target"}
 _NAME_TOKEN = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")  # splits on case changes: "IKHand", not "kick"
 
 
-def _keyword_bone(parents, keyword, side):
+def _keyword_bone(parents, keyword, side, limb_depth=0):
+    """The shallowest bone named after ``keyword``. Matches with fewer than ``limb_depth`` bones above them, such as
+    loose IK targets near the root, are only used when there is no better one.
+    """
     found = [name for name in parents
              if keyword in name.lower() and _side(name, keyword) == side
              and not _CONTROL_TOKENS.intersection(token.lower() for token in _NAME_TOKEN.findall(name))]
-    return min(
-        found, key=lambda name: (_depth(name, parents), len(name), name),
-        default="")
+    # Only the topmost match of a branch: "LeftHandThumb1" is no better hand than the "LeftHand" above it.
+    top = [name for name in found if not set(found).intersection(_ancestors(name, parents))]
+
+    def rank(name):
+        depth = _depth(name, parents)
+        return -min(depth, limb_depth), depth, len(name), name
+    return min(top, key=rank, default="")
 
 
 def detect_biped(parents) -> dict[str, str]:
@@ -380,7 +387,8 @@ def detect_biped(parents) -> dict[str, str]:
         children.setdefault(parent, []).append(name)
     for side, _ in SIDES:
         suffix = side.lower()
-        hand = _keyword_bone(parents, "hand", side)
+        # Two limb bones and the body are above a real hand or foot.
+        hand = _keyword_bone(parents, "hand", side, 3)
         upper = parents.get(parents.get(hand)) if hand else None
         if upper:
             result[f"hand_{suffix}"], result[f"upper_arm_{suffix}"] = (
@@ -389,7 +397,7 @@ def detect_biped(parents) -> dict[str, str]:
             if collar and any(word in collar.lower()
                               for word in ("clavicle", "collar", "shoulder")):
                 result[f"collar_{suffix}"] = collar
-        foot = _keyword_bone(parents, "foot", side)
+        foot = _keyword_bone(parents, "foot", side, 3)
         thigh = parents.get(parents.get(foot)) if foot else None
         if thigh:
             result[f"foot_{suffix}"], result[f"thigh_{suffix}"] = foot, thigh

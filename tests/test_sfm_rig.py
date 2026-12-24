@@ -290,6 +290,24 @@ class DetectionTests(unittest.TestCase):
             self.assertEqual(found[f'thigh_{suffix}'], f'DEF-thigh.{side}')
             self.assertEqual(found[f'toe_{suffix}'], f'DEF-toe.{side}')
 
+    def test_loose_helper_bones_do_not_hide_the_real_limbs(self):
+        bones = parents_of(skeleton('Bip_'))
+        expected = detect_biped(bones)
+        self.assertTrue(all(expected.values()))
+        helpers = {'Bone': None}
+        for side in 'LR':
+            helpers.update({
+                f'Bip_{side}_Hand.001': 'Bone',
+                # A loose chain long enough to pass for a leg of its own.
+                f'Bip_{side}_Foot.002': None, f'Bip_{side}_Foot.003': f'Bip_{side}_Foot.002',
+                f'Bip_{side}_Foot.004': f'Bip_{side}_Foot.003', f'Bip_{side}_Toe0.001': f'Bip_{side}_Foot.004'})
+        self.assertEqual(detect_biped({**helpers, **bones}), expected)
+
+    def test_arm_without_a_body_keeps_its_hand(self):
+        found = detect_biped({'LeftArm': None, 'LeftForeArm': 'LeftArm', 'LeftHand': 'LeftForeArm',
+                              'LeftHandThumb1': 'LeftHand'})
+        self.assertEqual((found['upper_arm_l'], found['hand_l']), ('LeftArm', 'LeftHand'))
+
     def test_no_limbs(self):
         found = detect_biped({'root': None, 'lid': 'root'})
         self.assertFalse(any(found.values()))
