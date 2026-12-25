@@ -151,14 +151,41 @@ class DMXBuilderTests(unittest.TestCase):
                              Shape('same', panel().positions, (((0., 0., 1.),) * 3,))))
         mesh = build_document(Capture('Scene', (base,), None), encoding_version=5,
                               model_version=18).root['model']['children'][0]['shape']
-        smile, unchanged = mesh['deltaStates']
-        self.assertEqual([shape.name for shape in mesh['deltaStates']], ['smile', 'same'])
+        # 'same' moves nothing: StudioMDL would count it against its 512 flex keys and then drop it
+        (smile,) = mesh['deltaStates']
         self.assertEqual(list(smile['positionsIndices']), [0])
         np.testing.assert_allclose(smile['positions'], ((.2, 0, 0),))
         self.assertEqual(list(smile['normalsIndices']), [0])
-        self.assertEqual(list(unchanged['positionsIndices']), [])
-        self.assertEqual(list(unchanged['normalsIndices']), [])
-        self.assertEqual(len(mesh['deltaStateWeights']), 2)
+        self.assertEqual(len(mesh['deltaStateWeights']), 1)
+
+    def test_shapes_that_move_nothing_do_not_reach_the_flex_key_limit(self):
+        from SourceIO.blender_bindings.source1.model_export.compiler import compile_builtin
+        from SourceIO.blender_bindings.source1.model_export.prop_qc import (
+            FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe, ModelEntryRecipe,
+            VirtualControllerRecipe)
+        try:
+            from SourceIO.library.utils.pylib import studiomdl  # noqa: F401
+        except ImportError:
+            self.skipTest('this pylib build has no studiomdl')
+        still = tuple(f'still{i}' for i in range(600))  # face shape keys copied onto an accessory, say
+        unchanged = (((0., 0., 1.),) * 3,)
+        face = panel(name='face', shapes=(Shape('smile', ((0., 0., 1.), (1., 0., 0.), (0., 1., 0.)), unchanged),
+                                          *(Shape(name, panel().positions, unchanged) for name in still)))
+        head = GeometryRecipe(object(), 'head')
+        controls = (FlexControllerRecipe('smile', ('smile',)), VirtualControllerRecipe('jaw'))
+        entry = ModelEntryRecipe('head', head, flex_rule_set=FlexRuleSetRecipe(head, controls, (
+            FlexRuleRecipe('face', 'smile', 'smile'), *(FlexRuleRecipe('face', name, 'jaw') for name in still))))
+        capture = Capture('head', (face,), None)
+        document = build_document(capture, encoding_version=5, model_version=18, entry=entry)
+        deltas = [element.name for element in document.elements if element.dm_type == 'DmeVertexDeltaData']
+        self.assertEqual(deltas, ['smile'])  # dropped ones leave no element behind in the file
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_dmx(capture, root / 'head.dmx', encoding_version=5, model_version=18, entry=entry)
+            (root / 'still.qc').write_text('$modelname "props/still.mdl"\n$model "head" "head.dmx"\n'
+                                           '$sequence "idle" "head.dmx"\n')
+            compile_builtin(root / 'still.qc', root)
+            self.assertTrue((root / 'models/props/still.mdl').is_file())
 
     def test_reflection_preserves_shape_delta_and_shear_is_rejected(self):
         reflection = ((-1., 0., 0., 0.), (0., 1., 0., 0.), (0., 0., 1., 0.), (0., 0., 0., 1.))
