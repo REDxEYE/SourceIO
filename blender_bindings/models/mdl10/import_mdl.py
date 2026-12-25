@@ -7,9 +7,10 @@ import numpy as np
 from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.material_loader.shaders.goldsrc_shaders.goldsrc_shader import GoldSrcShader
+from SourceIO.blender_bindings.models.goldsrc_animations import import_goldsrc_animations
 from SourceIO.blender_bindings.operators.import_settings_base import ModelOptions
 from SourceIO.blender_bindings.shared.model_container import ModelContainer
-from SourceIO.blender_bindings.utils.bpy_utils import add_material, get_or_create_material, ActionCurveFactory
+from SourceIO.blender_bindings.utils.bpy_utils import add_material, get_or_create_material
 from SourceIO.blender_bindings.utils.fast_mesh import FastMesh
 from SourceIO.library.models.mdl.v10.mdl_file import Mdl, Channels
 from SourceIO.library.models.mdl.v10.structs.texture import StudioTexture
@@ -255,110 +256,21 @@ def write_smd(mdl: Mdl, sequence: StudioSequence, animation: list[Channels]):
 
 
 def load_animations(mdl: Mdl, armature, model_name, scale):
-    # animation_zero = mdl.animations[0]
-    bpy.ops.object.select_all(action="DESELECT")
-    armature.select_set(True)
-    bpy.context.view_layer.objects.active = armature
-    bpy.ops.object.mode_set(mode='POSE')
-    if not armature.animation_data:
-        armature.animation_data_create()
+    def decode(channels, rest, channel_scale, frame_count):
+        frames = np.tile(np.asarray(rest, np.float32), (frame_count, 1))
+        for axis, values in enumerate(channels):
+            if values is not None:
+                frames[:, axis] += values[:frame_count] * channel_scale[axis]
+        return frames
 
-    for bone in armature.pose.bones:
-        bone.rotation_mode = 'XYZ'
+    def sequences():
+        for sequence_id, blends in mdl.animations.items():
+            sequence = mdl.sequences[sequence_id]
+            tracks = list(zip(mdl.bones, blends[0]))
+            positions = [decode((c.pos_x, c.pos_y, c.pos_z), bone.pos, bone.pos_scale, sequence.frame_count)
+                         for bone, c in tracks]
+            rotations = [decode((c.rot_x, c.rot_y, c.rot_z), bone.rot, bone.rot_scale, sequence.frame_count)
+                         for bone, c in tracks]
+            yield sequence.name, np.stack(positions) * scale, np.stack(rotations)
 
-    for sequence_id, sequence in enumerate(mdl.sequences):
-        if sequence.group_index != 0:
-            continue
-        if sequence.name != "walk1":
-            continue
-
-        animation = mdl.animations[sequence_id]
-        # write_smd(mdl, sequence, animation[0])
-
-        action = bpy.data.actions.new(f'{model_name}_{sequence.name}')
-        action.use_fake_user = True
-        factory = ActionCurveFactory(action, armature)
-
-        curve_per_bone = {}
-
-        for bone in mdl.bones:
-            bone_string = f'pose.bones["{bone.name}"].'
-            group = factory.new_group(bone.name)
-            pos_curves = []
-            rot_curves = []
-            for i in range(3):
-                pos_curve = factory.new_fcurve(data_path=bone_string + "location", index=i, group=group)
-                pos_curve.keyframe_points.add(count=sequence.frame_count)
-                pos_curves.append(pos_curve)
-            for i in range(3):
-                rot_curve = factory.new_fcurve(data_path=bone_string + "rotation_euler", index=i, group=group)
-                rot_curve.keyframe_points.add(count=sequence.frame_count)
-                rot_curves.append(rot_curve)
-            curve_per_bone[bone.name] = pos_curves, rot_curves
-
-        blend0_animation = animation[0]
-
-        for bone_id, bone in enumerate(mdl.bones):
-            pos_curves, rot_curves = curve_per_bone[bone.name]
-            bone_pos_scale = [x * scale for x in bone.pos_scale]
-            bone_rot_scale = bone.rot_scale
-
-            animation_channels = blend0_animation[bone_id]
-
-            def apply_animation(curve, values: np.ndarray):
-                for n in range(values.size):
-                    curve.keyframe_points[n].co = (n, values[n])
-
-            if bone.parent == -1:
-                if animation_channels.pos_y is not None:
-                    apply_animation(pos_curves[0], bone.pos[0] + animation_channels.pos_y * bone_pos_scale[1])
-
-                if animation_channels.pos_x is not None:
-                    apply_animation(pos_curves[1], -(bone.pos[1] + animation_channels.pos_x * bone_pos_scale[0]))
-
-                if animation_channels.pos_z is not None:
-                    apply_animation(pos_curves[2], bone.pos[2] + animation_channels.pos_z * bone_pos_scale[2])
-
-                if animation_channels.rot_x is not None:
-                    apply_animation(rot_curves[0], bone.rot[0] + animation_channels.rot_x * bone_rot_scale[0])
-
-                if animation_channels.rot_y is not None:
-                    apply_animation(rot_curves[1], bone.rot[1] + animation_channels.rot_y * bone_rot_scale[1])
-
-                if animation_channels.rot_z is not None:
-                    apply_animation(rot_curves[2], (bone.rot[2] + animation_channels.rot_z * bone_rot_scale[2]))
-
-            else:
-                if animation_channels.pos_x is not None:
-                    apply_animation(pos_curves[0], bone.pos[0] + animation_channels.pos_x * bone_pos_scale[0])
-
-                if animation_channels.pos_y is not None:
-                    apply_animation(pos_curves[1], bone.pos[1] + animation_channels.pos_y * bone_pos_scale[1])
-
-                if animation_channels.pos_z is not None:
-                    apply_animation(pos_curves[2], bone.pos[2] + animation_channels.pos_z * bone_pos_scale[2])
-
-                if animation_channels.rot_x is not None:
-                    apply_animation(rot_curves[0], bone.rot[0] + animation_channels.rot_x * bone_rot_scale[0])
-
-                if animation_channels.rot_y is not None:
-                    apply_animation(rot_curves[1], bone.rot[1] + animation_channels.rot_y * bone_rot_scale[1])
-
-                if animation_channels.rot_z is not None:
-                    apply_animation(rot_curves[2], bone.rot[2] + animation_channels.rot_z * bone_rot_scale[2])
-
-            # for n, frame in enumerate(bone_animations.frames):
-            #     # print(zero_anim[0], zero_anim[1])
-            #     # print(frame[0], frame[1])
-            #     bone_pos = Vector((frame[0]).tolist()) * scale
-            #     bone_rot = Euler((frame[1]).tolist())
-            #     # if bone.parent == -1:
-            #     #     bone_pos.x, bone_pos.y = bone_pos.y, bone_pos.x
-            #     #     bone_rot.z += math.radians(-90)
-            #     for i in range(3):
-            #         pos_curves[i].keyframe_points.add(count=1)
-            #         pos_curves[i].keyframe_points[-1].co = (n, bone_pos[i])
-            #     for i in range(3):
-            #         rot_curves[i].keyframe_points.add(count=1)
-            #         rot_curves[i].keyframe_points[-1].co = (n, bone_rot[i])
-    bpy.ops.object.mode_set(mode='OBJECT')
+    import_goldsrc_animations(armature, model_name, [bone.name for bone in mdl.bones], sequences())

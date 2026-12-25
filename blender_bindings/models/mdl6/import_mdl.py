@@ -7,9 +7,10 @@ from mathutils import Euler, Matrix, Vector
 
 from SourceIO.blender_bindings.material_loader.shaders.goldsrc_shaders.goldsrc_shader import \
     GoldSrcShader
+from SourceIO.blender_bindings.models.goldsrc_animations import import_goldsrc_animations
 from SourceIO.blender_bindings.operators.import_settings_base import ModelOptions
 from SourceIO.blender_bindings.shared.model_container import ModelContainer
-from SourceIO.blender_bindings.utils.bpy_utils import add_material, get_or_create_material, ActionCurveFactory
+from SourceIO.blender_bindings.utils.bpy_utils import add_material, get_or_create_material
 from SourceIO.blender_bindings.utils.fast_mesh import FastMesh
 from SourceIO.library.models.mdl.v6.mdl_file import Mdl
 from SourceIO.library.models.mdl.v6.structs.texture import StudioTexture
@@ -45,7 +46,6 @@ def create_armature(mdl: Mdl, scale):
 
     for mdl_bone_info in mdl.bones:
         mdl_bone = armature_obj.pose.bones.get(mdl_bone_info.name)
-        mdl_bone.rotation_mode = 'XYZ'
         mdl_bone_pos = Vector(mdl_bone_info.pos) * scale
         mdl_bone_rot = Euler(mdl_bone_info.rot).to_matrix().to_4x4()
         mdl_bone_mat = Matrix.Translation(mdl_bone_pos) @ mdl_bone_rot
@@ -99,13 +99,17 @@ def import_model(mdl_file: Buffer, mdl_texture_file: Optional[Buffer], options: 
 
             for model_index, body_part_model_mesh in enumerate(body_part_model.meshes):
                 mesh_texture = mdl_file_textures[body_part_model_mesh.skin_ref]
-                model_materials.extend(np.full(body_part_model_mesh.triangle_count, body_part_model_mesh.skin_ref))
                 mesh_triverts = body_part_model_mesh.triangles
                 for index in range(0, len(mesh_triverts), 3):
                     v0 = mesh_triverts[index + 0]
                     v1 = mesh_triverts[index + 1]
                     v2 = mesh_triverts[index + 2]
 
+                    # Setting custom normals crashes Blender on triangles that repeat a vertex.
+                    if len({v0.vertex_index, v1.vertex_index, v2.vertex_index}) < 3:
+                        continue
+
+                    model_materials.append(body_part_model_mesh.skin_ref)
                     model_indices.append([v0.vertex_index, v1.vertex_index, v2.vertex_index])
                     model_normals.extend((body_part_model.normals[v0.normal_index],
                                           body_part_model.normals[v1.normal_index],
@@ -120,7 +124,7 @@ def import_model(mdl_file: Buffer, mdl_texture_file: Optional[Buffer], options: 
                 model_texture_info = mdl_file_textures[model_material_index]
                 remap[model_material_index] = load_material(model_texture_info, model_object)
 
-            model_mesh.from_pydata(model_vertices, [], model_indices)
+            model_mesh.from_pydata(model_vertices, [], np.asarray(model_indices, np.uint32))
             model_mesh.update()
             model_mesh.polygons.foreach_set("use_smooth", np.ones(len(model_mesh.polygons), np.uint32))
             model_mesh.normals_split_custom_set(model_normals)
@@ -158,52 +162,9 @@ def load_material(model_texture_info: StudioTexture, model_object):
 
 
 def load_animations(mdl: Mdl, armature, model_name, scale):
-    # animation_zero = mdl.animations[0]
-    bpy.ops.object.select_all(action="DESELECT")
-    armature.select_set(True)
-    bpy.context.view_layer.objects.active = armature
-    bpy.ops.object.mode_set(mode='POSE')
-    if not armature.animation_data:
-        armature.animation_data_create()
+    def sequences():
+        for sequence, animation in zip(mdl.sequences, mdl.animations):
+            frames = np.stack([bone.frames for bone in animation])
+            yield sequence.name, frames[:, :, 0] * scale, frames[:, :, 1]
 
-    for sequence, animation in zip(mdl.sequences, mdl.animations):
-
-        action = bpy.data.actions.new(f'{model_name}_{sequence.name}')
-        factory = ActionCurveFactory(action, armature)
-
-        curve_per_bone = {}
-
-        for bone in mdl.bones:
-            bone_string = f'pose.bones["{bone.name}"].'
-            group = factory.new_group(bone.name)
-            pos_curves = []
-            rot_curves = []
-            for i in range(3):
-                pos_curve = factory.new_fcurve(data_path=bone_string + "location", index=i, group=group)
-                pos_curve.keyframe_points.add(count=sequence.frame_count)
-                pos_curves.append(pos_curve)
-            for i in range(3):
-                rot_curve = factory.new_fcurve(data_path=bone_string + "rotation_euler", index=i, group=group)
-                rot_curve.keyframe_points.add(count=sequence.frame_count)
-                rot_curves.append(rot_curve)
-            curve_per_bone[bone.name] = pos_curves, rot_curves
-
-        for bone_id, bone in enumerate(mdl.bones):
-            # zero_anim = animation_zero[bone_id].frames[0]
-            pos_curves, rot_curves = curve_per_bone[bone.name]
-            bone_animations = animation[bone_id]
-            for n, frame in enumerate(bone_animations.frames):
-                # print(zero_anim[0], zero_anim[1])
-                # print(frame[0], frame[1])
-                bone_pos = Vector((frame[0]).tolist()) * scale
-                bone_rot = Euler((frame[1]).tolist())
-                # if bone.parent == -1:
-                #     bone_pos.x, bone_pos.y = bone_pos.y, bone_pos.x
-                #     bone_rot.z += math.radians(-90)
-                for i in range(3):
-                    pos_curves[i].keyframe_points.add(count=1)
-                    pos_curves[i].keyframe_points[-1].co = (n, bone_pos[i])
-                for i in range(3):
-                    rot_curves[i].keyframe_points.add(count=1)
-                    rot_curves[i].keyframe_points[-1].co = (n, bone_rot[i])
-    bpy.ops.object.mode_set(mode='OBJECT')
+    import_goldsrc_animations(armature, model_name, [bone.name for bone in mdl.bones], sequences())

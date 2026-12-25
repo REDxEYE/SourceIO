@@ -5,15 +5,14 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from SourceIO.blender_bindings.models.goldsrc_animations import import_goldsrc_animations
 from SourceIO.blender_bindings.operators.import_settings_base import ModelOptions
 from SourceIO.blender_bindings.utils.fast_mesh import FastMesh
 from SourceIO.library.models.mdl.v4.mdl_file import Mdl
-from SourceIO.library.models.mdl.v4.structs.sequence import euler_to_quat
 from SourceIO.library.models.mdl.v4.structs.texture import StudioTexture
 from SourceIO.library.utils import Buffer
 from SourceIO.blender_bindings.material_loader.shaders.goldsrc_shaders.goldsrc_shader import \
     GoldSrcShader
-from SourceIO.blender_bindings.utils.bpy_utils import ActionCurveFactory
 from SourceIO.blender_bindings.shared.model_container import ModelContainer
 from SourceIO.blender_bindings.utils.bpy_utils import add_material, get_or_create_material
 from SourceIO.library.utils.path_utilities import path_stem
@@ -158,53 +157,16 @@ def load_material(model_name, texture_id, model_texture_info: StudioTexture, mod
 
 
 def load_animations(mdl: Mdl, armature, model_name, scale):
-    bpy.ops.object.select_all(action="DESELECT")
-    armature.select_set(True)
-    bpy.context.view_layer.objects.active = armature
-    bpy.ops.object.mode_set(mode='POSE')
-    if not armature.animation_data:
-        armature.animation_data_create()
+    rest_positions = np.asarray([bone.pos for bone in mdl.bones], np.float32)
 
-    for sequence, animation in zip(mdl.sequences, mdl.animations):
-
-        action = bpy.data.actions.new(f'{model_name}_{sequence.name}')
-        action.use_fake_user = True
-        factory = ActionCurveFactory(action, armature)
-
-        curve_per_bone = {}
-
-        for n, bone in enumerate(mdl.bones):
-            bone_name = f'Bone_{n}'
-            bone_string = f'pose.bones["{bone_name}"].'
-            group = factory.new_group(bone_name)
-            pos_curves = []
-            rot_curves = []
-            for i in range(3):
-                pos_curve = factory.new_fcurve(data_path=bone_string + "location", index=i, group=group)
-                pos_curve.keyframe_points.add(count=sequence.frame_count)
-                pos_curves.append(pos_curve)
-            for i in range(4):
-                rot_curve = factory.new_fcurve(data_path=bone_string + "rotation_quaternion", index=i, group=group)
-                rot_curve.keyframe_points.add(count=sequence.frame_count)
-                rot_curves.append(rot_curve)
-            curve_per_bone[bone_name] = pos_curves, rot_curves
-
-        for bone_id, bone in enumerate(mdl.bones):
-            bone_name = f'Bone_{bone_id}'
-            pos_curves, rot_curves = curve_per_bone[bone_name]
-            motion = Vector([0, 0, 0])
-            for n in range(sequence.frame_count):
-                root_motion, bone_animations = animation[n]
-                frame = bone_animations[bone_id]
-                frame = euler_to_quat(frame)
+    def sequences():
+        for sequence, animation in zip(mdl.sequences, mdl.animations):
+            # Only the root moves, the other bones keep their offset from the parent.
+            positions = np.repeat(rest_positions[:, None], sequence.frame_count, axis=1)
+            for bone_id, bone in enumerate(mdl.bones):
                 if bone.parent == -1:
-                    rx, ry, rz = root_motion
-                    root_motion = Vector([rx, ry, rz]) * scale
-                    for i in range(3):
-                        pos_curves[i].keyframe_points.add(count=1)
-                        pos_curves[i].keyframe_points[-1].co = (n, root_motion[i])
-                    motion += Vector(root_motion)
-                for i in range(4):
-                    rot_curves[i].keyframe_points.add(count=1)
-                    rot_curves[i].keyframe_points[-1].co = (n, frame[i])
-    bpy.ops.object.mode_set(mode='OBJECT')
+                    positions[bone_id] = [root_motion for root_motion, _ in animation]
+            rotations = np.stack([bone_rotations for _, bone_rotations in animation], axis=1)
+            yield sequence.name, positions * scale, rotations
+
+    import_goldsrc_animations(armature, model_name, [f'Bone_{n}' for n in range(len(mdl.bones))], sequences())

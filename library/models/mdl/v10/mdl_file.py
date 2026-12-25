@@ -44,9 +44,7 @@ class Channels:
         with buffer.read_from_offset(base_offset + channel_offset):
             frames_left = frame_count
             while frames_left > 0:
-                value = buffer.read_int16()
-                valid = value & 0xFF
-                total = value >> 8
+                valid, total = buffer.read_fmt('2B')
                 frames_left -= total
                 for _ in range(valid):
                     frame_value = buffer.read_int16()

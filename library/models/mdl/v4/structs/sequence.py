@@ -1,4 +1,3 @@
-import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -6,21 +5,6 @@ import numpy.typing as npt
 
 from SourceIO.library.shared.vector_types import Vector3
 from SourceIO.library.utils import Buffer
-
-
-def euler_to_quat(euler: tuple[float, float, float]):
-    rx, ry, rz = euler
-
-    sx, cx = math.sin(rx * 0.5), math.cos(rx * 0.5)
-    sy, cy = math.sin(ry * 0.5), math.cos(ry * 0.5)
-    sz, cz = math.sin(rz * 0.5), math.cos(rz * 0.5)
-
-    return (
-        cx * cy * cz + sx * sy * sz,  # w
-        sx * cy * cz - cx * sy * sz,  # x
-        cx * sy * cz + sx * cy * sz,  # y
-        cx * cy * sz - sx * sy * cz,  # z
-    )
 
 
 @dataclass(slots=True)

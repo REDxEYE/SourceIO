@@ -41,7 +41,6 @@ def import_animations_to_armature(
     for mdl_name, mdl_animations in animations.items():
 
         action_factory = ActionCurveFactory(mdl_name, armature_obj, not compact_animations)
-        action_factory
         actions = [action_factory]
 
         for anim_data in mdl_animations:
