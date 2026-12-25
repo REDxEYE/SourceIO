@@ -424,6 +424,7 @@ class BSP:
         entity_collection = self.get_collection(entity_class, type_collection_name)
         origin = parse_hammer_vector(entity_data.get('origin', '0 0 0')) * self.scale
         color = parse_hammer_vector(entity_data['_light'])
+        color = np.asarray(color)
         *color, watts = convert_light_value(color)
         light = self._load_lights(entity_data.get('targetname', f'{entity_class}'),
                                   'POINT', watts * 100, color, 0.1,
@@ -452,7 +453,7 @@ class BSP:
         lamp = bpy.data.objects.new(f'{light_type}_{name}',
                                     bpy.data.lights.new(f'{light_type}_{name}_DATA', light_type))
         lamp_data = lamp.data
-        lamp_data.energy = watts * self.scale
+        lamp_data.energy = float(watts * self.scale)
         lamp_data.color = color
         # lamp_data.shadow_soft_size = radius
         lamp['entity_data'] = {'entity': entity}
