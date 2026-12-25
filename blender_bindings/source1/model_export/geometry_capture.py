@@ -293,7 +293,9 @@ def _sample_shape(obj, depsgraph, label: str):
         positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
         mesh.vertices.foreach_get('co', positions)
         order = np.empty(len(mesh.loops), dtype=np.int32)
-        mesh.loops.foreach_get('vertex_index', order)
+        if len(order):  # A mesh without faces has no such attribute.
+            # Raw attribute: mesh.loops computes vertex_index one loop at a time.
+            mesh.attributes['.corner_vert'].data.foreach_get('value', order)
         normals = np.empty(len(mesh.corner_normals) * 3, dtype=np.float32)
         mesh.corner_normals.foreach_get('vector', normals)
         return positions.reshape(-1, 3), normals.reshape(-1, 3), order
@@ -375,8 +377,7 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
                     'vertex order')
             shape_normals = _frozen(loop_normals[base_loops])
             shapes.append(dmx_types.Shape(
-                name, tuple(map(tuple, shape_positions.tolist())),
-                shape_normals))
+                name, _frozen(shape_positions), shape_normals))
             if keys.use_relative:
                 key.value = 0.0
         return dmx_types.Mesh(

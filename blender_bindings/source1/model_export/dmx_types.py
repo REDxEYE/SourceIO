@@ -38,8 +38,8 @@ def material_codes(mesh: Mesh, lookup: dict[str, int], fixed: str | None = None)
 @dataclass(frozen=True, slots=True)
 class Shape:
     name: str
-    # Vertex positions, shape (vertices, 3). Vertex animation frames are
-    # read-only float32 arrays; other shapes may use nested tuples.
+    # Vertex positions, shape (vertices, 3). Captures produce a read-only
+    # float32 array; derived and hand-built shapes may use nested tuples.
     positions: tuple[Vec3, ...] | np.ndarray
     # Per-face corner normals, shape (faces, 3, 3). Captures produce a
     # read-only numpy array; hand-built shapes may use nested tuples.

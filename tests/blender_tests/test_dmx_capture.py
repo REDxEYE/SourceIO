@@ -445,7 +445,8 @@ class DMXCaptureTests(unittest.TestCase):
         result = capture_geometry(obj).meshes[0]
         self.assertEqual(result.faces['vertices'].tolist(), [[0, 1, 2], [0, 2, 3]])
         shape = result.shapes[0]
-        self.assertEqual([round(value, 5) for value in shape.positions[1]], [0.3, 0.6, 0.0])
+        np.testing.assert_allclose(shape.positions[1], (0.3, 0.6, 0.0), atol=1e-6)
+        self.assertFalse(shape.positions.flags.writeable)
         self.assertEqual(len(shape.normals), len(result.faces))
         self.assertEqual(obj.data.shape_keys.key_blocks['dent'].value, 0)
 
