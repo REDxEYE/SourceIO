@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from math import acos, atan2, degrees, isfinite, radians, sqrt
+from math import acos, atan2, ceil, degrees, isfinite, radians, sqrt
 
 import numpy as np
 
@@ -88,6 +88,67 @@ class HelperBoneRecipe:
         if len(self.triggers) > MAX_TRIGGERS:
             raise ValueError(f"Helper bone {self.bone!r} has {len(self.triggers)} triggers; Source allows "
                              f"at most {MAX_TRIGGERS}")
+
+
+def _axis_vector(axis: str) -> np.ndarray:
+    vector = np.zeros(3)
+    vector["XYZ".index(axis[1])] = -1.0 if axis[0] == '-' else 1.0
+    return vector
+
+
+def _axis_rotation(axis: np.ndarray, angle: float) -> np.ndarray:
+    cross = np.array(((0, -axis[2], axis[1]), (axis[2], 0, -axis[0]), (-axis[1], axis[0], 0)))
+    return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
+
+
+def wrist_twist_helper(bone: str, control: str, control_axis: str, helper_axis: str,
+                       dead_zone: float, strength: float, max_bend: float = 0.0) -> HelperBoneRecipe:
+    """Sample a signed local-axis wrist twist into native helper triggers.
+
+    ``dead_zone`` and ``max_bend`` are in degrees; ``strength`` applies to twist beyond the dead zone.
+    Native quaternion distance also sees swing, so a bent wrist is covered by extra twist samples at the
+    four bends of ``max_bend`` around the twist axis (within the 32-trigger limit); in between it is blended.
+    """
+    if not 0 <= dead_zone < 180 or not 0 <= strength <= 1 or not 0 <= max_bend <= 120:
+        raise ValueError("Wrist twist needs a dead zone in [0, 180), strength in [0, 1] and bend in [0, 120]")
+
+    def pose(axis, angle):
+        return tuple(radians(angle) * (-1 if axis[0] == '-' else 1) if component == axis[1] else 0.0
+                     for component in "XYZ")
+
+    remaining = 180 - dead_zone
+    segments = max(2, min(ceil(remaining / 30), 5 if max_bend else 99))
+    step = remaining / segments
+    # The fallback must be neutral. Each driven sample's radius is one step,
+    # so its influence stops at the dead zone or the ±180° wrap boundary.
+    triggers = [HelperTriggerRecipe(dead_zone or step)]
+    if strength:
+        first = 0 if dead_zone else 1  # Rest already supplies the zero-angle sample.
+        for side in (-1, 1):
+            for index in range(first, segments):
+                twist = index * step
+                triggers.append(HelperTriggerRecipe(
+                    step, pose(control_axis, side * (dead_zone + twist)),
+                    pose(helper_axis, side * twist * strength)))
+        if max_bend:
+            axis = _axis_vector(control_axis)
+            bend_step = remaining / 2
+            tolerance = max(max_bend, step)
+            for direction in (_axis_vector(f"+{name}") for name in "XYZ" if name != control_axis[1]):
+                for sign in (1, -1):
+                    swing = _axis_rotation(direction * sign, radians(max_bend))
+
+                    def control_pose(angle):
+                        return tuple(float(v) for v in matrix_euler(swing @ _axis_rotation(axis, radians(angle))))
+
+                    triggers.append(HelperTriggerRecipe(tolerance, control_pose(0)))
+                    for side in (-1, 1):
+                        for index in range(first, 2):
+                            twist = index * bend_step
+                            triggers.append(HelperTriggerRecipe(
+                                tolerance, control_pose(side * (dead_zone + twist)),
+                                pose(helper_axis, side * twist * strength)))
+    return HelperBoneRecipe(bone, control, tuple(triggers))
 
 
 def euler_matrix(angles) -> np.ndarray:

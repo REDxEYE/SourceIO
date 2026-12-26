@@ -6,14 +6,14 @@ Values are stored relative to the rest pose, as pose bones show them, so they su
 changes.
 """
 
-from math import sqrt
+from math import degrees, radians, sqrt
 
 import bpy
 from bpy.types import Node, PropertyGroup
 
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     DEFAULT_TOLERANCE, JIGGLE_BASE_RANGE, JIGGLE_DEFAULTS, HelperBoneRecipe, HelperTriggerRecipe, JiggleBoneRecipe,
-    JiggleChainRecipe)
+    JiggleChainRecipe, wrist_twist_helper)
 from .base_node import SourceIOModelTreeNode, draw_bone_prop
 from .prop_nodes import PropSocket
 
@@ -60,6 +60,24 @@ def _preview_toggled(node):
     preview_toggled(node)
 
 
+def _live_preview_property():
+    return bpy.props.BoolProperty(
+        name="Live preview", update=lambda self, context: _preview_toggled(self),
+        description="Pose the helper from the control bone the way the game will, while you pose the armature")
+
+
+def _draw_live_preview(node, layout):
+    from SourceIO.blender_bindings.source1.export_graph.procedural_graph import preview_state
+
+    layout.prop(node, "live_preview", toggle=True, icon='HIDE_OFF' if node.live_preview else 'HIDE_ON')
+    shares, error = preview_state.get(node.as_pointer(), ((), None))
+    if node.live_preview and error:
+        layout.label(text=error, icon='ERROR')
+    elif node.live_preview and shares and not any(shares):
+        layout.label(text="No trigger in range: game uses trigger 1", icon='INFO')
+    return shares
+
+
 class SourceIOHelperBoneNode(SourceIOModelTreeNode, Node):
     bl_idname = "SourceIOHelperBoneNode"
     bl_label = "Helper bone"
@@ -75,27 +93,19 @@ class SourceIOHelperBoneNode(SourceIOModelTreeNode, Node):
     triggers: bpy.props.CollectionProperty(
         type=SourceIO_PG_HelperTrigger,
         description="Control and helper poses; the helper blends between the triggers the control is close to")
-    live_preview: bpy.props.BoolProperty(
-        name="Live preview", update=lambda self, context: _preview_toggled(self),
-        description="Pose the helper from the control bone the way the game will, while you pose the armature. Shows "
-                    "how much each trigger contributes")
+    live_preview: _live_preview_property()
 
     def init(self, context):
         self.width = 260
         self.outputs.new("SourceIOProceduralBoneSocket", "Helper bone")
 
     def _draw(self, layout, details):
-        from SourceIO.blender_bindings.source1.export_graph.procedural_graph import helper_armature, preview_state
+        from SourceIO.blender_bindings.source1.export_graph.procedural_graph import helper_armature
         armature = helper_armature(self)
         layout.prop(self, "armature")
         for name in ("bone", "control_bone"):
             draw_bone_prop(layout, self, name, armature)
-        layout.prop(self, "live_preview", toggle=True, icon='HIDE_OFF' if self.live_preview else 'HIDE_ON')
-        shares, error = preview_state.get(self.as_pointer(), ((), None))
-        if self.live_preview and error:
-            layout.label(text=error, icon='ERROR')
-        elif self.live_preview and shares and not any(shares):
-            layout.label(text="No trigger in range: game uses trigger 1", icon='INFO')
+        shares = _draw_live_preview(self, layout)
         for index, trigger in enumerate(self.triggers):
             self._draw_trigger(layout, index, trigger, details, shares)
         op = layout.operator("sourceio.edit_helper_triggers", text="Add trigger from pose", icon='ADD')
@@ -125,6 +135,65 @@ class SourceIOHelperBoneNode(SourceIOModelTreeNode, Node):
         try:
             return HelperBoneRecipe(
                 self.bone.strip(), self.control_bone.strip(), tuple(trigger.recipe() for trigger in self.triggers))
+        except ValueError as exc:
+            raise ValueError(f"{self.name}: {exc}") from exc
+
+
+_TWIST_AXES = tuple((axis, axis, f"Rotate about local {axis}") for axis in ("+X", "+Y", "+Z", "-X", "-Y", "-Z"))
+
+
+def _twist_settings_changed(node, context):
+    if node.live_preview:
+        _preview_toggled(node)
+
+
+class SourceIOWristTwistNode(SourceIOModelTreeNode, Node):
+    bl_idname = "SourceIOWristTwistNode"
+    bl_label = "Wrist twist helper"
+    bl_description = "Generate quaternion-interpolation poses for a wrist helper from signed local twist axes"
+
+    armature: bpy.props.PointerProperty(
+        name="Armature", type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE",
+        description="Used to pick bones; blank uses the rig of the connected model output")
+    bone: bpy.props.StringProperty(name="Helper bone")
+    control_bone: bpy.props.StringProperty(name="Hand bone")
+    live_preview: _live_preview_property()
+    control_axis: bpy.props.EnumProperty(
+        name="Hand twist axis", items=_TWIST_AXES, default="+Y", update=_twist_settings_changed)
+    helper_axis: bpy.props.EnumProperty(
+        name="Helper twist axis", items=_TWIST_AXES, default="+Y", update=_twist_settings_changed)
+    dead_zone: bpy.props.FloatProperty(
+        name="Dead zone", subtype='ANGLE', min=0, max=radians(179), default=radians(10), update=_twist_settings_changed,
+        description="Twist away from rest the hand can make before the helper starts turning")
+    max_bend: bpy.props.FloatProperty(
+        name="Max bend", subtype='ANGLE', min=0, max=radians(120), default=radians(60),
+        update=_twist_settings_changed,
+        description="How far the hand can bend sideways or up/down and still twist the helper (0 only handles a "
+                    "straight wrist)")
+    strength: bpy.props.FloatProperty(
+        name="Strength", subtype='PERCENTAGE', min=0, max=100, default=50, update=_twist_settings_changed,
+        description="Percentage of the hand's twist beyond the dead zone applied to the helper")
+
+    def init(self, context):
+        self.width = 230
+        self.outputs.new("SourceIOProceduralBoneSocket", "Helper bone")
+
+    def draw_buttons(self, context, layout):
+        from SourceIO.blender_bindings.source1.export_graph.procedural_graph import helper_armature
+
+        armature = helper_armature(self)
+        layout.prop(self, "armature")
+        for name in ("bone", "control_bone"):
+            draw_bone_prop(layout, self, name, armature)
+        for name in ("control_axis", "helper_axis", "dead_zone", "strength", "max_bend"):
+            layout.prop(self, name)
+        _draw_live_preview(self, layout)
+
+    def recipe(self, resolve=None):
+        try:
+            return wrist_twist_helper(self.bone.strip(), self.control_bone.strip(), self.control_axis,
+                                      self.helper_axis, degrees(self.dead_zone), self.strength / 100,
+                                      degrees(self.max_bend))
         except ValueError as exc:
             raise ValueError(f"{self.name}: {exc}") from exc
 
@@ -355,4 +424,5 @@ for _node_type in (SourceIOJiggleBoneNode, SourceIOJiggleChainNode):
     _node_type.__annotations__ = {**_JiggleMixin.__annotations__, **_node_type.__annotations__}
 
 sockets = (SourceIOProceduralBoneSocket,)
-classes = (SourceIO_PG_HelperTrigger, SourceIOHelperBoneNode, SourceIOJiggleBoneNode, SourceIOJiggleChainNode)
+classes = (SourceIO_PG_HelperTrigger, SourceIOHelperBoneNode, SourceIOWristTwistNode, SourceIOJiggleBoneNode,
+           SourceIOJiggleChainNode)

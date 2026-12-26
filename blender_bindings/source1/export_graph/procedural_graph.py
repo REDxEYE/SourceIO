@@ -12,7 +12,7 @@ from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     JIGGLE_DEFAULTS, JIGGLE_Y_FORWARD, evaluate_helper, helpers_from_vrd, parse_vrd, pose_delta)
 from SourceIO.blender_bindings.source1.model_export.prop_qc import BoneRenameRecipe
 from SourceIO.blender_bindings.ui.export_nodes.nodes.procedural_bone_nodes import (
-    JIGGLE_ANGLE_LIMITS, JIGGLE_BASE_SIDES, SourceIOHelperBoneNode)
+    JIGGLE_ANGLE_LIMITS, JIGGLE_BASE_SIDES, SourceIOHelperBoneNode, SourceIOWristTwistNode)
 from SourceIO.blender_bindings.ui.export_nodes.nodes.base_node import tag_redraw
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import SourceIOPropModelNode
 from .model import connected_armature, output_armature
@@ -117,7 +117,7 @@ def _previewed_nodes():
         if tree.bl_idname != 'sourceio.model_definition':
             continue
         for node in tree.nodes:
-            if isinstance(node, SourceIOHelperBoneNode) and node.live_preview and not node.mute:
+            if isinstance(node, (SourceIOHelperBoneNode, SourceIOWristTwistNode)) and node.live_preview and not node.mute:
                 yield node
 
 
