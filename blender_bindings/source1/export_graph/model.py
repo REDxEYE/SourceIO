@@ -19,7 +19,7 @@ from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     eyes_attachment_aim)
 from SourceIO.blender_bindings.source1.model_export.sfm_rig import IKRigRecipe, resolve_rig
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import (
-    SourceIOPropGeometryNode, SourceIOPropModelNode)
+    SourceIOMergeGeometryNode, SourceIOPropGeometryNode, SourceIOPropModelNode)
 
 
 def material_dirs(output):
@@ -40,7 +40,7 @@ def output_rigs(output, resolver=None):
     skipped)."""
     resolver = resolver or GraphResolver()
     for geometry_node in upstream_nodes(output):
-        if not isinstance(geometry_node, SourceIOPropGeometryNode):
+        if not isinstance(geometry_node, (SourceIOPropGeometryNode, SourceIOMergeGeometryNode)):
             continue
         try:
             geometry = resolver(geometry_node.outputs[0])

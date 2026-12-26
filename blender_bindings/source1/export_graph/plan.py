@@ -545,8 +545,8 @@ def _material_slot_names(materials) -> dict[str, str]:
 
 def _check_geometry_sources(model: ModelRecipe, geometries) -> None:
     for geometry in geometries:
-        if geometry.auto_merge and not isinstance(geometry.source, bpy.types.Collection):
-            raise GraphBuildError('Auto-merge requires a Collection geometry source')
+        if geometry.auto_merge and not isinstance(geometry.source, (bpy.types.Collection, tuple)):
+            raise GraphBuildError('Auto-merge requires a Collection or Merge Geometry source')
     vca_models = {item.geometry.key for item in model.models if item.directive == 'MODEL'}
     for geometry in geometries:
         if geometry.vertex_animations and geometry.key not in vca_models:
@@ -622,8 +622,9 @@ def _format_settings(output: SourceIOPropModelNode, geometry_format: str, geomet
         model_version = int(output.dmx_model_version)
         validate_versions(encoding_version, model_version)
         return _FormatSettings('DMX', encoding_version, model_version, output.dmx_trim_weights)
-    if any(item.vertex_animations or item.stereo_balance_groups or item.auto_merge for item in geometries):
-        raise GraphBuildError('Vertex animations, stereo balance and auto-merge require DMX geometry')
+    if any(item.vertex_animations or item.stereo_balance_groups
+           or (item.auto_merge and not isinstance(item.source, tuple)) for item in geometries):
+        raise GraphBuildError('Vertex animations, stereo balance and collection auto-merge require DMX geometry')
     return _FormatSettings(geometry_format, 0, 0, output.dmx_trim_weights)
 
 

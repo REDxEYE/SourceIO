@@ -101,7 +101,7 @@ def _touches(shapes, geometries, changed_keys):
         return True
     for geometry in geometries:
         source = geometry.source
-        if source in changed_keys:
+        if source in changed_keys or (isinstance(source, tuple) and any(obj in changed_keys for obj in source)):
             return True
         if isinstance(source, bpy.types.Collection) and any(
                 child in changed_keys for child in source.children_recursive):

@@ -30,6 +30,7 @@ import bpy
 from SourceIO.blender_bindings.source1.export_graph.flex_rules import bind_flex_rules, complete_flex_rules
 from SourceIO.blender_bindings.source1.export_graph.model import collect_model_entries, recipe_bones
 from SourceIO.blender_bindings.source1.export_graph.plan import advanced_flex, omit_muted_entry_flexes
+from SourceIO.blender_bindings.source1.export_graph.write import merged_entry
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     ANY_KIND_SOCKET, GraphBuildError, GraphResolver, linked_inputs, many_inputs, one_input,
     optional_many, optional_one, socket_kind, value_kind)
@@ -37,6 +38,7 @@ from SourceIO.blender_bindings.source1.model_export.direct_build import (
     AdvancedFlex, FlexControl, FlexSetup, flex_setup, parse_advanced_flex)
 from SourceIO.blender_bindings.source1.model_export.dmx_flex import _stereo_balance as stereo_balance
 from SourceIO.blender_bindings.source1.model_export.dmx_flex import _validate_expression as validate_flex_expression
+from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_collection_capture as merge_geometry
 from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rule_shapes
 from SourceIO.blender_bindings.source1.model_export.dmx_types import Bone, Capture, Mesh, Rig, Shape
 from SourceIO.blender_bindings.source1.model_export.geometry_capture import capture_geometry as _capture_geometry
@@ -83,7 +85,7 @@ __all__ = (
     'Shape', 'FlexControllerRecipe', 'VirtualControllerRecipe', 'FlexRuleRecipe', 'FlexRuleSetRecipe',
     'FLEX_REFERENCE', 'bind_flex_rules', 'complete_flex_rules', 'derive_rule_shapes', 'corrective_parts',
     'validate_flex_expression', 'stereo_balance', 'FlexControl', 'FlexSetup', 'flex_setup',
-    'AdvancedFlex', 'advanced_flex', 'parse_advanced_flex',
+    'AdvancedFlex', 'advanced_flex', 'parse_advanced_flex', 'merge_geometry', 'merged_entry',
 )
 
 
@@ -195,6 +197,9 @@ def capture_geometry(geometry: GeometryRecipe, *, include_tangents: bool = True,
     armature space; all are row-indexed and act on column vectors. Blender
     units, no axis conversion, Source material remap, or weight trimming.
     Every bone is captured, unless ``keep_bones`` (see ``used_bones``) is given.
+    Merge Geometry recipes keep their original meshes here. Derive flex
+    shapes against those meshes first, then use ``merge_geometry(capture,
+    geometry.basename)`` and remap the exported entry with ``merged_entry``.
     """
     return _capture_geometry(
         geometry.source, geometry.rig, include_shapes=include_shapes, include_tangents=include_tangents,

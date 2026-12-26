@@ -7,6 +7,7 @@ are retained. Other evaluated modifiers are kept.
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import replace
 from typing import Collection, Mapping
 
 import bpy
@@ -401,7 +402,7 @@ def capture_geometry(source, rig=None, *,
                      include_shapes: bool = True, include_tangents: bool = False,
                      include_material_keys: bool = False,
                      keep_bones: Collection[str] | None = None) -> dmx_types.Capture:
-    """Evaluate an object or nested collection into immutable values.
+    """Evaluate an object, collection or ordered tuple of objects into immutable values.
 
     With ``keep_bones`` (Blender names of the bones the model refers to), bones with Deform off that nothing uses are
     left out of the rig; without it every bone is captured.
@@ -410,19 +411,17 @@ def capture_geometry(source, rig=None, *,
     datablocks are preserved after success or failure. Temporary copies for
     shape-key and pre-skin evaluation are removed on both paths.
     """
-    if not isinstance(source, (bpy.types.Object, bpy.types.Collection)):
-        raise ValueError(
-            'Geometry source must be a Blender Object or Collection')
+    if not isinstance(source, (bpy.types.Object, bpy.types.Collection, tuple)):
+        raise ValueError('Geometry source must be an Object, Collection or ordered tuple of Objects')
     if (isinstance(source, bpy.types.Object)
             and source.type not in {'MESH', 'CURVE'}):
         raise ValueError(f'{source.name!r} is not a mesh or curve')
-    objects = (source.all_objects
-               if isinstance(source, bpy.types.Collection) else (source,))
-    members = sorted((obj for obj in objects
-                      if obj.type in {'MESH', 'CURVE'}),
-                     key=lambda obj: obj.name)
+    members = [obj for obj in source_objects(source) if obj.type in {'MESH', 'CURVE'}]
+    if not isinstance(source, tuple):
+        members.sort(key=lambda obj: obj.name)
+    name = getattr(source, 'name', 'Merged geometry')
     if not members:
-        raise ValueError(f'{source.name!r} has no mesh or curve objects')
+        raise ValueError(f'{name!r} has no mesh or curve objects')
     rig = resolve_geometry_rig(source, rig)
     validate_geometry_weights(source, rig)
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -439,9 +438,13 @@ def capture_geometry(source, rig=None, *,
                                  include_shapes=include_shapes, include_tangents=include_tangents,
                                  include_material_keys=include_material_keys)
                    for obj in members)
+    if rig_snapshot is not None:
+        # A given rig stands in for the one the mesh hangs from.
+        meshes = tuple(replace(mesh, parent=rig.name)
+                       if mesh.parent_type == 'BONE' and mesh.parent_bone in bone_names else mesh for mesh in meshes)
     if rig_snapshot is not None and keep_bones is not None:
         rig_snapshot = _without_unused_bones(rig_snapshot, rig, meshes, keep_bones)
-    return dmx_types.Capture(source.name, meshes, rig_snapshot)
+    return dmx_types.Capture(name, meshes, rig_snapshot)
 
 
 def capture_vertex_animations(
@@ -480,10 +483,7 @@ def capture_vertex_animations(
             stereo_balance_groups=stereo_balance_groups, keep_bones=keep_bones)
         if not ranges:
             return capture
-        objects = (source.all_objects
-                   if isinstance(source, bpy.types.Collection)
-                   else (source,))
-        members = {obj.name: obj for obj in objects
+        members = {obj.name: obj for obj in source_objects(source)
                    if obj.type in {'MESH', 'CURVE'}}
         if set(members) != {mesh.name for mesh in capture.meshes}:
             raise ValueError('Vertex animation source mesh mapping changed '

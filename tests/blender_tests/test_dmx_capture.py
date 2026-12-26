@@ -436,6 +436,47 @@ class DMXCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different armatures'):  # no rig given: still ambiguous
             capture_geometry(self.collection)
 
+    def test_export_skeleton_joins_the_deform_bones_of_a_control_rig(self):
+        from SourceIO.blender_bindings.source1.model_export.export_skeleton import create_export_skeleton
+
+        control = self.armature('Control rig', ('root',))
+        control.location = (3, 0, 0)
+        bpy.context.view_layer.objects.active = control
+        bpy.ops.object.mode_set(mode='EDIT')
+        edit_bones = control.data.edit_bones
+        # Limb segments hang off the root, as Auto-Rig Pro has them; the thigh's control parent lies on DEF-hips.
+        # DEF-face only happens to start where DEF-foot ends.
+        for name, parent, head, tail in (
+                ('hips', 'root', (0, 0, 2), (0, 0, 3)), ('DEF-hips', 'hips', (0, 0, 3), (0, 0, 2)),
+                ('thigh', 'hips', (1, 0, 2), (1, 0.1, 1)), ('DEF-thigh', 'thigh', (1, 0, 2), (1, 0.1, 1)),
+                ('DEF-shin', 'root', (1, 0.1, 1), (1, 0, 0)), ('shin', 'thigh', (1, 0.1, 1), (1, 0, 0)),
+                ('foot', 'shin', (1, 0, 0), (1, -1, 0)), ('DEF-foot', 'foot', (1, 0, 0), (1, -1, 0)),
+                ('DEF-face', 'hips', (1, -1, 0), (1, -2, 0)), ('hat', 'hips', (0, 0, 3), (0, 1, 3))):
+            bone = edit_bones.new(name)
+            bone.head, bone.tail, bone.parent = head, tail, edit_bones[parent]
+            bone.roll = 0.3
+            bone.use_deform = name.startswith('DEF')
+        edit_bones['root'].use_deform = False
+        bpy.ops.object.mode_set(mode='OBJECT')
+        skeleton = create_export_skeleton(control, ('hat',))
+        self.objects.append(skeleton)
+        self.armatures.append(skeleton.data)
+        self.assertEqual({bone.name: bone.parent and bone.parent.name for bone in skeleton.data.bones},
+                         {'DEF-hips': None, 'DEF-thigh': 'DEF-hips', 'DEF-shin': 'DEF-thigh',
+                          'DEF-foot': 'DEF-shin', 'DEF-face': 'DEF-hips', 'hat': 'DEF-hips'})
+        self.assertEqual(len(control.data.bones), 11)
+        control.pose.bones['thigh'].location.x = 2
+        bpy.context.view_layer.update()
+        for bone in skeleton.data.bones:
+            np.testing.assert_allclose(bone.matrix_local, control.data.bones[bone.name].matrix_local, atol=1e-4)
+            np.testing.assert_allclose(skeleton.matrix_world @ skeleton.pose.bones[bone.name].matrix,
+                                       control.matrix_world @ control.pose.bones[bone.name].matrix, atol=1e-5)
+        hat = self.mesh('Hat')
+        hat.parent, hat.parent_type, hat.parent_bone = control, 'BONE', 'hat'
+        mesh, = capture_geometry(hat, skeleton).meshes
+        self.assertEqual((mesh.parent, mesh.parent_bone), (skeleton.name, 'hat'))
+        self.assertEqual(set(mesh.weights), {(('hat', 1.0),)})
+
     def test_shape_that_retessellates_a_quad_keeps_base_triangles(self):
         obj = self.mesh('Dented quad', ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)), ((0, 1, 2, 3),))
         obj.shape_key_add(name='Basis')

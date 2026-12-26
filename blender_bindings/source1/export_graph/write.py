@@ -120,6 +120,8 @@ def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool) -> 
         capture = capture_geometry(
             geometry.source, geometry.rig, material_names=dict(plan.material_names),
             include_shapes=False, keep_bones=plan.used_bones)
+        if isinstance(geometry.source, tuple):
+            capture = merge_collection_capture(capture, geometry.basename)
         capture = transform_capture(capture, plan.model.scale,
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
@@ -140,10 +142,13 @@ def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_t
                 source, geometry.vertex_animations, rig, **options)
         else:
             capture = capture_geometry(source, rig, **options)
+        explicit_merge = isinstance(source, tuple)
+        if explicit_merge and entry is not None and entry.flex_rule_set is not None:
+            capture = derive_rule_shapes(capture, entry.flex_rule_set.rules)
         if geometry.auto_merge:
-            capture = merge_collection_capture(capture)
+            capture = merge_collection_capture(capture, geometry.basename if explicit_merge else None)
             entry = merged_entry(entry, capture.source_name)
-        if entry is not None and entry.flex_rule_set is not None:
+        if not explicit_merge and entry is not None and entry.flex_rule_set is not None:
             capture = derive_rule_shapes(capture, entry.flex_rule_set.rules)
         capture = transform_capture(capture, plan.model.scale,
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)

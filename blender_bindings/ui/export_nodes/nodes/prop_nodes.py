@@ -18,6 +18,7 @@ from bpy.types import Node, NodeSocket, PropertyGroup
 from SourceIO.blender_bindings.source1.export_graph.resolver import (
     many_inputs, one_input, optional_many, optional_one, text_or_string)
 from SourceIO.blender_bindings.source1.model_export.geometry_capture import rest_world_matrix
+from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, source_objects
 from SourceIO.blender_bindings.source1.model_export.dmx_types import VertexAnimationRange
 from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
@@ -163,7 +164,9 @@ class SourceIOPropGeometryNode(_PropNode, Node):
         layout.prop(self, "source_type")
         layout.prop(self, "obj" if self.source_type == "OBJECT"
                     else "collection")
-        layout.prop(self, "rig")
+        row = layout.row(align=True)
+        row.prop(self, "rig")
+        row.operator("sourceio.create_export_skeleton", text="", icon="BONE_DATA").geometry_node = self.name
         layout.prop(self, "basename")
         if not self.basename.strip():
             source = (self.obj if self.source_type == "OBJECT"
@@ -265,6 +268,52 @@ class SourceIOPropGeometryNode(_PropNode, Node):
             vertex_animations=self._vertex_animations(),
             auto_merge=(self.auto_merge
                         if self.source_type == "COLLECTION" else False))
+
+
+class SourceIOMergeGeometryNode(_PropNode, Node):
+    bl_idname = "SourceIOMergeGeometryNode"
+    bl_label = "Merge Geometry"
+    bl_description = "Join geometry using the same export rig into one mesh without editing the source objects"
+
+    basename: bpy.props.StringProperty(name="Export basename", default="merged")
+    subdir: bpy.props.StringProperty(name="Export subdirectory")
+
+    def init(self, context):
+        self.inputs.new("SourceIOObjectSocket", "Geometries", use_multi_input=True)
+        self.outputs.new("SourceIOObjectSocket", "Geometry")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "basename")
+        layout.prop(self, "subdir")
+
+    def recipe(self, resolve=None):
+        inputs = many_inputs(self, "Geometries", resolve, GeometryRecipe)
+        if not inputs:
+            raise ValueError(f"{self.name}: connect geometry to merge")
+        rig = resolve_geometry_rig(inputs[0].source, inputs[0].rig)
+        clips = inputs[0].vertex_animations
+        objects = {}
+        balances = {}
+        for geometry in inputs:
+            if resolve_geometry_rig(geometry.source, geometry.rig) != rig:
+                raise ValueError(f"{self.name}: all inputs must use the same rig (or all be unrigged)")
+            if geometry.vertex_animations != clips:
+                raise ValueError(f"{self.name}: all inputs must define identical vertex animation ranges")
+            members = [obj for obj in source_objects(geometry.source) if obj.type in {'MESH', 'CURVE'}]
+            if not members:
+                raise ValueError(f"{self.name}: {geometry.key!r} has no geometry to merge")
+            if isinstance(geometry.source, bpy.types.Collection):
+                members.sort(key=lambda obj: obj.name)
+            groups = dict(geometry.stereo_balance_groups)
+            if groups.keys() - {obj.name for obj in members}:
+                raise ValueError(f"{self.name}: {geometry.key!r} has stereo balance for a mesh outside that input")
+            for obj in members:
+                if obj in objects:
+                    raise ValueError(f"{self.name}: {obj.name!r} is connected more than once")
+                objects[obj] = None
+            balances.update(groups)
+        return GeometryRecipe(tuple(objects), self.basename.strip(), self.subdir.strip(),
+                              rig, tuple(balances.items()), clips, auto_merge=True)
 
 
 class SourceIO_PG_FlexController(PropertyGroup):
@@ -1076,7 +1125,8 @@ classes = (
     SourceIOPropCollisionSocket, SourceIOPropAttachmentSocket,
     SourceIOPropHitboxSocket, SourceIOPropIdleSocket, SourceIOPropRawQcSocket,
     SourceIOEyeballSocket,
-    SourceIOPropGeometryNode, SourceIOModelEntryNode, SourceIOEyeballNode, SourceIOPropBlankNode,
+    SourceIOPropGeometryNode, SourceIOMergeGeometryNode, SourceIOModelEntryNode, SourceIOEyeballNode,
+    SourceIOPropBlankNode,
     SourceIOPropBodygroupNode, SourceIOPropSkinFamilyNode,
     SourceIOPropLodNode, SourceIOPropCollisionNode,
     SourceIOPropAttachmentNode,

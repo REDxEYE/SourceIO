@@ -242,8 +242,8 @@ def geometry_fingerprint(geometry, rig, settings) -> str | None:
         tuple(sorted(dict(geometry.stereo_balance_groups).items())))
     source = geometry.source
     objects = (sorted(source.all_objects, key=lambda item: item.name)
-               if isinstance(source, bpy.types.Collection) else [source])
-    hasher.feed(source.name, [obj.name for obj in objects])
+               if isinstance(source, bpy.types.Collection) else source if isinstance(source, tuple) else (source,))
+    hasher.feed(getattr(source, 'name', None), [obj.name for obj in objects])
     for obj in objects:
         if obj.type not in {'MESH', 'EMPTY', 'ARMATURE', 'LIGHT', 'CAMERA'}:
             # Curves and other evaluated types are always exported.

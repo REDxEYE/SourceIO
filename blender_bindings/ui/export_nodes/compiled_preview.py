@@ -18,7 +18,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix
 
 from ...source1.model_export.compiler import builtin_studiomdl
-from ...source1.model_export.geometry_rig import resolve_geometry_rig
+from ...source1.model_export.geometry_rig import resolve_geometry_rig, source_objects
 from ...source1.model_export.procedural_bones import JIGGLE_Y_FORWARD, jiggle_rule_values
 from .nodes.base_node import tag_redraw
 
@@ -106,8 +106,7 @@ class _Preview:
         self.rig = rigs.pop().name if len(rigs) == 1 else None
         self.meshes = tuple(dict.fromkeys(
             obj.name for geometry, _ in plan.geometry
-            for obj in (geometry.source.all_objects if isinstance(geometry.source, bpy.types.Collection)
-                        else (geometry.source,))
+            for obj in source_objects(geometry.source)
             if obj.type == 'MESH'))
         compiled = {target: source for source, target in plan.model.bone_names}
         self.blender_bones = [compiled.get(name, name) for name in session.bone_names]

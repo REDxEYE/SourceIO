@@ -82,12 +82,16 @@ def build_direct(plan: BuildPlan):
             capture = capture_geometry(geometry.source, geometry.rig, material_names=dict(plan.material_names),
                                        stereo_balance_groups=dict(geometry.stereo_balance_groups),
                                        include_shapes=key in mesh_keys, keep_bones=plan.used_bones)
-            if geometry.auto_merge:
-                capture = merge_collection_capture(capture)
-                if key in entries:
-                    entries[key] = merged_entry(entries[key], capture.source_name)
+            explicit_merge = isinstance(geometry.source, tuple)
             entry = entries.get(key)
-            if key in mesh_keys and entry is not None and entry.flex_rule_set is not None:
+            rules = entry.flex_rule_set if key in mesh_keys and entry is not None else None
+            if explicit_merge and rules is not None:
+                capture = derive_rule_shapes(capture, rules.rules)
+            if geometry.auto_merge:
+                capture = merge_collection_capture(capture, geometry.basename if explicit_merge else None)
+                if entry is not None:
+                    entries[key] = entry = merged_entry(entry, capture.source_name)
+            if not explicit_merge and rules is not None:
                 capture = derive_rule_shapes(capture, entry.flex_rule_set.rules)
             capture = transform_capture(capture, model.scale, dict(model.bone_names), model.y_forward_bones)
             captures[key] = orient_capture(capture, plan.up_axis)

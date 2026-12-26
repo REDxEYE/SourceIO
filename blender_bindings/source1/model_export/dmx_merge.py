@@ -42,13 +42,15 @@ def _frozen(array, dtype=np.float64):
     return array
 
 
-def merge_collection_capture(capture: Capture) -> Capture:
-    """Return a single-mesh capture named for its collection.
+def merge_collection_capture(capture: Capture, name: str | None = None) -> Capture:
+    """Join meshes without welding, baking world transforms and keeping face/vertex order.
 
     The input is not modified. All geometry and animation samples use the
     captured bind world transforms; unsupported or ambiguous flex/clip
     mappings are rejected before writing.
     """
+    if name is not None:
+        capture = replace(capture, source_name=name)
     meshes = capture.meshes
     if not meshes:
         raise ValueError(
@@ -138,6 +140,9 @@ def merge_collection_capture(capture: Capture) -> Capture:
     positions = []
     faces = []
     material_table = {}
+    with_keys = any(mesh.material_keys for mesh in meshes)
+    with_tangents = any(mesh.tangents is not None for mesh in meshes)
+    tangents = []
     weights = []
     balance = []
     base_by_mesh = {}
@@ -159,9 +164,23 @@ def merge_collection_capture(capture: Capture) -> Capture:
         mesh_faces['vertices'] = mesh.faces['vertices'][:, corners] + offset
         mesh_faces['normals'] = mesh_normals
         mesh_faces['uvs'] = mesh.faces['uvs'][:, corners]
-        mesh_faces['material'] = np.array(
-            [material_table.setdefault(name, len(material_table))
-             for name in mesh.materials], dtype=np.int32)[mesh.faces['material']]
+        if with_keys:
+            if len(mesh.material_keys) != len(mesh.materials):
+                raise ValueError(f'{mesh.name!r} has mismatched material keys')
+            slots = [-1 if key is None else material_table.setdefault((label, key), len(material_table))
+                     for label, key in zip(mesh.materials, mesh.material_keys)]
+        else:
+            slots = [material_table.setdefault((label, None), len(material_table)) for label in mesh.materials]
+        mesh_faces['material'] = np.asarray(slots, dtype=np.int32)[mesh.faces['material']]
+        if with_tangents:
+            values = np.zeros((*mesh_faces['uvs'].shape[:2], 4), dtype=np.float32)
+            if mesh.tangents is not None:
+                source = mesh.tangents[:, corners]
+                directions = source[..., :3] @ world[:3, :3].T
+                lengths = np.linalg.norm(directions, axis=2, keepdims=True)
+                np.divide(directions, lengths, out=values[..., :3], where=lengths > 0)
+                values[..., 3] = -source[..., 3] if flipped else source[..., 3]
+            tangents.append(values)
         faces.append(mesh_faces)
         base_by_mesh[mesh.name] = mesh_positions
         normals_by_mesh[mesh.name] = mesh_normals
@@ -226,10 +245,17 @@ def merge_collection_capture(capture: Capture) -> Capture:
             name, capture.source_name, frames, first.export_sequence,
             first.frame_rate))
     all_faces = np.concatenate(faces)
+    slots = tuple(material_table)
+    if with_keys:
+        materials = all_faces['material']
+        materials[materials < 0] = len(slots)
+        slots += ((None, None),)
     all_faces.setflags(write=False)
     merged = Mesh(capture.source_name, _tuple_rows(_IDENTITY), None, None,
                   None, _frozen(np.concatenate(positions), np.float32),
-                  all_faces, tuple(material_table), tuple(weights),
-                  shapes, tuple(balance))
+                  all_faces, tuple(label for label, _ in slots), tuple(weights),
+                  shapes, tuple(balance),
+                  _frozen(np.concatenate(tangents), np.float32) if with_tangents else None,
+                  tuple(key for _, key in slots) if with_keys else ())
     return Capture(capture.source_name, (merged,), rig,
                    tuple(merged_animations))

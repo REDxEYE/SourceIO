@@ -85,7 +85,7 @@ def _vector(values: tuple[float, float, float], label: str) -> str:
 
 @dataclass(frozen=True, eq=False)
 class GeometryRecipe:
-    """Geometry export job: Blender Object/Collection plus stable relative stem."""
+    """Geometry export job: Blender Object/Collection or ordered mesh objects, plus a stable relative stem."""
 
     source: Any
     basename: str

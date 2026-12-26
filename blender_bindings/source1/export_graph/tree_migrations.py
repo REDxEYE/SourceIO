@@ -52,7 +52,7 @@ def add_missing_inputs(tree) -> None:
 
 def _wrapper_type(link) -> str | None:
     """The wrapper node a link of a bare geometry or material into a model output needs."""
-    if (link.from_node.bl_idname == 'SourceIOPropGeometryNode'
+    if (link.from_node.bl_idname in {'SourceIOPropGeometryNode', 'SourceIOMergeGeometryNode'}
             and link.from_socket.name == 'Geometry'
             and link.to_node.bl_idname == 'SourceIOPropModelNode'
             and link.to_socket.name in {'Models', 'Bodygroups'}):
@@ -140,7 +140,9 @@ def _wrap_link(tree, link, node_type, spec, rank) -> None:
     wrapper = tree.nodes.new(node_type)
     wrapper.location = (source.location_absolute + output.location_absolute) * 0.5
     if spec.name_property is not None:
-        selected = source.obj if source.source_type == 'OBJECT' else source.collection
+        selected = None
+        if source.bl_idname == 'SourceIOPropGeometryNode':
+            selected = source.obj if source.source_type == 'OBJECT' else source.collection
         base = source.basename.strip() or (selected.name if selected else source.name)
         setattr(wrapper, spec.name_property, _unique_name(tree, node_type, wrapper, spec.name_property, base))
     tree.links.new(source_socket, wrapper.inputs[spec.input_name])

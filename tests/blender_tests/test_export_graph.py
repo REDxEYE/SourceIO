@@ -23,7 +23,7 @@ from SourceIO.blender_bindings.source1.model_export.bst_bridge import SourceTool
 from SourceIO.blender_bindings.source1.export_graph.compile import compile_plan, write_compile_log
 from SourceIO.blender_bindings.source1.export_graph.plan import model_cache, plan_model, store_direct_issues
 from SourceIO.blender_bindings.source1.export_graph.resolver import GraphBuildError, GraphResolver, socket_kind
-from SourceIO.blender_bindings.source1.export_graph.write import export_materials, export_plan
+from SourceIO.blender_bindings.source1.export_graph.write import export_geometry, export_materials, export_plan
 from SourceIO.blender_bindings.ui.export_nodes.export_ui import _GraphAction
 from SourceIO.blender_bindings.source1.model_export.compiler import CompilationError, direct_command
 from SourceIO.blender_bindings.source1.model_export import compiler as export_compiler
@@ -678,6 +678,100 @@ class ExportGraphTests(unittest.TestCase):
         channels = sequence.root['animationList']['animations'][0]['channels']
         self.assertEqual(len(next(channel for channel in channels
                                   if channel.name == 'vcabone_pulse_p')['log']['layers'][0]['times']), 2)
+
+    def test_merge_geometry_rejects_mixed_rigs_duplicate_parts_and_clip_ranges(self):
+        left, right = self.mesh_node('left'), self.mesh_node('right')
+        merge = self.tree.nodes.new('SourceIOMergeGeometryNode')
+        for node in (left, right):
+            self.tree.links.new(node.outputs[0], merge.inputs[0])
+        rig = bpy.data.armatures.new('Merge test rig')
+        obj = bpy.data.objects.new('Merge test rig', rig)
+        self.addCleanup(bpy.data.armatures.remove, rig)
+        self.addCleanup(bpy.data.objects.remove, obj)
+        left.rig = obj
+        with self.assertRaisesRegex(ValueError, 'same rig'):
+            GraphResolver()(merge.outputs[0])
+        right.rig = obj
+        right.vertex_animation_ranges = 'wave 1 3'
+        with self.assertRaisesRegex(ValueError, 'identical vertex animation'):
+            GraphResolver()(merge.outputs[0])
+        right.vertex_animation_ranges = left.vertex_animation_ranges = 'wave 1 3'
+        recipe = GraphResolver()(merge.outputs[0])
+        self.assertEqual((recipe.rig, recipe.vertex_animations[0].name), (obj, 'wave'))
+        right.obj = left.obj
+        with self.assertRaisesRegex(ValueError, 'connected more than once'):
+            GraphResolver()(merge.outputs[0])
+
+    def test_merge_geometry_exports_one_mesh_with_transformed_flexes_and_weights(self):
+        from SourceIO.blender_bindings.ui.export_nodes import external
+
+        left, right = self.mesh_node('left'), self.mesh_node('right')
+        merge = self.tree.nodes.new('SourceIOMergeGeometryNode')
+        for node in (right, left):
+            self.tree.links.new(node.outputs[0], merge.inputs[0])
+        # Connecting directly to Models uses the same wrapper as a single Geometry node.
+        self.tree.links.new(merge.outputs[0], self.output.inputs['Models'])
+        self.output.geometry_format = 'SMD'
+        smd = plan_model(self.output)
+        export_geometry(smd)
+        triangles = smd.geometry[0][1].read_text().split('triangles\n')[1].splitlines()[:-1]
+        self.assertEqual(len(triangles), 8)
+
+        for node, name in ((left, 'left_mat'), (right, 'right_mat')):
+            material = bpy.data.materials.new(name)
+            self.materials.append(material)
+            node.obj.data.materials.append(material)
+            vmt = self.material_node(material, name)
+            self.tree.links.new(vmt.outputs['Material'], self.output.inputs['Materials'])
+
+        data = bpy.data.armatures.new('Merge rig')
+        rig = bpy.data.objects.new('Merge rig', data)
+        self.addCleanup(bpy.data.armatures.remove, data)
+        self.addCleanup(bpy.data.objects.remove, rig, do_unlink=True)
+        bpy.context.scene.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode='EDIT')
+        for i, name in enumerate(('Root', 'Tip')):
+            bone = data.edit_bones.new(name)
+            bone.head, bone.tail = (0, 0, i), (0, 0, i + 1)
+            if i:
+                bone.parent = data.edit_bones['Root']
+        bpy.ops.object.mode_set(mode='OBJECT')
+        for node, bone in ((left, 'Root'), (right, 'Tip')):
+            node.obj.modifiers.new('Skin', 'ARMATURE').object = rig
+            node.obj.vertex_groups.new(name=bone).add([0, 1, 2], 1, 'REPLACE')
+        for node, shape in ((left, 'smile'), (right, 'blink')):
+            node.obj.shape_key_add(name='Basis')
+            node.obj.shape_key_add(name=shape).data[0].co.z = .25
+        uv = right.obj.data.uv_layers.new()
+        for item, xy in zip(uv.data, ((0, 0), (1, 0), (0, 1))):
+            item.uv = xy
+        right.obj.location.y = 2
+        right.obj.scale.x = -1
+
+        recipe = GraphResolver()(merge.outputs[0])
+        raw = external.capture_geometry(recipe, include_shapes=True)
+        joined, = external.merge_geometry(raw, recipe.basename).meshes
+        self.assertEqual(joined.weights, ((('Root', 1.0),),) * 3 + ((('Tip', 1.0),),) * 3)
+        self.assertEqual(joined.faces['vertices'].tolist(), [[0, 1, 2], [3, 5, 4]])
+        self.assertEqual(joined.material_keys, tuple(external.material_key(node.obj.data.materials[0])
+                                                     for node in (left, right)) + (None,))
+        self.assertEqual(joined.faces['material'].tolist(), [0, 1])
+        np.testing.assert_allclose(joined.tangents[..., 3], [[0, 0, 0], [-1, -1, -1]])
+        moved = {shape.name: np.flatnonzero(np.any(shape.positions != joined.positions, axis=1)).tolist()
+                 for shape in joined.shapes}
+        self.assertEqual(moved, {'smile': [0], 'blink': [3]})
+
+        summary = self._compare_routes()
+        self.assertTrue({'smile', 'blink'} <= set(summary['flexes']))
+
+        from SourceIO.blender_bindings.source1.model_export.geometry_capture import capture_vertex_animations
+        left.vertex_animation_ranges = right.vertex_animation_ranges = 'test_clip 1 3'
+        recipe = GraphResolver()(merge.outputs[0])
+        clips = capture_vertex_animations(recipe.source, recipe.vertex_animations, recipe.rig)
+        (clip,) = external.merge_geometry(clips, recipe.basename).vertex_animations
+        self.assertEqual(clip.mesh_name, recipe.basename)
+        self.assertEqual([frame.positions.shape for frame in clip.frames], [(6, 3), (6, 3)])
 
     def test_native_collection_auto_merge_and_y_up_preserve_shapes_and_materials(self):
         collection = bpy.data.collections.new('Merged panels')

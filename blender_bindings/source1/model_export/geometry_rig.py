@@ -3,6 +3,15 @@
 import bpy
 
 
+def source_objects(source):
+    """Objects in a geometry source, preserving explicit merge input order."""
+    if isinstance(source, tuple):
+        return source
+    if isinstance(source, bpy.types.Collection):
+        return tuple(source.all_objects)
+    return (source,)
+
+
 def resolve_geometry_rig(source, rig=None):
     """Resolve one export rig without changing the source scene.
 
@@ -11,8 +20,7 @@ def resolve_geometry_rig(source, rig=None):
     before skinning and weights them by bone name. Without one, the meshes' armatures must agree."""
     if rig is not None and rig.type != 'ARMATURE':
         raise ValueError('Geometry rig must be an Armature Object')
-    objects = (source.all_objects
-               if isinstance(source, bpy.types.Collection) else (source,))
+    objects = source_objects(source)
     meshes = tuple(obj for obj in objects if obj.type == 'MESH')
     attached = set()
     for obj in meshes:
@@ -52,8 +60,7 @@ def validate_geometry_weights(source, rig, *, joints=False):
     Every mesh of a rigged source needs vertices. With ``joints`` each mesh
     is a collision hull whose vertices all belong to the same single bone.
     """
-    objects = (source.all_objects
-               if isinstance(source, bpy.types.Collection) else (source,))
+    objects = source_objects(source)
     meshes = tuple(obj for obj in objects if obj.type == 'MESH')
     if joints and (not isinstance(source, bpy.types.Collection)
                    or not meshes or rig is None):

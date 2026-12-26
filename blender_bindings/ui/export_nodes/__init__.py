@@ -30,6 +30,7 @@ node_categories = [
     ]),
     SourceIONodeCategory('Geometry', "Geometry", items=[
         NodeItem("SourceIOPropGeometryNode"),
+        NodeItem("SourceIOMergeGeometryNode"),
         NodeItem("SourceIOModelEntryNode"),
         NodeItem("SourceIOEyeballNode"),
         NodeItem("SourceIOPropBlankNode"),
@@ -64,6 +65,7 @@ node_categories = [
     ]),
     SourceIONodeCategory('ProceduralBones', "Procedural bones", items=[
         NodeItem("SourceIOHelperBoneNode"),
+        NodeItem("SourceIOWristTwistNode"),
         NodeItem("SourceIOJiggleBoneNode"),
         NodeItem("SourceIOJiggleChainNode"),
         NodeItem("SourceIOAxisInterpNode"),
