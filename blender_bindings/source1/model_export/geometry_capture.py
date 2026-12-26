@@ -15,7 +15,7 @@ import numpy as np
 from mathutils import Matrix
 
 from . import dmx_types
-from .geometry_rig import resolve_geometry_rig, validate_geometry_weights
+from .geometry_rig import resolve_geometry_rig, rigid_parent, source_objects, validate_geometry_weights
 
 
 def _vector(value) -> tuple:
@@ -160,7 +160,7 @@ def _loop_tangents(mesh, uv, positions, vertices, loops, normals, coords):
 
 
 def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
-            label: str, balance_group: str | None = None, *,
+            label: str, balance_group: str | None = None, *, rigid_bone: str | None = None,
             include_tangents=False, include_material_keys=False):
     """Evaluate positions, triangles, weights and balance of ``obj``.
 
@@ -201,7 +201,10 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
             len(slots))
         faces.setflags(write=False)
         weights = ()
-        if rig_bones is not None:
+        if rig_bones is not None and rigid_bone in rig_bones:
+            # Every vertex follows the parent bone, whatever the vertex groups say.
+            weights = (((rigid_bone, 1.0),),) * len(mesh.vertices)
+        elif rig_bones is not None:
             groups = {group.index: group.name for group in obj.vertex_groups}
             weights = tuple(
                 tuple(sorted((groups[item.group], item.weight)
@@ -355,9 +358,14 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
                         data.shape_keys.key_blocks[0].frame)
             depsgraph.update()
         source = clone or obj
+        parent, parent_type = (obj.parent.name, obj.parent_type) if obj.parent else (None, None)
+        parent_bone = obj.parent_bone if parent_type == 'BONE' else None
+        if rigid := rigid_parent(obj):
+            parent, parent_type, parent_bone = rigid[0].name, 'BONE', rigid[1]
         positions, faces, materials, weights, base_loops, balance, tangents, slot_keys = _sample(
             source, depsgraph, material_names, rig_bones, obj.name,
-            balance_group, include_tangents=include_tangents, include_material_keys=include_material_keys)
+            balance_group, rigid_bone=parent_bone if rigid else None, include_tangents=include_tangents,
+            include_material_keys=include_material_keys)
         if shape_names:
             _, _, base_order = _sample_shape(source, depsgraph, obj.name)
         shapes = []
@@ -383,9 +391,7 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
                 key.value = 0.0
         return dmx_types.Mesh(
             obj.name, _matrix(rest_world_matrix(obj, depsgraph)),
-            obj.parent.name if obj.parent else None,
-            obj.parent_type if obj.parent else None,
-            obj.parent_bone if obj.parent_type == 'BONE' else None,
+            parent, parent_type, parent_bone,
             positions, faces, materials, weights, tuple(shapes), balance, tangents, slot_keys)
     finally:
         if clone is not None:

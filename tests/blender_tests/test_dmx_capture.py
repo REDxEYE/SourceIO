@@ -403,6 +403,43 @@ class DMXCaptureTests(unittest.TestCase):
         result = capture_geometry(self.collection)  # rigid on its parent bone
         self.assertEqual(set(result.meshes[0].weights), {(('Child', 1.0),)})
 
+    def test_a_bone_parent_moves_a_mesh_that_no_armature_deforms(self):
+        rig = self.armature('Rigid rig', ('Root', 'Child'))
+        mesh = self.mesh('Rigid')
+        mesh.vertex_groups.new(name='Root').add([0], 1.0, 'REPLACE')  # left over: does nothing without a modifier
+        mesh.parent, mesh.parent_type, mesh.parent_bone = rig, 'BONE', 'Child'
+        holder = bpy.data.objects.new('Holder', None)
+        self.collection.objects.link(holder)
+        self.objects.append(holder)
+        holder.parent, holder.parent_type, holder.parent_bone = rig, 'BONE', 'Child'
+
+        def check():
+            bpy.context.view_layer.update()
+            rest = rest_world_matrix(mesh)
+            for rotation in (0, 1):
+                rig.pose.bones['Child'].rotation_mode = 'XYZ'
+                rig.pose.bones['Child'].rotation_euler.x = rotation
+                bpy.context.view_layer.update()
+                for source in (mesh, self.collection):
+                    result = capture_geometry(source)
+                    self.assertEqual(result.rig.name, rig.name)
+                    captured, = result.meshes
+                    self.assertEqual(set(captured.weights), {(('Child', 1.0),)})
+                    self.assertEqual((captured.parent, captured.parent_type, captured.parent_bone),
+                                     (rig.name, 'BONE', 'Child'))
+                    np.testing.assert_allclose(captured.matrix_world, rest, atol=1e-5)
+            rig.pose.bones['Child'].rotation_euler.x = 0
+
+        check()
+        mesh.modifiers.new('Empty', 'ARMATURE')
+        check()
+        mesh.parent = holder
+        mesh.parent_type = 'OBJECT'
+        check()
+        mesh.modifiers['Empty'].object = rig  # now the vertex groups count
+        with self.assertRaisesRegex(ValueError, 'no weights'):
+            capture_geometry(mesh)
+
     def armature(self, name, bones):
         """An armature object ``name`` with a chain of ``bones`` along +Y."""
         data = bpy.data.armatures.new(name + ' data')

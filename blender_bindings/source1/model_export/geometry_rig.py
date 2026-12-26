@@ -12,6 +12,21 @@ def source_objects(source):
     return (source,)
 
 
+def rigid_parent(obj):
+    """The armature object and the bone name that alone move ``obj``, through its parents too, or None.
+
+    An object that an armature deforms is not rigid. As in Blender, the vertex groups of the others and Armature
+    modifiers without an armature do nothing."""
+    if obj.parent_type == 'ARMATURE' or any(modifier.type == 'ARMATURE' and modifier.object is not None
+                                            for modifier in obj.modifiers):
+        return None
+    while obj.parent is not None:
+        if obj.parent_type == 'BONE' and obj.parent.type == 'ARMATURE':
+            return obj.parent, obj.parent_bone
+        obj = obj.parent
+    return None
+
+
 def resolve_geometry_rig(source, rig=None):
     """Resolve one export rig without changing the source scene.
 
@@ -23,7 +38,12 @@ def resolve_geometry_rig(source, rig=None):
     objects = source_objects(source)
     meshes = tuple(obj for obj in objects if obj.type == 'MESH')
     attached = set()
-    for obj in meshes:
+    for obj in objects:
+        rigid = rigid_parent(obj) if obj.type in {'MESH', 'CURVE'} else None
+        if rigid is not None:
+            attached.add(rigid[0])
+        if rigid is not None or obj.type != 'MESH':
+            continue
         if obj.parent is not None and obj.parent.type == 'ARMATURE':
             attached.add(obj.parent)
         for modifier in obj.modifiers:
