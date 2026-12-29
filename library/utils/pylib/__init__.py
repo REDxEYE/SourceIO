@@ -27,7 +27,12 @@ def _plat_pkg() -> str:
     if sysplat == "win32":
         return ".windows.pylib"
     if sysplat.startswith("linux"):
-        return ".linux.pylib"
+        machine = platform.machine().lower()
+        if machine in ("x86_64", "amd64"):
+            return ".linux.pylib"
+        if machine in ("aarch64", "arm64"):
+            return ".linux_arm64.pylib"
+        raise ImportError(f"{__name__}: unsupported Linux architecture {platform.machine()}")
     if sysplat == "darwin":
         return ".macos.pylib"
     raise ImportError(f"{__name__}: unsupported platform {sysplat}")
