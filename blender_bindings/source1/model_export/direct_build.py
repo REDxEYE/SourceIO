@@ -17,7 +17,7 @@ import numpy as np
 
 from .dmx_builder import _IDENTITY, _matrix, _rigid
 from .dmx_flex import _automatic_underscore_rules, _stereo_balance, _validate_expression
-from .dmx_types import Capture, material_codes
+from .dmx_types import Capture, material_codes, shape_normal_delta
 from .procedural_bones import HelperRow, _quaternion, add_jiggle
 from .procedural_constraints import add_aim, add_axis_interp
 from .prop_qc import (BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe, eye_flex_controllers,
@@ -160,16 +160,19 @@ def _mesh_shapes(mesh, positions, axes, triangles, unit_normals, scales):
     result = []
     for shape in mesh.shapes:
         moved = np.asarray(shape.positions, dtype=np.float64)
-        shape_normals = np.asarray(shape.normals, dtype=np.float64)
-        if moved.shape != positions.shape or shape_normals.shape != (faces, 3, 3):
+        if moved.shape != positions.shape or np.shape(shape.normals) != (faces, 3, 3):
             raise ValueError(f"{mesh.name!r} shape {shape.name!r} changes evaluated topology")
         moved = (moved - positions) @ axes.T
-        shape_normals = shape_normals @ inverse
-        lengths = np.linalg.norm(shape_normals, axis=2, keepdims=True)
-        if (lengths < 1e-10).any():
-            raise ValueError(f"{mesh.name!r} shape {shape.name!r} has a zero normal")
+
+        def unit(values):
+            shape_normals = np.asarray(values, dtype=np.float64) @ inverse
+            lengths = np.linalg.norm(shape_normals, axis=2, keepdims=True)
+            if (lengths < 1e-10).any():
+                raise ValueError(f"{mesh.name!r} shape {shape.name!r} has a zero normal")
+            return shape_normals / lengths
+
         normal_deltas = np.zeros((count, 3))
-        np.add.at(normal_deltas, triangles.ravel(), (shape_normals / lengths - unit_normals).reshape(-1, 3))
+        np.add.at(normal_deltas, triangles.ravel(), shape_normal_delta(shape, unit, unit_normals).reshape(-1, 3))
         normal_deltas /= corner_counts
         changed = np.flatnonzero((np.abs(moved) > 1e-6).any(axis=1) | (np.abs(normal_deltas) > 1e-6).any(axis=1))
         wrinkle = None

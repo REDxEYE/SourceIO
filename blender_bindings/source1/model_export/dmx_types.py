@@ -45,6 +45,20 @@ class Shape:
     # read-only numpy array; hand-built shapes may use nested tuples.
     # Consumers must go through np.asarray (positions and normals).
     normals: tuple[tuple[Vec3, Vec3, Vec3], ...] | np.ndarray
+    # A corrective's (``A_B``) ``normals`` are sampled with its parts applied, since Source adds flex normal
+    # deltas: ``(sign, normals)`` pairs, shaped like ``normals``, of the in-context normals its parts' deltas
+    # come from. See ``shape_normal_delta``. Empty for every other shape.
+    normal_terms: tuple[tuple[float, tuple | np.ndarray], ...] = ()
+
+
+def shape_normal_delta(shape: Shape, unit, base: np.ndarray) -> np.ndarray:
+    """``shape``'s normal delta from the unit ``base`` normals; ``unit`` maps captured normals to unit normals
+    in base's space. Plus each signed term's own delta, so base + the deltas of a corrective and of its parts
+    is the normal of all of them applied."""
+    delta = unit(shape.normals) - base
+    for sign, term in shape.normal_terms:
+        delta += sign * (unit(term) - base)
+    return delta
 
 
 @dataclass(frozen=True, slots=True, eq=False)

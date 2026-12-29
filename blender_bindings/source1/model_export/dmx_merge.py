@@ -195,7 +195,9 @@ def merge_collection_capture(capture: Capture, name: str | None = None) -> Captu
             normals = _normal_array(shape.normals, normal_matrix, label)
             shape_by_name[shape.name] = Shape(
                 shape.name, _positions(shape.positions, world, shape.name),
-                _frozen(normals[:, list(corners)]))
+                _frozen(normals[:, list(corners)]),
+                tuple((sign, _frozen(_normal_array(term, normal_matrix, label)[:, list(corners)]))
+                      for sign, term in shape.normal_terms))
         transformed_shapes[mesh.name] = shape_by_name
         for name, grouped in animations.items():
             label = f'{mesh.name!r} vertex animation {name!r}'
@@ -220,13 +222,21 @@ def merge_collection_capture(capture: Capture, name: str | None = None) -> Captu
         per_mesh[mesh.name] = tuple(resolved.get(name, empty)
                                     for name in shape_order)
 
+    def merged_terms(index):
+        # One member's corrective terms; the other members get their base normals there, a zero delta.
+        return tuple(
+            (sign, _frozen(np.concatenate([np.asarray(term if mesh is owner else normals_by_mesh[mesh.name],
+                                                      dtype=np.float64) for mesh in meshes])))
+            for owner in meshes for sign, term in per_mesh[owner.name][index].normal_terms)
+
     shapes = tuple(
         Shape(name,
               _frozen(np.concatenate([per_mesh[mesh.name][index].positions
                                       for mesh in meshes]), np.float32),
               _frozen(np.concatenate(
                   [np.asarray(per_mesh[mesh.name][index].normals,
-                              dtype=np.float64) for mesh in meshes])))
+                              dtype=np.float64) for mesh in meshes])),
+              merged_terms(index))
         for index, name in enumerate(shape_order))
     merged_animations = []
     for name, grouped in animations.items():

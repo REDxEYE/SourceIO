@@ -14,7 +14,7 @@ import numpy as np
 
 from SourceIO.library.utils import datamodel_v2 as dm
 
-from .dmx_types import Capture, Mesh, material_codes
+from .dmx_types import Capture, Mesh, material_codes, shape_normal_delta
 from .prop_qc import ModelEntryRecipe
 
 
@@ -154,12 +154,16 @@ class _Builder:
         changed = np.flatnonzero(np.any(np.abs(displaced) > 1e-6, axis=1))
         delta['positions'] = dm.Vector3Array(displaced[changed])
         delta['positionsIndices'] = dm.IntArray(changed)
-        normals = self._corner_normals(key.normals, normal_matrix, corners)
-        lengths = np.linalg.norm(normals, axis=1)
-        if len(lengths) and lengths.min() < 1e-10:
-            raise ValueError(
-                f'{mesh.name!r} shape {key.name!r} has a zero normal')
-        diff = normals / lengths[:, None] - normal_values
+
+        def unit(values):
+            normals = self._corner_normals(values, normal_matrix, corners)
+            lengths = np.linalg.norm(normals, axis=1)
+            if len(lengths) and lengths.min() < 1e-10:
+                raise ValueError(
+                    f'{mesh.name!r} shape {key.name!r} has a zero normal')
+            return normals / lengths[:, None]
+
+        diff = shape_normal_delta(key, unit, normal_values)
         normal_indices = np.flatnonzero((np.abs(diff) > 1e-6).any(axis=1))
         delta['normals'] = dm.Vector3Array(diff[normal_indices])
         delta['normalsIndices'] = dm.IntArray(normal_indices)

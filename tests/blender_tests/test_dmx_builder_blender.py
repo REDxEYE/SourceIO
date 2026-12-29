@@ -253,5 +253,119 @@ class NativeDMXIntegrationTests(unittest.TestCase):
                                   if channel.name == 'vcabone_pulse_p')['log']['layers'][0]['times']), 2)
 
 
+class CorrectiveNormalTests(unittest.TestCase):
+    """Source adds flex normal deltas: a corrective's delta must make base + deltas the combined shape's normal."""
+
+    # Keys as functions of (x, y): two crossing ridges, a tilt, and their correctives.
+    KEYS = {
+        'A': lambda x, y: (0, 0, .5 * np.exp(-(x - .1) ** 2 / .08)),
+        'B': lambda x, y: (0, 0, .5 * np.exp(-(y + .1) ** 2 / .08)),
+        'C': lambda x, y: (0, 0, .4 * x * y),
+        'A_B': lambda x, y: (0, 0, .4 * np.exp(-(x * x + y * y) / .05)),
+        'A_B_C': lambda x, y: (.1 * y, 0, -.3 * x),  # its A_C and B_C are not shape keys
+    }
+
+    def setUp(self):
+        self.collection = bpy.data.collections.new('Corrective normals')
+        bpy.context.scene.collection.children.link(self.collection)
+        self.addCleanup(bpy.data.collections.remove, self.collection, do_unlink=True)
+        steps = np.linspace(-1, 1, 13)
+        self.grid = [(float(x), float(y), 0.) for y in steps for x in steps]
+        faces = []
+        for row in range(12):
+            for column in range(12):
+                a = row * 13 + column
+                faces += [(a, a + 1, a + 14), (a, a + 14, a + 13)]  # triangles: no re-tessellation
+        self.faces = faces
+
+    def mesh(self, name, offsets=()):
+        """The grid, moved by the summed ``offsets`` keys; smooth, so corner normals blend across faces."""
+        data = bpy.data.meshes.new(name)
+        verts = [tuple(np.add(co, np.sum([self.KEYS[key](co[0], co[1]) for key in offsets], axis=0)
+                              if offsets else 0.)) for co in self.grid]
+        data.from_pydata(verts, (), self.faces)
+        data.shade_smooth()
+        obj = bpy.data.objects.new(name, data)
+        self.collection.objects.link(obj)
+        self.addCleanup(bpy.data.meshes.remove, data)  # cleanups run last-in first: the object goes first
+        self.addCleanup(bpy.data.objects.remove, obj, do_unlink=True)
+        return obj
+
+    def keyed(self):
+        obj = self.mesh('Keyed')
+        obj.shape_key_add(name='Basis')
+        for name, offset in self.KEYS.items():
+            key = obj.shape_key_add(name=name)
+            for point, co in zip(key.data, self.grid):
+                point.co = np.add(co, offset(co[0], co[1]))
+        return obj
+
+    # What has to be rebuilt: every exported key made of the active inputs, all at 1.
+    COMBINATIONS = (('A',), ('A', 'B', 'A_B'), ('A', 'B', 'C', 'A_B', 'A_B_C'))
+
+    def test_dmx_normal_deltas_rebuild_the_combined_shape(self):
+        keyed = build_document(capture_geometry(self.keyed()), encoding_version=5, model_version=18)
+        shape = keyed.root['model']['children'][0]['shape']
+        deltas = {delta.name: delta for delta in shape['deltaStates']}
+        np.testing.assert_allclose(  # positions stay the key alone
+            np.asarray(deltas['A_B']['positions'])[:, 2].max(), .4, atol=1e-3)
+        for active in self.COMBINATIONS:
+            with self.subTest(active=active):
+                rebuilt = np.array(shape['bindState']['normals'], dtype=np.float64)
+                for name in active:
+                    rebuilt[list(deltas[name]['normalsIndices'])] += np.asarray(deltas[name]['normals'])
+                rebuilt /= np.linalg.norm(rebuilt, axis=1, keepdims=True)
+                truth = build_document(capture_geometry(self.mesh('Truth', active)), encoding_version=5,
+                                       model_version=18).root['model']['children'][0]['shape']['bindState']
+                np.testing.assert_allclose(rebuilt, np.asarray(truth['normals']), atol=1e-5)
+
+    def test_merged_meshes_keep_the_corrective_where_it_is(self):
+        from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_collection_capture
+
+        def merged(objects):
+            document = build_document(merge_collection_capture(capture_geometry(objects), 'merged'),
+                                      encoding_version=5, model_version=18)
+            return document.root['model']['children'][0]['shape']
+
+        head = self.keyed()
+        brow = self.mesh('Brow')  # A and B, no corrective of its own
+        brow.location.z = 3
+        brow.shape_key_add(name='Basis')
+        for name in ('A', 'B'):
+            key = brow.shape_key_add(name=name)
+            for point, co in zip(key.data, self.grid):
+                point.co = np.add(co, self.KEYS[name](co[0], co[1]))
+        shape = merged((head, brow))
+        deltas = {delta.name: delta for delta in shape['deltaStates']}
+        rebuilt = np.array(shape['bindState']['normals'], dtype=np.float64)
+        for name in ('A', 'B', 'A_B'):
+            rebuilt[list(deltas[name]['normalsIndices'])] += np.asarray(deltas[name]['normals'])
+        rebuilt /= np.linalg.norm(rebuilt, axis=1, keepdims=True)
+        head_corners = len(rebuilt) // 2  # the head comes first; the brow has as many corners
+        truth = merged((self.mesh('Truth head', ('A', 'B', 'A_B')), brow))
+        np.testing.assert_allclose(rebuilt[:head_corners], np.asarray(truth['bindState']['normals'])[:head_corners],
+                                   atol=1e-5)
+        self.assertLess(max(deltas['A_B']['normalsIndices']), head_corners)  # nothing on the brow
+
+    def test_direct_normal_deltas_rebuild_the_combined_shape(self):
+        from SourceIO.blender_bindings.source1.model_export.direct_build import geometry_arrays
+
+        def vertex_normals(arrays):  # what the direct route's per-vertex deltas add to
+            total = np.zeros((len(arrays.positions), 3))
+            np.add.at(total, arrays.triangles.ravel(), arrays.normals)
+            return total / np.bincount(arrays.triangles.ravel(), minlength=len(total))[:, None]
+
+        keyed = geometry_arrays(capture_geometry(self.keyed()))
+        shapes = {name: (vertices, normals) for name, vertices, _, normals, _ in keyed.shapes}
+        for active in self.COMBINATIONS:
+            with self.subTest(active=active):
+                rebuilt = vertex_normals(keyed)
+                for name in active:
+                    vertices, normals = shapes[name]
+                    rebuilt[vertices] += normals
+                truth = vertex_normals(geometry_arrays(capture_geometry(self.mesh('Truth', active))))
+                np.testing.assert_allclose(rebuilt, truth, atol=1e-5)
+
+
 if __name__ == '__main__':
     unittest.main(argv=['test_dmx_builder_blender'])

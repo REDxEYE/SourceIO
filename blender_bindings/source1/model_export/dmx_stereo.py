@@ -61,21 +61,24 @@ def derive_rule_shapes(capture: Capture, rules) -> Capture:
                 shapes.append(shape)
                 continue
             delta = np.asarray(shape.positions, dtype=np.float64) - base
-            normal_delta = (np.asarray(shape.normals, dtype=np.float64)
-                            - base_normals)
             for rule in wanted[shape.name]:
                 weight = (left if rule.side == 'L' else
                           1.0 - left if rule.side == 'R' else
                           np.ones_like(left)) * rule.delta_scale
-                normals = (base_normals
-                           + normal_delta * weight[corners][..., None])
-                lengths = np.linalg.norm(normals, axis=2, keepdims=True)
-                normals = normals / np.where(lengths > 1e-10, lengths, 1.0)
-                normals.setflags(write=False)
+
+                def scaled(values):  # a corrective's terms scale like its normals
+                    normals = (base_normals + (np.asarray(values, dtype=np.float64) - base_normals)
+                               * weight[corners][..., None])
+                    lengths = np.linalg.norm(normals, axis=2, keepdims=True)
+                    normals = normals / np.where(lengths > 1e-10, lengths, 1.0)
+                    normals.setflags(write=False)
+                    return normals
+
                 positions = base + delta * weight[:, None]
                 shapes.append(Shape(rule.shape_name,
                                     tuple(map(tuple, positions.tolist())),
-                                    normals))
+                                    scaled(shape.normals),
+                                    tuple((sign, scaled(term)) for sign, term in shape.normal_terms)))
         meshes.append(replace(mesh, shapes=tuple(shapes)))
     if halves:
         raise ValueError('Derived flex shape rules target meshes not in this '

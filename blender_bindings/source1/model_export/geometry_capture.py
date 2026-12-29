@@ -16,6 +16,7 @@ from mathutils import Matrix
 
 from . import dmx_types
 from .geometry_rig import resolve_geometry_rig, rigid_parent, source_objects, validate_geometry_weights
+from .prop_qc import corrective_parts
 
 
 def _vector(value) -> tuple:
@@ -307,6 +308,43 @@ def _sample_shape(obj, depsgraph, label: str):
         evaluated.to_mesh_clear()
 
 
+def _in_context_correctives(shapes, key_blocks, source, depsgraph, label: str, base_loops, base_order):
+    """Each corrective (``prop_qc.corrective_parts``) resampled with its parts applied, with the terms
+    (``Shape.normal_terms``) that make its normal delta the in-context one minus its parts' deltas.
+
+    Source adds the normal deltas of the active flexes. Sampled alone, a corrective is the base plus a
+    correction, whose normals say nothing about the combined shape. Positions do add up: they stay."""
+    correctives = corrective_parts(shape.name for shape in shapes)
+    if not correctives:
+        return shapes
+    inputs = {shape.name: frozenset(correctives.get(shape.name, (shape.name,))) for shape in shapes}
+    context = {shape.name: shape.normals for shape in shapes if shape.name not in correctives}
+    signs = {}
+    for name in sorted(correctives, key=lambda item: len(correctives[item])):  # fewer parts first
+        applied = [other for other in inputs if inputs[other] <= inputs[name]]
+        for other in applied:
+            key_blocks[other].value = 1.0
+        depsgraph.update()
+        _, loop_normals, order = _sample_shape(source, depsgraph, label)
+        for other in applied:
+            key_blocks[other].value = 0.0
+        if not np.array_equal(order, base_order):
+            raise ValueError(f'Capture: {label!r} corrective {name!r} with its parts applied changes vertex '
+                             'order')
+        context[name] = _frozen(loop_normals[base_loops])
+        # Minus the deltas of the shapes made of fewer of its parts, each a signed sum of in-context normals.
+        weights = {name: 1.0}
+        for other in applied:
+            if other != name:
+                for term, sign in signs.get(other, {other: 1.0}).items():
+                    weights[term] = weights.get(term, 0.0) - sign
+        signs[name] = weights
+    return [replace(shape, normals=context[shape.name],
+                    normal_terms=tuple((sign, context[term]) for term, sign in signs[shape.name].items()
+                                       if term != shape.name and sign))
+            if shape.name in correctives else shape for shape in shapes]
+
+
 def export_shape_keys(keys):
     return (key for key in keys.key_blocks[1:] if not key.mute) if keys else ()
 
@@ -389,6 +427,9 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
                 name, _frozen(shape_positions), shape_normals))
             if keys.use_relative:
                 key.value = 0.0
+        if shapes and keys.use_relative:
+            shapes = _in_context_correctives(shapes, data.shape_keys.key_blocks, source, depsgraph, obj.name,
+                                             base_loops, base_order)
         return dmx_types.Mesh(
             obj.name, _matrix(rest_world_matrix(obj, depsgraph)),
             parent, parent_type, parent_bone,
