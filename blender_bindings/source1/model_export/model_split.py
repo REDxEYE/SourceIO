@@ -16,7 +16,7 @@ import numpy as np
 from .direct_build import AdvancedFlex
 from .dmx_flex import _automatic_underscore_rules
 from .dmx_types import Capture, Mesh, Shape, shape_normal_delta
-from .prop_qc import FlexControllerRecipe, ModelEntryRecipe
+from .prop_qc import BlankRecipe, FlexControllerRecipe, ModelEntryRecipe, ModelRecipe
 
 # studiomdl cuts a model once its vertices (unique mesh/material/vertex/normal/UV corners) reach MAXSTUDIOVERTS / 3
 # = 21845 (measured with pylib); a piece may hold one less.
@@ -140,11 +140,11 @@ def split_capture(capture: Capture, limit: int = MODEL_VERTEX_LIMIT,
     Each piece has the capture's rig and name; its meshes keep their names and hold their faces of the piece, with
     only the shapes that move one of them. Vertices on a seam are in both pieces, with the same data. Faces of
     ``first_materials`` (eyeball materials) all go in the first piece."""
-    if capture.vertex_animations:
-        raise ValueError(f'{capture.source_name!r}: geometry with vertex animations cannot be split')
     faces = _Faces(capture) if capture.meshes else None
     if faces is None or faces.count(slice(None)) <= limit:
         return (capture,)
+    if capture.vertex_animations:
+        raise ValueError(f'{capture.source_name!r}: geometry with vertex animations cannot be split')
     order, first = _face_order(capture, faces, first_materials)
     pieces, start = [], 0
     while start < len(order):
@@ -171,6 +171,87 @@ def split_capture(capture: Capture, limit: int = MODEL_VERTEX_LIMIT,
                 meshes.append(_piece_mesh(mesh, chosen, faces.moves[index]))
         result.append(replace(capture, meshes=tuple(meshes)))
     return tuple(result)
+
+
+def object_vertex_count(objects, depsgraph) -> int:
+    """Vertices studiomdl gives the evaluated meshes of ``objects`` (unique material/vertex/normal/UV corners, like
+    a capture's), without capturing them: shape keys and pose as they are now, flex optimization not counted."""
+    from .geometry_capture import _foreach, _generated_uvs, _triangle_loops
+
+    total = 0
+    for obj in objects:
+        if obj.type not in {'MESH', 'CURVE'}:
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+        if mesh is None:
+            continue
+        try:
+            try:
+                vertices, loops, polygons, triangle_normals = _triangle_loops(mesh, obj.name)
+            except ValueError:  # no faces: the capture reports it
+                continue
+            normals = _foreach(mesh.corner_normals, 'vector', np.float32, 3)[loops]
+            uv = mesh.uv_layers.active
+            uvs = (_foreach(uv.data, 'uv', np.float32, 2)[loops] if uv is not None else
+                   _generated_uvs(_foreach(mesh.vertices, 'co', np.float32, 3).astype(np.float64), vertices,
+                                  triangle_normals))
+            materials = np.minimum(_foreach(mesh.polygons, 'material_index', np.int32)[polygons],
+                                   len(obj.material_slots))
+            rows = np.concatenate([np.repeat(materials, 3)[:, None].astype(np.float64),
+                                   vertices.reshape(-1, 1).astype(np.float64),
+                                   normals.reshape(-1, 3).astype(np.float64),
+                                   np.asarray(uvs, dtype=np.float64).reshape(-1, 2)], axis=1) + 0.0
+            total += len(np.unique(np.ascontiguousarray(rows).view(np.dtype((np.void, rows.itemsize * 7)))))
+        finally:
+            evaluated.to_mesh_clear()
+    return total
+
+
+def bodygroup_option_keys(model: ModelRecipe) -> set[str]:
+    return {item.key for group in model.bodygroups for item in group.entries if not isinstance(item, BlankRecipe)}
+
+
+def splittable_keys(model: ModelRecipe) -> set[str]:
+    """Geometry keys of the always-on ($model / $body) entries that may be written in pieces: not also a bodygroup
+    option, LOD or collision mesh."""
+    keys = {entry.geometry.key for entry in model.models} - bodygroup_option_keys(model)
+    keys -= {lod.source.key for lod in model.lods} | {lod.geometry.key for lod in model.lods}
+    if model.collision is not None:
+        keys.discard(model.collision.geometry.key)
+    return keys
+
+
+def piece_path(path, index: int):
+    """File of piece ``index`` (from 1) of a geometry written to ``path``."""
+    return path if index == 1 else path.with_name(f'{path.stem}_{index}{path.suffix}')
+
+
+def expand_model(model: ModelRecipe, pieces: Mapping[str, int]) -> ModelRecipe:
+    """``model`` with each entry whose geometry is written in n > 1 pieces followed by its pieces 2..n: geometry
+    ``<basename>_<k>``, entry ``<name>_<k>``, no eyeballs (they stay on the first)."""
+    if all(count == 1 for count in pieces.values()):
+        return model
+    keys = {geometry.key for geometry in model.geometries()}
+    models = []
+    for entry in model.models:
+        models.append(entry)
+        for index in range(2, pieces.get(entry.geometry.key, 1) + 1):
+            geometry = replace(entry.geometry, basename=f'{entry.geometry.basename}_{index}')
+            if geometry.key in keys:
+                raise ValueError(f'Part {index} of {entry.geometry.key!r} would be written as {geometry.key!r}, '
+                                 'which another geometry already uses; rename one of them')
+            models.append(replace(entry, name=f'{entry.name}_{index}', geometry=geometry, eyeballs=()))
+    return replace(model, models=tuple(models))
+
+
+def split_report(key: str, capture: Capture, pieces: tuple[Capture, ...]) -> str:
+    """The compile log line of a geometry written in pieces."""
+    def keys(item):
+        return sum(len(mesh.shapes) for mesh in item.meshes)
+
+    return (f'Split: {key} -> {len(pieces)} parts ({compiled_vertex_count(capture):,} vertices, limit '
+            f'{MODEL_VERTEX_LIMIT:,}); flex keys {keys(capture)} -> {sum(map(keys, pieces))}')
 
 
 def _piece_shapes(piece: Capture) -> dict[str, set[str]]:

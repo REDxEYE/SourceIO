@@ -1,6 +1,7 @@
 """Compile a build plan and report on the result."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 import bpy
@@ -20,6 +21,8 @@ from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_colle
 from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rule_shapes
 from SourceIO.blender_bindings.source1.model_export.dmx_transform import transform_capture
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
+from SourceIO.blender_bindings.source1.model_export.model_split import (
+    expand_model, explicit_entry, piece_advanced, piece_entry, split_capture, split_report, splittable_keys)
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import helper_rows
 from SourceIO.blender_bindings.source1.model_export.prop_qc import GeometryRecipe
 from SourceIO.blender_bindings.source1.export_graph.procedural_graph import armature_rest_bones
@@ -59,8 +62,8 @@ def preview_text(name: str) -> bpy.types.Text:
 
 
 def build_direct(plan: BuildPlan):
-    """The pylib.studiomdl Model of a plan (direct export): meshes and flexes are captured like the DMX route's,
-    nothing is written."""
+    """The pylib.studiomdl Model of a plan (direct export) and the compile log lines of geometry built in parts:
+    meshes and flexes are captured like the DMX route's, nothing is written."""
     studiomdl = builtin_studiomdl()
     model = plan.model
     advanced, errors = advanced_flex(model)
@@ -97,6 +100,33 @@ def build_direct(plan: BuildPlan):
             captures[key] = orient_capture(capture, plan.up_axis)
         except (ValueError, TypeError, ReferenceError) as exc:
             raise GraphBuildError(f'Direct export {key!r}: {exc}') from exc
+    counts, reports = {}, []
+    splittable = splittable_keys(model)
+    for geometry, _ in plan.geometry:
+        key = geometry.key
+        if key not in splittable:
+            continue
+        capture = captures[key]
+        owner = next(item for item in model.models if item.geometry.key == key)
+        try:
+            pieces = split_capture(capture, first_materials=frozenset(eye.material for eye in owner.eyeballs))
+        except ValueError as exc:
+            raise GraphBuildError(f'Direct export {key!r}: {exc}') from exc
+        if len(pieces) == 1:
+            continue
+        counts[key] = len(pieces)
+        reports.append(split_report(key, capture, pieces))
+        whole = explicit_entry(entries.get(key, owner), capture)
+        for index, piece in enumerate(pieces, 1):
+            piece_key = key if index == 1 else replace(geometry, basename=f'{geometry.basename}_{index}').key
+            captures[piece_key] = piece
+            entries[piece_key] = piece_entry(whole, piece)
+            if key in advanced:
+                advanced[piece_key] = piece_advanced(advanced[key], piece)
+    try:
+        model = expand_model(model, counts)
+    except ValueError as exc:
+        raise GraphBuildError(f'Direct export: {exc}') from exc
     helpers = ()
     if model.procedural_bones:
         armature = model_armature(model, rigs, 'Procedural bones')
@@ -105,7 +135,7 @@ def build_direct(plan: BuildPlan):
     try:
         return build_model(studiomdl, model, captures, material_dirs=plan.material_dirs, helpers=helpers,
                            advanced=advanced, entries=entries, fit_weight_poses=plan.fit_weight_poses,
-                           up_axis=plan.up_axis)
+                           up_axis=plan.up_axis), tuple(reports)
     except (ValueError, KeyError, studiomdl.StudioMdlError) as exc:
         raise GraphBuildError(f'Direct export: {exc}') from exc
 
@@ -130,34 +160,39 @@ def _backend_compiler(plan: BuildPlan):
 
 def _write_compiler_inputs(plan: BuildPlan, cache: ExportCache | None):
     """Write what the compiler reads; a direct export builds its model in memory (returned) instead of the QC
-    route's meshes and QC."""
+    route's meshes and QC. Also returns the compile log lines of geometry written in parts."""
     if plan.compiler_backend != 'DIRECT':
-        export_plan(plan, cache)
-        return None
+        return None, export_plan(plan, cache)
     errors = [issue.message for issue in plan.direct_issues if issue.severity == 'ERROR']
     if errors:
         error = CompilationError("Direct export can't build this model:\n" + '\n'.join(
             f'- {message}' for message in errors))
         error.log = str(error)
         raise error
-    model = build_direct(plan)
+    model, reports = build_direct(plan)
     # Materials, the SFM rig and the VRD are written as for the QC route; meshes and the QC are not
     write_assets(plan.assets, plan.cached_assets, plan.texture_keys, cache, plan.keep_vmts)
     tick()
-    return model
+    return model, reports
 
 
 def compile_plan(plan: BuildPlan, cache: ExportCache | None = None) -> str:
     compile_model_file = _backend_compiler(plan)
-    model = _write_compiler_inputs(plan, cache)
+    model, reports = _write_compiler_inputs(plan, cache)
+    header = ''.join(f'{line}\n' for line in reports)
     model_file = plan.model_file
     before = model_file.stat().st_mtime_ns if model_file.is_file() else None
-    output = compile_model_file(model)
+    try:
+        output = compile_model_file(model)
+    except CompilationError as exc:
+        if header:
+            exc.log = header + (getattr(exc, 'log', None) or str(exc))
+        raise
     if not model_file.is_file() or model_file.stat().st_mtime_ns == before:
         detail = f'\n{output}' if output else ''
         raise CompilationError(f'Compiler returned without updating '
                                f'{model_file}{detail}')
-    return output
+    return header + output
 
 
 # MAXSTUDIOFLEXCTRL in HLMV's build; the compilers and games may allow more

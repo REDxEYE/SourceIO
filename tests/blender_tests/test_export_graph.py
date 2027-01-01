@@ -5203,6 +5203,109 @@ class ExportGraphTests(unittest.TestCase):
                             for part in mdl.body_parts for model in part.models for mesh in model.meshes],
         }
 
+    def _big_grid(self, name, size=80):
+        """size x size separate quads (25,600 vertices at 80: over studiomdl's 21,844-vertex model limit) with shape
+        keys 'left' (quads with x < 10) and 'top' (y >= size - 10) that each move one region.
+
+        Separate quads, not one grid: pylib's compile overflows the main thread's stack on the long triangle strips of
+        a large regular grid."""
+        mesh = bpy.data.meshes.new(name)
+        cells = [(x, y) for y in range(size) for x in range(size)]
+        mesh.from_pydata([((x + dx * .8) * .1, (y + dy * .8) * .1, 0) for x, y in cells
+                          for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))], [],
+                         [(4 * index, 4 * index + 1, 4 * index + 2, 4 * index + 3) for index in range(len(cells))])
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        self.meshes.append(mesh.name)
+        self.objects.append(obj.name)
+        obj.shape_key_add(name='Basis')
+        for key, moved in (('left', lambda x, y: x < 10), ('top', lambda x, y: y >= size - 10)):
+            block = obj.shape_key_add(name=key)
+            for index, (x, y) in enumerate(cells):
+                if moved(x, y):
+                    for corner in range(4):
+                        block.data[4 * index + corner].co.z += .5
+        node = self.tree.nodes.new('SourceIOPropGeometryNode')
+        node.basename = name
+        node.obj = obj
+        return node
+
+    def _mesh_flexes(self, plan):
+        from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
+        from SourceIO.library.utils import FileBuffer
+        mdl = MdlV49.from_buffer(FileBuffer(plan.model_file))
+        return [[mdl.flex_names[flex.flex_desc_index] for mesh in model.meshes for flex in mesh.flexes]
+                for part in mdl.body_parts for model in part.models]
+
+    def test_oversized_model_compiles_in_pieces(self):
+        try:
+            export_compiler.builtin_studiomdl()
+        except CompilationError as exc:
+            self.skipTest(str(exc))
+        self.model_entry(self._big_grid('big'))
+        for backend in ('BUILTIN', 'DIRECT'):
+            with self.subTest(backend=backend):
+                self.output.compiler_backend = backend
+                plan = plan_model(self.output, encode_textures=False)
+                log = compile_plan(plan)
+                self.assertNotIn('cutting into multiple models', log)
+                # 25,600 grid vertices, plus the ones on the border of the moving regions
+                self.assertRegex(log, r'Split: big -> 2 parts \(2[5-6],\d{3} vertices, limit 21,844\); '
+                                      r'flex keys 2 -> 3')
+                if backend == 'BUILTIN':
+                    qc = plan.qc_path.read_text()
+                    self.assertIn('$model "studio" "big.dmx"', qc)
+                    self.assertIn('$model "studio_2" "big_2.dmx"', qc)
+                flexes = self._mesh_flexes(plan)
+                self.assertEqual(len(flexes), 2)
+                # Each piece carries only the shapes that move it: fewer keys than 2 pieces x 2 shapes
+                self.assertLess(sum(map(len, flexes)), 4)
+                self.assertEqual(set().union(*map(set, flexes)), {'left', 'top'})
+
+    def test_oversized_bodygroup_option_is_refused(self):
+        bodygroup = self.tree.nodes.new('SourceIOPropBodygroupNode')
+        bodygroup.bodygroup_name = 'bodies'
+        self.tree.links.new(self._big_grid('big').outputs['Geometry'], bodygroup.inputs['Choices'])
+        self.tree.links.new(self.tree.nodes.new('SourceIOPropBlankNode').outputs['Blank'],
+                            bodygroup.inputs['Choices'])
+        self.tree.links.new(bodygroup.outputs[0], self.output.inputs['Bodygroups'])
+        self.model_entry(self.mesh_node('base'))
+        with self.assertRaisesRegex(GraphBuildError, r"Bodygroup option 'big' has 25,600 vertices; one bodygroup "
+                                                     r"option holds 21,844\. Lower its Subdivision"):
+            plan_model(self.output)
+
+    def test_split_with_vertex_animation_is_refused(self):
+        geometry = self._big_grid('big')
+        geometry.vertex_animation_ranges = 'pulse 1 3'
+        self.model_entry(geometry)
+        with self.assertRaisesRegex(GraphBuildError, r"'big' has 25,600 vertices.*vertex animations"):
+            plan_model(self.output)
+
+    def test_shrinking_split_deletes_stale_pieces(self):
+        geometry = self._big_grid('big')
+        self.model_entry(geometry)
+        cache = model_cache(self.output)
+        for _ in range(2):  # the second export finds the pieces fresh in the cache
+            plan = plan_model(self.output, encode_textures=False, cache=cache)
+            export_plan(plan, cache)
+            self.assertIn('$model "studio_2" "big_2.dmx"', plan.qc_path.read_text())
+        self.assertTrue((plan.qc_path.parent / 'big_2.dmx').is_file())
+        small = bpy.data.meshes.new('small')
+        small.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        self.meshes.append(small.name)
+        geometry.obj.shape_key_clear()
+        geometry.obj.data = small
+        plan = plan_model(self.output, encode_textures=False, cache=cache)
+        export_plan(plan, cache)
+        self.assertNotIn('big_2', plan.qc_path.read_text())
+        self.assertFalse((plan.qc_path.parent / 'big_2.dmx').exists())
+
+    def test_piece_key_collision_is_an_error(self):
+        self.model_entry(self._big_grid('big'))
+        self.model_entry(self.mesh_node('big_2'), 'other')
+        with self.assertRaisesRegex(GraphBuildError, r"'big_2'"):
+            export_plan(plan_model(self.output, encode_textures=False))
+
     def _flex_object(self, name, keys):
         """A 3x3 grid object whose shape keys move vertices: keys maps key -> {vertex: z offset}."""
         mesh = bpy.data.meshes.new(name)
