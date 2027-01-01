@@ -435,6 +435,25 @@ class BuildModelTests(unittest.TestCase):
         self.assertEqual(sorted(mdl.flex_names), sorted(['smile', 'blink.L', 'blink.R', 'open', 'smile_blink.L']))
         self.assertEqual(len(mdl.flex_rules), 5)
 
+    def test_shapes_that_move_nothing_take_no_flex_key(self):
+        # StudioMDL counts every submitted shape against its 512 flex keys, then drops the empty ones
+        from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
+        from SourceIO.library.utils import MemoryBuffer
+
+        head = geometry('head')
+        still = tuple(f'still{i}' for i in range(600))  # face shape keys copied onto an accessory, say
+        capture = Capture('head', (shaped_mesh('face', (('smile', {0: (0., 0., 1.)}), *((name,) for name in still))),),
+                          None)
+        controls = (FlexControllerRecipe('smile', ('smile',)), VirtualControllerRecipe('jaw'))
+        rules = (FlexRuleRecipe('face', 'smile', 'smile'), *(FlexRuleRecipe('face', name, 'jaw') for name in still))
+        recipe = ModelRecipe('models/props/still.mdl', (ModelEntryRecipe('head', head, flex_rule_set=FlexRuleSetRecipe(
+            head, controls, rules)),), idle=IdleRecipe())
+        result = build_model(studiomdl(), recipe, {'head': capture}).compile()
+        mdl = MdlV49.from_buffer(MemoryBuffer(result.files['models/props/still.mdl']))
+        self.assertEqual([item.name for item in mdl.flex_controllers], ['smile', 'jaw'])
+        keys = [mdl.flex_names[flex.flex_desc_index] for flex in mdl.body_parts[0].models[0].meshes[0].flexes]
+        self.assertEqual(keys, ['smile'])
+
     def test_eyeballs_reach_the_compiled_model_and_the_qc(self):
         from SourceIO.library.models.mdl.v49.mdl_file import MdlV49
         from SourceIO.library.utils import MemoryBuffer

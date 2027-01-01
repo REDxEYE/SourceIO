@@ -19,6 +19,8 @@ from SourceIO.blender_bindings.source1.model_export.dmx_builder import validate_
 from SourceIO.blender_bindings.source1.model_export.geometry_capture import export_shape_keys
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, validate_geometry_weights
 from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
+from SourceIO.blender_bindings.source1.model_export.model_split import (
+    MODEL_VERTEX_LIMIT, bodygroup_option_keys, drop_flex_targets, object_vertex_count)
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     JiggleBoneRecipe, expand_jiggle_chains, render_vrd)
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import render_aims, render_axis_interp
@@ -70,6 +72,8 @@ class BuildPlan:
     keep_vmts: bool = False
     # Blender bones to export even with Deform off (see ``_used_bones``)
     used_bones: frozenset[str] = frozenset()
+    # The scene's frame rate, for the QC's vertex animation sequences
+    vertex_animation_fps: float = 30.0
 
     @property
     def model_file(self) -> Path:
@@ -172,51 +176,10 @@ def omit_muted_entry_flexes(entry):
 
 
 def _filter_advanced_flex(document, geometry):
-    from SourceIO.library.utils import datamodel_v2 as dm
-
     muted = _muted_flex_names(geometry)
     if not any(muted.values()):
         return
-    muted_names = set().union(*muted.values()) - set(flex_shape_names(geometry))
-    operator = document.root['combinationOperator']
-    expressions = []
-    for target in operator['targets']:
-        if target.dm_type != 'DmeFlexRules':
-            continue
-        rules = target['deltaStates']
-        weights = target['deltaStateWeights']
-        if len(rules) != len(weights):
-            raise ValueError(f'Advanced flex rules for {target.name!r} have mismatched weights')
-        keep = [i for i, rule in enumerate(rules) if rule.name not in muted.get(target.name, ())]
-        target['deltaStates'] = dm.ElementArray(rules[i] for i in keep)
-        target['deltaStateWeights'] = dm.Vector2Array([weights[i] for i in keep])
-        expressions.extend(rule.get('expr', '') for rule in target['deltaStates'])
-    expression_text = ' '.join(expr for expr in expressions if isinstance(expr, str))
-    keep_controls = []
-    for index, control in enumerate(operator['controls']):
-        raw, scales = control['rawControlNames'], control['wrinkleScales']
-        if len(raw) != len(scales):
-            raise ValueError(f'Advanced flex control {control.name!r} has mismatched wrinkle scales')
-        pairs = [(name, scale) for name, scale in zip(raw, scales) if name not in muted_names]
-        if raw and not pairs and not re.search(rf'\b{re.escape(control.name)}\b', expression_text):
-            continue
-        keep_controls.append(index)
-        if len(pairs) != len(raw):
-            control['rawControlNames'] = dm.StringArray([name for name, _ in pairs])
-            control['wrinkleScales'] = dm.FloatArray([scale for _, scale in pairs])
-    controls = operator['controls']
-    if len(keep_controls) != len(controls):
-        operator['controls'] = dm.ElementArray(controls[i] for i in keep_controls)
-        for field in ('controlValues', 'controlValuesLagged'):
-            if field in operator:
-                values = operator[field]
-                if len(values) != len(controls):
-                    raise ValueError(f'Advanced flex Text {field} must match its controls')
-                operator[field] = dm.Vector3Array([values[i] for i in keep_controls])
-    if 'dominators' in operator:
-        operator['dominators'] = dm.ElementArray(
-            rule for rule in operator['dominators']
-            if not muted_names.intersection((*rule['dominators'], *rule['suppressed'])))
+    drop_flex_targets(document, muted, set().union(*muted.values()) - set(flex_shape_names(geometry)))
 
 
 def advanced_flex_text(text, geometry):
@@ -575,6 +538,36 @@ def _geometry_rigs(model: ModelRecipe, geometries) -> dict:
     return rigs
 
 
+def _check_vertex_limits(model: ModelRecipe, geometries) -> None:
+    """Refuse what studiomdl would cut into always-on pieces: a bodygroup option over the per-model vertex limit
+    (it couldn't be hidden as one), and an always-on geometry over it that vertex animations or a LOD refer to as one
+    file (the export writes such a geometry in parts)."""
+    counts = {}
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+
+    def count(geometry):
+        if geometry.key not in counts:
+            counts[geometry.key] = object_vertex_count(geometry_objects(geometry), depsgraph)
+        return counts[geometry.key]
+
+    options = bodygroup_option_keys(model)
+    for geometry in geometries:
+        if geometry.key in options and count(geometry) > MODEL_VERTEX_LIMIT:
+            raise GraphBuildError(
+                f'Bodygroup option {geometry.basename!r} has {count(geometry):,} vertices; one bodygroup option holds '
+                f'{MODEL_VERTEX_LIMIT:,}. Lower its Subdivision (or other modifiers) or make it a $model')
+    lod_sources = {lod.source.key for lod in model.lods}
+    for entry in model.models:
+        geometry = entry.geometry
+        features = [name for name, used in (('vertex animations', bool(geometry.vertex_animations)),
+                                            ('a LOD', geometry.key in lod_sources)) if used]
+        if features and geometry.key not in options and count(geometry) > MODEL_VERTEX_LIMIT:
+            raise GraphBuildError(
+                f'{geometry.basename!r} has {count(geometry):,} vertices, more than one model holds '
+                f'({MODEL_VERTEX_LIMIT:,}), so it would be written in parts, which its {" and ".join(features)} '
+                'can\'t follow. Lower its Subdivision (or other modifiers) or remove them')
+
+
 def _check_material_slots(geometries, material_names) -> None:
     """Every material slot of a mesh (or beveled curve) must be bound to a linked VMT."""
     for geometry in geometries:
@@ -715,6 +708,7 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
         geometries = model.geometries()
         _check_geometry_sources(model, geometries)
         rigs = _geometry_rigs(model, geometries)
+        _check_vertex_limits(model, geometries)
         _check_material_slots(geometries, material_names)
         _check_skin_materials(model, materials)
         explicit = _cdmaterials(model, materials)
@@ -726,9 +720,8 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
         paths = {item.key: path.relative_to(qc_path.parent).as_posix() for item, path in geometry}
         settings = _format_settings(output, geometry_format, geometries)
         render = bpy.context.scene.render
-        qc_text = render_qc(model, explicit, paths,
-                            vertex_animation_fps=render.fps / render.fps_base,
-                            up_axis=output.dmx_up_axis)
+        fps = render.fps / render.fps_base
+        qc_text = render_qc(model, explicit, paths, vertex_animation_fps=fps, up_axis=output.dmx_up_axis)
         assets = _plan_assets(model, materials, rigs, nodes, qc_path, game_root)
         flex_sources = _flex_sources(model, settings.geometry_format)
         plan = BuildPlan(
@@ -739,7 +732,8 @@ def plan_model(output: SourceIOPropModelNode, *, check_shared: bool = True,
             trim_weights=settings.trim_weights, material_dirs=explicit,
             direct_issues=_direct_issues(model) if direct else (),
             fit_weight_poses=output.fit_weight_poses if output.compiler_backend in _BUILTIN_BACKENDS else 0,
-            keep_vmts=output.keep_existing_vmts, used_bones=_used_bones(model, geometries, rigs))
+            keep_vmts=output.keep_existing_vmts, used_bones=_used_bones(model, geometries, rigs),
+            vertex_animation_fps=fps)
         if check_shared:
             _check_sibling_outputs(output, plan)
         return plan

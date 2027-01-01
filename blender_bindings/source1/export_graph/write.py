@@ -20,6 +20,11 @@ from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_colle
 from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rule_shapes
 from SourceIO.blender_bindings.source1.model_export.dmx_transform import transform_capture
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
+from SourceIO.blender_bindings.source1.model_export.direct_build import parse_advanced_flex
+from SourceIO.blender_bindings.source1.model_export.model_split import (
+    MODEL_VERTEX_LIMIT, check_piece_keys, expand_model, linked_shapes, piece_advanced_text, piece_entry, piece_path,
+    split_capture, split_report, splittable_keys, whole_entry)
+from SourceIO.blender_bindings.source1.model_export.prop_qc import render_qc
 from SourceIO.blender_bindings.source1.model_export.smd_builder import write_smd
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import SourceIOPropModelNode
 
@@ -84,11 +89,36 @@ def write_assets(assets, cached=frozenset(), keys=(),
             cache.record(path, keys[path])
 
 
-def export_plan(plan: BuildPlan, cache: ExportCache | None = None):
-    export_geometry(plan, cache)
+def export_plan(plan: BuildPlan, cache: ExportCache | None = None) -> tuple[str, ...]:
+    """Write the meshes, materials and QC; returns the compile log lines of geometry written in parts."""
+    pieces, reports = export_geometry(plan, cache)
     write_assets(plan.assets, plan.cached_assets, plan.texture_keys, cache, plan.keep_vmts)
-    write_if_changed(plan.qc_path, plan.qc_text.encode('utf-8'))
+    write_if_changed(plan.qc_path, written_qc(plan, pieces).encode('utf-8'))
     tick()
+    return reports
+
+
+def written_qc(plan: BuildPlan, pieces) -> str:
+    """The plan's QC with each geometry written in parts listed once per part (``plan.qc_text`` lists it once)."""
+    try:
+        model = expand_model(plan.model, pieces)
+    except ValueError as exc:
+        raise GraphBuildError(str(exc)) from exc
+    if model is plan.model:
+        return plan.qc_text
+    paths = {key: path.relative_to(plan.qc_path.parent).as_posix() for key, path in piece_paths(plan, pieces).items()}
+    return render_qc(model, plan.material_dirs, paths, vertex_animation_fps=plan.vertex_animation_fps,
+                     up_axis=plan.up_axis)
+
+
+def piece_paths(plan: BuildPlan, pieces) -> dict[str, Path]:
+    """Geometry key -> written file, parts included (``<basename>_<k>`` next to the first)."""
+    paths = {}
+    for geometry, path in plan.geometry:
+        paths[geometry.key] = path
+        for index in range(2, pieces.get(geometry.key, 1) + 1):
+            paths[replace(geometry, basename=f'{geometry.basename}_{index}').key] = piece_path(path, index)
+    return paths
 
 
 def _check_flex_texts(entries) -> None:
@@ -100,12 +130,14 @@ def _check_flex_texts(entries) -> None:
                                   'removed during export')
 
 
-def _geometry_key(plan: BuildPlan, geometry, entry, joints: bool, advanced_text) -> str:
+def _geometry_key(plan: BuildPlan, geometry, entry, joints: bool, advanced_text, split: bool) -> str:
     """Fingerprint of a mesh's inputs and the export settings that shape it."""
     settings = (plan.geometry_format, plan.encoding_version,
                 plan.model_version, plan.up_axis, plan.model.scale,
                 plan.model.bone_names, plan.model.y_forward_bones, plan.material_names, joints,
                 repr(entry), plan.trim_weights, advanced_text, sorted(plan.used_bones))
+    if split:
+        settings += ('split', MODEL_VERTEX_LIMIT)
     try:
         return geometry_fingerprint(
             geometry, resolve_geometry_rig(geometry.source, geometry.rig), settings)
@@ -115,7 +147,14 @@ def _geometry_key(plan: BuildPlan, geometry, entry, joints: bool, advanced_text)
             f'Geometry {geometry.key!r} changed during export: {exc}') from exc
 
 
-def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool) -> None:
+def _eyeball_materials(plan: BuildPlan, geometry) -> frozenset[str]:
+    return frozenset(eye.material for entry in plan.model.models if entry.geometry.key == geometry.key
+                     for eye in entry.eyeballs)
+
+
+def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool, split: bool) -> tuple[int, str]:
+    """Write the SMD (in parts when ``split`` and it's over the vertex limit); returns the part count and the split
+    report line ('' when whole)."""
     try:
         capture = capture_geometry(
             geometry.source, geometry.rig, material_names=dict(plan.material_names),
@@ -125,13 +164,20 @@ def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool) -> 
         capture = transform_capture(capture, plan.model.scale,
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
-        write_smd(capture, path, joints=joints)
+        pieces = split_capture(capture, first_materials=_eyeball_materials(plan, geometry)) if split else (capture,)
+        check_piece_keys(plan.model, geometry, len(pieces))
+        for index, piece in enumerate(pieces, 1):
+            write_smd(piece, piece_path(path, index), joints=joints)
+        return len(pieces), split_report(geometry.key, capture, pieces) if len(pieces) > 1 else ''
     except (ValueError, TypeError) as exc:
         raise GraphBuildError(
             f'Native SMD {geometry.key!r}: {exc}') from exc
 
 
-def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_text) -> None:
+def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_text,
+                        split: bool) -> tuple[int, str]:
+    """Write the DMX (in parts when ``split`` and it's over the vertex limit, each with the flex settings of its own
+    shapes); returns the part count and the split report line ('' when whole)."""
     source, rig = geometry.source, geometry.rig
     try:
         options = dict(
@@ -153,49 +199,78 @@ def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_t
         capture = transform_capture(capture, plan.model.scale,
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
-        write_dmx(capture, path, encoding_version=plan.encoding_version,
-                  model_version=plan.model_version, entry=entry,
-                  advanced_text=advanced_text,
-                  trim_weights=plan.trim_weights)
+        pieces = (capture,)
+        if split:
+            linked = linked_shapes(entry, parse_advanced_flex(advanced_text) if advanced_text is not None else None)
+            pieces = split_capture(capture, first_materials=_eyeball_materials(plan, geometry), linked=linked)
+        check_piece_keys(plan.model, geometry, len(pieces))
+        if len(pieces) > 1:
+            owner = next(item for item in plan.model.models if item.geometry.key == geometry.key)
+            whole = whole_entry(entry, owner, capture)
+        for index, piece in enumerate(pieces, 1):
+            write_dmx(piece, piece_path(path, index), encoding_version=plan.encoding_version,
+                      model_version=plan.model_version,
+                      entry=piece_entry(whole, piece) if len(pieces) > 1 else entry,
+                      advanced_text=(piece_advanced_text(advanced_text, piece)
+                                     if len(pieces) > 1 and advanced_text is not None else advanced_text),
+                      trim_weights=plan.trim_weights)
         if any(clip.export_sequence for clip in geometry.vertex_animations):
             write_vca_sequences(capture, path.with_suffix(''),
                                 encoding_version=plan.encoding_version,
                                 model_version=plan.model_version)
+        return len(pieces), split_report(geometry.key, capture, pieces) if len(pieces) > 1 else ''
     except (ValueError, TypeError) as exc:
         raise GraphBuildError(
             f'Native DMX {geometry.key!r}: {exc}') from exc
 
 
-def export_geometry(plan: BuildPlan, cache: ExportCache | None = None):
-    """Write the DMX/SMD meshes (with flex data and VCA sequences) only.
+def export_geometry(plan: BuildPlan, cache: ExportCache | None = None) -> tuple[dict[str, int], tuple[str, ...]]:
+    """Write the DMX/SMD meshes (with flex data and VCA sequences) only; returns the part count of every geometry
+    and the compile log lines of those written in parts.
 
     With a ``cache``, meshes whose inputs and settings are unchanged since
-    the last export are skipped.
+    the last export are skipped (their part count comes from the cache).
     """
     entries = {entry.geometry.key: entry
                for entry in plan.model.models + plan.model.flex_entries
                if entry.directive == 'MODEL'}
     _check_flex_texts(entries)
     collision = plan.model.collision
+    splittable = splittable_keys(plan.model)
+    counts, reports = {}, []
     for geometry, path in plan.geometry:
         tick()
         joints = bool(collision and collision.mode == 'JOINTS'
                       and geometry.key == collision.geometry.key)
         entry = entries.get(geometry.key)
+        split = geometry.key in splittable
         advanced_text = (
             advanced_flex_text(bpy.data.texts[entry.flex_controller_source].as_string(), geometry)
             if entry and entry.flex_controller_source else None)
         key = None
+        parts = 1  # the part count the last export recorded for this geometry
         if cache is not None:
-            key = _geometry_key(plan, geometry, entry, joints, advanced_text)
-            if cache.fresh(path, key):
+            key = _geometry_key(plan, geometry, entry, joints, advanced_text, split)
+            parts = cache.entries.get(str(path), {}).get('parts', 1)
+            if all(cache.fresh(piece_path(path, index), key) for index in range(1, parts + 1)):
+                counts[geometry.key] = parts
                 continue
         if plan.geometry_format == 'SMD':
-            _write_smd_geometry(plan, geometry, path, joints)
+            count, report = _write_smd_geometry(plan, geometry, path, joints, split)
         else:
-            _write_dmx_geometry(plan, geometry, path, entry, advanced_text)
+            count, report = _write_dmx_geometry(plan, geometry, path, entry, advanced_text, split)
+        counts[geometry.key] = count
+        if report:
+            reports.append(report)
         if cache is not None:
-            cache.record(path, key)
+            for index in range(1, count + 1):
+                cache.record(piece_path(path, index), key)
+            if count > 1:
+                cache.entries[str(path)]['parts'] = count
+            for index in range(count + 1, parts + 1):  # parts of an earlier, larger split
+                piece_path(path, index).unlink(missing_ok=True)
+                cache.record(piece_path(path, index), None, written=False)
+    return counts, tuple(reports)
 
 
 def export_materials(output: SourceIOPropModelNode,
