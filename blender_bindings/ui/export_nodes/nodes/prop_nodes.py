@@ -166,6 +166,7 @@ class SourceIOPropGeometryNode(_PropNode, Node):
                     else "collection")
         row = layout.row(align=True)
         row.prop(self, "rig")
+        row.operator_context = 'INVOKE_DEFAULT'
         row.operator("sourceio.create_export_skeleton", text="", icon="BONE_DATA").geometry_node = self.name
         layout.prop(self, "basename")
         if not self.basename.strip():

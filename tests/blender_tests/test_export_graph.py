@@ -122,6 +122,54 @@ class ExportGraphTests(unittest.TestCase):
         self.tree.links.new(entry.outputs['Model'], (output or self.output).inputs['Models'])
         return entry
 
+    def test_export_skeleton_only_remaps_relevant_modifiers_in_test_mode(self):
+        control, other = self._head_rig(), self._head_rig()
+        bpy.context.view_layer.objects.active = control
+        bpy.ops.object.mode_set(mode='EDIT')
+        bone = control.data.edit_bones.new('Control')
+        bone.head, bone.tail, bone.use_deform = (0, 0, 0), (0, 1, 0), False
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        body, clothes, unrelated = (self.mesh_node(name) for name in ('body', 'clothes', 'unrelated'))
+        body_mod, clothes_mod, unrelated_mod = (
+            node.obj.modifiers.new('Control rig', 'ARMATURE') for node in (body, clothes, unrelated))
+        body_mod.object = clothes_mod.object = unrelated_mod.object = control
+        extra_mod = clothes.obj.modifiers.new('Other rig', 'ARMATURE')
+        extra_mod.object = other
+        self.tree.nodes.remove(unrelated)
+        group = bpy.data.collections.new('Test geometry')
+        nested = bpy.data.collections.new('Nested geometry')
+        self.addCleanup(bpy.data.collections.remove, group)
+        self.addCleanup(bpy.data.collections.remove, nested)
+        bpy.context.scene.collection.children.link(group)
+        group.children.link(nested)
+        nested.objects.link(clothes.obj)
+        clothes.source_type, clothes.collection, clothes.rig = 'COLLECTION', group, control
+        self.model_entry(body)
+        self.model_entry(clothes, 'clothes')
+
+        area = bpy.context.screen.areas[0]
+        self.addCleanup(setattr, area, 'type', area.type)
+        area.type = 'NODE_EDITOR'
+        area.ui_type = 'sourceio.model_definition'
+        area.spaces.active.pin = True
+        area.spaces.active.node_tree = self.tree
+        with bpy.context.temp_override(area=area, region=next(r for r in area.regions if r.type == 'WINDOW')):
+            for test_meshes in (False, True):
+                with self.subTest(test_meshes=test_meshes):
+                    body.rig = clothes.rig = control
+                    self.assertEqual(bpy.ops.sourceio.create_export_skeleton(
+                        geometry_node=body.name, test_on_meshes=test_meshes), {'FINISHED'})
+                    skeleton = body.rig
+                    self.addCleanup(bpy.data.armatures.remove, skeleton.data)
+                    self.objects.append(skeleton.name)
+                    self.assertEqual(set(skeleton.data.bones.keys()), {'Head'})
+                    self.assertFalse(skeleton.pose.bones['Head'].constraints)
+                    self.assertEqual(clothes.rig, skeleton)
+                    expected = skeleton if test_meshes else control
+                    self.assertEqual((body_mod.object, clothes_mod.object), (expected, expected))
+                    self.assertEqual((extra_mod.object, unrelated_mod.object), (other, control))
+
     def test_external_recipe_provenance_survives_reroutes_and_saved_graphs(self):
         from uuid import UUID
 

@@ -60,10 +60,10 @@ def export_parents(bones: Mapping[str, tuple[str | None, Vector, Vector]],
     return parents
 
 
-def create_export_skeleton(rig, keep_bones: Collection[str] = ()):
+def create_export_skeleton(rig, keep_bones: Collection[str] = (), *, follow_control_rig=False):
     """New armature object with the deform bones of ``rig`` and ``keep_bones``, in a plain hierarchy.
 
-    Names and rest pose are those of the rig; the bones follow it through constraints. The rig is not changed."""
+    Names and rest pose are those of the rig. Pose constraints are optional; the rig is not changed."""
     kept = {bone.name for bone in rig.data.bones if bone.use_deform}
     kept.update(name for name in keep_bones if name in rig.data.bones)
     parents = export_parents(
@@ -91,7 +91,8 @@ def create_export_skeleton(rig, keep_bones: Collection[str] = ()):
         bpy.ops.object.mode_set(mode='OBJECT')
     finally:
         objects.active = active
-    for bone in skeleton.pose.bones:
-        constraint = bone.constraints.new('COPY_TRANSFORMS')
-        constraint.target, constraint.subtarget = rig, bone.name
+    if follow_control_rig:
+        for bone in skeleton.pose.bones:
+            constraint = bone.constraints.new('COPY_TRANSFORMS')
+            constraint.target, constraint.subtarget = rig, bone.name
     return skeleton

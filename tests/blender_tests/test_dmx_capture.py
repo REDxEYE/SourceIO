@@ -495,7 +495,7 @@ class DMXCaptureTests(unittest.TestCase):
             bone.use_deform = name.startswith('DEF')
         edit_bones['root'].use_deform = False
         bpy.ops.object.mode_set(mode='OBJECT')
-        skeleton = create_export_skeleton(control, ('hat',))
+        skeleton = create_export_skeleton(control, ('hat',), follow_control_rig=True)
         self.objects.append(skeleton)
         self.armatures.append(skeleton.data)
         self.assertEqual({bone.name: bone.parent and bone.parent.name for bone in skeleton.data.bones},

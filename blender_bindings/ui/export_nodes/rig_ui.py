@@ -5,7 +5,7 @@ from SourceIO.blender_bindings.source1.export_graph.model import connected_armat
 from SourceIO.blender_bindings.source1.export_graph.rig_graph import (
     create_heel_attachments, create_pole_targets, detect_rig_bones)
 from SourceIO.blender_bindings.source1.model_export.export_skeleton import create_export_skeleton
-from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
+from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, source_objects
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import SourceIOPropGeometryNode
 from SourceIO.blender_bindings.ui.export_nodes.nodes.sfm_rig_nodes import SourceIOSfmIkRigNode
 from .node_operator import ModelTreeOperator
@@ -19,10 +19,19 @@ class SourceIO_OP_CreateExportSkeleton(ModelTreeOperator):
     bl_label = "Create export skeleton"
     bl_description = (
         "For meshes on a control rig (Auto-Rig Pro, Rigify, ...): create an armature with only its deform bones, "
-        "parented to each other in a plain hierarchy, and export the geometry of this rig with it. The control rig "
-        "and the meshes stay as they are. Check the parents of the new armature and edit them if needed")
+        "parented to each other in a plain hierarchy, and export the geometry of this rig with it. "
+        "Check the parents of the new armature and edit them if needed")
 
-    geometry_node: bpy.props.StringProperty(description='Name of the Geometry node whose rig to use')
+    geometry_node: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    follow_control_rig: bpy.props.BoolProperty(
+        name='Follow control rig', options={'SKIP_SAVE'},
+        description='Add Copy Transforms constraints so the export bones follow the control rig pose')
+    test_on_meshes: bpy.props.BoolProperty(
+        name='Test on meshes', options={'SKIP_SAVE'},
+        description='Redirect Armature modifiers on the affected meshes to the export skeleton. Undo restores them')
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
         tree = context.space_data.edit_tree
@@ -44,11 +53,24 @@ class SourceIO_OP_CreateExportSkeleton(ModelTreeOperator):
             self.report({'ERROR'}, f'{rig.name} has only deform bones; it can be exported as it is')
             return {'CANCELLED'}
         nodes = [tree.nodes[name] for name, other in rigs.items() if other == rig]
-        parent_bones = {
-            obj.parent_bone for node in nodes
-            for obj in ((node.obj,) if node.source_type == 'OBJECT' else node.collection.all_objects)
-            if obj.parent == rig and obj.parent_type == 'BONE'}
-        skeleton = create_export_skeleton(rig, parent_bones)
+        objects = {obj for node in nodes
+                   for obj in source_objects(node.obj if node.source_type == 'OBJECT' else node.collection)}
+        parent_bones = {obj.parent_bone for obj in objects if obj.parent == rig and obj.parent_type == 'BONE'}
+        modifiers = []
+        if self.test_on_meshes:
+            for obj in objects:
+                if obj.type != 'MESH':
+                    continue
+                for modifier in obj.modifiers:
+                    if modifier.type != 'ARMATURE' or modifier.object != rig:
+                        continue
+                    if not obj.is_editable or modifier.is_property_readonly('object'):
+                        self.report({'ERROR'}, f'{obj.name}: Armature modifier {modifier.name!r} is not editable')
+                        return {'CANCELLED'}
+                    modifiers.append(modifier)
+        skeleton = create_export_skeleton(rig, parent_bones, follow_control_rig=self.follow_control_rig)
+        for modifier in modifiers:
+            modifier.object = skeleton
         for node in nodes:
             node.rig = skeleton
         for node in tree.nodes:
@@ -58,6 +80,8 @@ class SourceIO_OP_CreateExportSkeleton(ModelTreeOperator):
         bones = skeleton.data.bones
         roots = [bone.name for bone in bones if bone.parent is None]
         message = f'{skeleton.name}: {len(bones)} of {len(rig.data.bones)} bones'
+        if self.test_on_meshes:
+            message += f'; redirected {len(modifiers)} Armature modifiers'
         if len(roots) > 1:
             message += f'; {len(roots)} have no parent, check them: ' + ', '.join(roots[:8])
         if len(bones) > SOURCE_BONE_LIMIT:
