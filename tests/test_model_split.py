@@ -7,9 +7,16 @@ from collections import Counter
 
 import numpy as np
 
+from SourceIO.blender_bindings.source1.model_export.direct_build import AdvancedFlex, FlexControl
+from SourceIO.blender_bindings.source1.model_export.dmx_builder import build_document
 from SourceIO.blender_bindings.source1.model_export.dmx_types import FACE_DTYPE, Capture, Mesh, Shape
 from SourceIO.blender_bindings.source1.model_export.model_split import (
-    MODEL_VERTEX_LIMIT, compiled_vertex_count, moved_faces, split_capture)
+    MODEL_VERTEX_LIMIT, compiled_vertex_count, explicit_entry, moved_faces, piece_advanced, piece_advanced_text,
+    piece_entry, split_capture)
+from SourceIO.blender_bindings.source1.model_export.prop_qc import (
+    FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe, ModelEntryRecipe,
+    VirtualControllerRecipe)
+from SourceIO.library.utils import datamodel_v2 as dm
 
 IDENTITY = ((1., 0., 0., 0.), (0., 1., 0., 0.), (0., 0., 1., 0.), (0., 0., 0., 1.))
 
@@ -175,6 +182,82 @@ class SplitTests(unittest.TestCase):
         names = [tuple(mesh.name for mesh in piece.meshes) for piece in pieces]
         self.assertEqual(sum(name.count('small') for name in names), 1)
         self.assertTrue(all(name for name in names))
+
+
+def _only_shapes(capture, names):
+    """The capture with each mesh keeping only the shapes in ``names`` (a piece without the others)."""
+    return Capture(capture.source_name, tuple(_with_shapes(mesh, tuple(s for s in mesh.shapes if s.name in names))
+                                              for mesh in capture.meshes), capture.rig)
+
+
+def _entry(**flex):
+    return ModelEntryRecipe('body', GeometryRecipe(object(), 'body'), **flex)
+
+
+SHAPES = (('A', lambda x, y: x < 3), ('B', lambda x, y: y < 3), ('A_B', lambda x, y: x < 3 and y < 3))
+
+
+class PieceFlexTests(unittest.TestCase):
+    def setUp(self):
+        self.capture = Capture('g', (grid(6, 6, shapes=SHAPES),), None)
+        self.piece = _only_shapes(self.capture, {'A_B'})
+
+    def test_piece_entry_keeps_rules_of_its_shapes_and_every_control(self):
+        controls = (VirtualControllerRecipe('a'), FlexControllerRecipe('b', ('B',)))
+        rules = tuple(FlexRuleRecipe('grid', name, expression)
+                      for name, expression in (('A', 'a'), ('A_B', 'a * b')))
+        entry = _entry(flex_rule_set=FlexRuleSetRecipe(None, controls, rules))
+        restricted = piece_entry(entry, self.piece)
+        self.assertEqual([c.name for c in restricted.flex_rule_set.controls], ['a', 'b'])
+        self.assertEqual(restricted.flex_rule_set.controls[1].raw_names, ())
+        self.assertEqual([(r.object_name, r.shape_name) for r in restricted.flex_rule_set.rules], [('grid', 'A_B')])
+
+    def test_piece_entry_drops_controllers_without_raw_names(self):
+        entry = _entry(flex_controllers=(FlexControllerRecipe('a', ('A',)), FlexControllerRecipe('ab', ('A_B',)),
+                                         FlexControllerRecipe('free', (), wrinkle_scales=())))
+        restricted = piece_entry(entry, self.piece)
+        self.assertEqual([c.name for c in restricted.flex_controllers], ['ab', 'free'])
+
+    def test_automatic_corrective_rule_survives_missing_part(self):
+        entry = explicit_entry(_entry(), self.capture)
+        self.assertIsNotNone(entry.flex_rule_set)
+        document = build_document(self.piece, encoding_version=5, model_version=18,
+                                  entry=piece_entry(entry, self.piece))
+        names = {control.name for control in document.root['combinationOperator']['controls']}
+        self.assertLessEqual({'A', 'B'}, names)
+
+    def test_explicit_entry_keeps_an_entry_with_its_own_flex_settings(self):
+        entry = _entry(flex_controllers=(FlexControllerRecipe('a', ('A',)),))
+        self.assertIs(explicit_entry(entry, self.capture), entry)
+
+    def test_piece_advanced_text_drops_absent_targets(self):
+        other = Mesh('other', *[getattr(self.capture.meshes[0], f) for f in (
+            'matrix_world', 'parent', 'parent_type', 'parent_bone', 'positions', 'faces', 'materials', 'weights',
+            'shapes')])
+        full = Capture('g', (self.capture.meshes[0], other), None)
+        entry = _entry(flex_rule_set=FlexRuleSetRecipe(None, (FlexControllerRecipe('a', (), wrinkle_scales=()),), tuple(
+            FlexRuleRecipe(mesh, name, 'a') for mesh in ('grid', 'other') for name in ('A', 'B', 'A_B'))))
+        text = dm.dump(build_document(full, encoding_version=4, model_version=18, entry=entry),
+                       encoding='keyvalues2')
+        piece = Capture('g', (_only_shapes(self.capture, {'A_B'}).meshes[0],), None)
+        restricted = piece_advanced_text(text, piece)
+        operator = dm.parse(restricted).root['combinationOperator']
+        targets = {target.name: [rule.name for rule in target['deltaStates']] for target in operator['targets']}
+        self.assertEqual(targets, {'grid': ['A_B']})
+        build_document(piece, encoding_version=5, model_version=18,
+                       entry=_entry(flex_controller_source='flex'), advanced_text=restricted)
+
+    def test_piece_advanced_drops_absent_targets(self):
+        advanced = AdvancedFlex(
+            (FlexControl('a', ('A',)), FlexControl('ab', ('A_B',))), ((('A',), ('B',)),),
+            (('rules', 'grid', (('expression', 'A', 'a'), ('expression', 'A_B', 'ab'), ('local', 'v', 'a'))),
+             ('mesh', 'other', ())))
+        restricted = piece_advanced(advanced, self.piece)
+        # 'a' lost its raw name but the kept local rule still reads it
+        self.assertEqual([(c.name, c.raw) for c in restricted.controls], [('a', ()), ('ab', ('A_B',))])
+        self.assertEqual(restricted.dominators, ())
+        self.assertEqual(restricted.targets,
+                         (('rules', 'grid', (('expression', 'A_B', 'ab'), ('local', 'v', 'a'))),))
 
 
 if __name__ == '__main__':

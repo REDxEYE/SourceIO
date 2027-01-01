@@ -7,11 +7,16 @@ capture first, each piece keeps only the shapes that move it.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import replace
 
 import numpy as np
 
+from .direct_build import AdvancedFlex
+from .dmx_flex import _automatic_underscore_rules
 from .dmx_types import Capture, Mesh, Shape, shape_normal_delta
+from .prop_qc import FlexControllerRecipe, ModelEntryRecipe
 
 # studiomdl cuts a model once its vertices (unique mesh/material/vertex/normal/UV corners) reach MAXSTUDIOVERTS / 3
 # = 21845 (measured with pylib); a piece may hold one less.
@@ -166,3 +171,139 @@ def split_capture(capture: Capture, limit: int = MODEL_VERTEX_LIMIT,
                 meshes.append(_piece_mesh(mesh, chosen, faces.moves[index]))
         result.append(replace(capture, meshes=tuple(meshes)))
     return tuple(result)
+
+
+def _piece_shapes(piece: Capture) -> dict[str, set[str]]:
+    """Shape names of each mesh of a piece."""
+    return {mesh.name: {shape.name for shape in mesh.shapes} for mesh in piece.meshes}
+
+
+def explicit_entry(entry: ModelEntryRecipe, capture: Capture) -> ModelEntryRecipe:
+    """``entry`` with the flex rules the DMX writer would derive from the whole capture's underscore names
+    (``A_B`` correctives) made explicit, so a piece holding ``A_B`` without ``A`` still declares ``A``; unchanged when
+    it has flex settings of its own or there is nothing to derive."""
+    rules = _automatic_underscore_rules(capture, entry)
+    return entry if rules is None else replace(entry, flex_rule_set=rules)
+
+
+def _kept_raw(control, names: set[str]):
+    pairs = [(raw, scale) for raw, scale in zip(control.raw_names, control.wrinkle_scales or (0.0,) * len(
+        control.raw_names)) if raw in names]
+    return replace(control, raw_names=tuple(raw for raw, _ in pairs),
+                   wrinkle_scales=tuple(scale for _, scale in pairs))
+
+
+def piece_entry(entry: ModelEntryRecipe | None, piece: Capture) -> ModelEntryRecipe | None:
+    """``entry``'s flex settings restricted to the shapes of ``piece``: rules only for its (mesh, shape) targets,
+    controllers without raw names of other shapes. A direct controller left with none is dropped; the controls of a
+    rule set are all kept, as its expressions may read any of them. Advanced flex Text: ``piece_advanced_text``."""
+    if entry is None:
+        return None
+    shapes = _piece_shapes(piece)
+    names = set().union(*shapes.values()) if shapes else set()
+    controllers = tuple(_kept_raw(control, names) for control in entry.flex_controllers
+                        if not control.raw_names or set(control.raw_names) & names)
+    rule_set = entry.flex_rule_set
+    if rule_set is not None:
+        rule_set = replace(
+            rule_set,
+            controls=tuple(_kept_raw(control, names) if isinstance(control, FlexControllerRecipe) else control
+                           for control in rule_set.controls),
+            rules=tuple(rule for rule in rule_set.rules if rule.shape_name in shapes.get(rule.object_name, ())))
+    return replace(entry, flex_controllers=controllers, flex_rule_set=rule_set)
+
+
+def drop_flex_targets(document, dropped: Mapping[str, set[str]], dropped_names: set[str],
+                      meshes: set[str] | None = None) -> None:
+    """Remove flex rules and raw controls from an advanced flex document (its ``combinationOperator``).
+
+    ``dropped``: mesh name -> shapes whose rules go; ``dropped_names``: shapes no mesh keeps (raw controls and
+    domination rules naming them go; a control left without raw names goes unless an expression reads it);
+    ``meshes``: when given, targets of other meshes go too."""
+    from SourceIO.library.utils import datamodel_v2 as dm
+
+    operator = document.root['combinationOperator']
+    expressions = []
+    targets = []
+    for target in operator['targets']:
+        if meshes is not None and target.name not in meshes:
+            continue
+        targets.append(target)
+        if target.dm_type != 'DmeFlexRules':
+            continue
+        rules = target['deltaStates']
+        weights = target['deltaStateWeights']
+        if len(rules) != len(weights):
+            raise ValueError(f'Advanced flex rules for {target.name!r} have mismatched weights')
+        keep = [i for i, rule in enumerate(rules) if rule.name not in dropped.get(target.name, ())]
+        target['deltaStates'] = dm.ElementArray(rules[i] for i in keep)
+        target['deltaStateWeights'] = dm.Vector2Array([weights[i] for i in keep])
+        expressions.extend(rule.get('expr', '') for rule in target['deltaStates'])
+    if meshes is not None:
+        operator['targets'] = dm.ElementArray(targets)
+    expression_text = ' '.join(expr for expr in expressions if isinstance(expr, str))
+    keep_controls = []
+    for index, control in enumerate(operator['controls']):
+        raw, scales = control['rawControlNames'], control['wrinkleScales']
+        if len(raw) != len(scales):
+            raise ValueError(f'Advanced flex control {control.name!r} has mismatched wrinkle scales')
+        pairs = [(name, scale) for name, scale in zip(raw, scales) if name not in dropped_names]
+        if raw and not pairs and not re.search(rf'\b{re.escape(control.name)}\b', expression_text):
+            continue
+        keep_controls.append(index)
+        if len(pairs) != len(raw):
+            control['rawControlNames'] = dm.StringArray([name for name, _ in pairs])
+            control['wrinkleScales'] = dm.FloatArray([scale for _, scale in pairs])
+    controls = operator['controls']
+    if len(keep_controls) != len(controls):
+        operator['controls'] = dm.ElementArray(controls[i] for i in keep_controls)
+        for field in ('controlValues', 'controlValuesLagged'):
+            if field in operator:
+                values = operator[field]
+                if len(values) != len(controls):
+                    raise ValueError(f'Advanced flex Text {field} must match its controls')
+                operator[field] = dm.Vector3Array([values[i] for i in keep_controls])
+    if 'dominators' in operator:
+        operator['dominators'] = dm.ElementArray(
+            rule for rule in operator['dominators']
+            if not dropped_names.intersection((*rule['dominators'], *rule['suppressed'])))
+
+
+def piece_advanced_text(text: str, piece: Capture) -> str:
+    """An advanced flex Text restricted to the meshes and shapes of ``piece`` (see ``drop_flex_targets``)."""
+    from SourceIO.library.utils import datamodel_v2 as dm
+
+    document = dm.parse(text)
+    shapes = _piece_shapes(piece)
+    kept = set().union(*shapes.values()) if shapes else set()
+    operator = document.root['combinationOperator']
+    dropped = {target.name: {rule.name for rule in target['deltaStates']} - shapes.get(target.name, set())
+               for target in operator['targets'] if target.dm_type == 'DmeFlexRules'}
+    named = {name for control in operator['controls'] for name in control['rawControlNames']}
+    drop_flex_targets(document, dropped, named - kept, meshes=set(shapes))
+    return dm.dump(document, encoding='keyvalues2')
+
+
+def piece_advanced(advanced: AdvancedFlex, piece: Capture) -> AdvancedFlex:
+    """The direct route's parsed advanced flex, restricted like ``piece_advanced_text``; local-variable rules stay."""
+    shapes = _piece_shapes(piece)
+    kept = set().union(*shapes.values()) if shapes else set()
+    targets = []
+    for kind, mesh, rules in advanced.targets:
+        if mesh not in shapes:
+            continue
+        targets.append((kind, mesh, tuple(rule for rule in rules
+                                          if rule[0] == 'local' or rule[1] in shapes[mesh])))
+    expression_text = ' '.join(rule[2] for _, _, rules in targets for rule in rules)
+    controls = []
+    for control in advanced.controls:
+        scales = control.wrinkle_scales or (0.0,) * len(control.raw)
+        pairs = [(raw, scale) for raw, scale in zip(control.raw, scales) if raw in kept]
+        if control.raw and not pairs and not re.search(rf'\b{re.escape(control.name)}\b', expression_text):
+            continue
+        controls.append(replace(control, raw=tuple(raw for raw, _ in pairs),
+                                wrinkle_scales=tuple(scale for _, scale in pairs) if control.wrinkle_scales else ()))
+    named = {raw for control in advanced.controls for raw in control.raw}
+    gone = named - kept
+    dominators = tuple(rule for rule in advanced.dominators if not gone.intersection((*rule[0], *rule[1])))
+    return AdvancedFlex(tuple(controls), dominators, tuple(targets))

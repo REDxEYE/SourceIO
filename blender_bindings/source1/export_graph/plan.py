@@ -19,6 +19,7 @@ from SourceIO.blender_bindings.source1.model_export.dmx_builder import validate_
 from SourceIO.blender_bindings.source1.model_export.geometry_capture import export_shape_keys
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, validate_geometry_weights
 from SourceIO.blender_bindings.source1.model_export.material_assets import MaterialRecipe
+from SourceIO.blender_bindings.source1.model_export.model_split import drop_flex_targets
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import (
     JiggleBoneRecipe, expand_jiggle_chains, render_vrd)
 from SourceIO.blender_bindings.source1.model_export.procedural_constraints import render_aims, render_axis_interp
@@ -172,51 +173,10 @@ def omit_muted_entry_flexes(entry):
 
 
 def _filter_advanced_flex(document, geometry):
-    from SourceIO.library.utils import datamodel_v2 as dm
-
     muted = _muted_flex_names(geometry)
     if not any(muted.values()):
         return
-    muted_names = set().union(*muted.values()) - set(flex_shape_names(geometry))
-    operator = document.root['combinationOperator']
-    expressions = []
-    for target in operator['targets']:
-        if target.dm_type != 'DmeFlexRules':
-            continue
-        rules = target['deltaStates']
-        weights = target['deltaStateWeights']
-        if len(rules) != len(weights):
-            raise ValueError(f'Advanced flex rules for {target.name!r} have mismatched weights')
-        keep = [i for i, rule in enumerate(rules) if rule.name not in muted.get(target.name, ())]
-        target['deltaStates'] = dm.ElementArray(rules[i] for i in keep)
-        target['deltaStateWeights'] = dm.Vector2Array([weights[i] for i in keep])
-        expressions.extend(rule.get('expr', '') for rule in target['deltaStates'])
-    expression_text = ' '.join(expr for expr in expressions if isinstance(expr, str))
-    keep_controls = []
-    for index, control in enumerate(operator['controls']):
-        raw, scales = control['rawControlNames'], control['wrinkleScales']
-        if len(raw) != len(scales):
-            raise ValueError(f'Advanced flex control {control.name!r} has mismatched wrinkle scales')
-        pairs = [(name, scale) for name, scale in zip(raw, scales) if name not in muted_names]
-        if raw and not pairs and not re.search(rf'\b{re.escape(control.name)}\b', expression_text):
-            continue
-        keep_controls.append(index)
-        if len(pairs) != len(raw):
-            control['rawControlNames'] = dm.StringArray([name for name, _ in pairs])
-            control['wrinkleScales'] = dm.FloatArray([scale for _, scale in pairs])
-    controls = operator['controls']
-    if len(keep_controls) != len(controls):
-        operator['controls'] = dm.ElementArray(controls[i] for i in keep_controls)
-        for field in ('controlValues', 'controlValuesLagged'):
-            if field in operator:
-                values = operator[field]
-                if len(values) != len(controls):
-                    raise ValueError(f'Advanced flex Text {field} must match its controls')
-                operator[field] = dm.Vector3Array([values[i] for i in keep_controls])
-    if 'dominators' in operator:
-        operator['dominators'] = dm.ElementArray(
-            rule for rule in operator['dominators']
-            if not muted_names.intersection((*rule['dominators'], *rule['suppressed'])))
+    drop_flex_targets(document, muted, set().union(*muted.values()) - set(flex_shape_names(geometry)))
 
 
 def advanced_flex_text(text, geometry):
