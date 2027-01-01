@@ -105,15 +105,12 @@ def _foreach(items, name: str, dtype, width: int = 1) -> np.ndarray:
 
 
 def _triangle_loops(mesh, label: str):
-    """Loop triangles of ``mesh``: vertices, loops, polygon index and normal."""
+    """Calculate the loop triangles and require at least one exportable face."""
     mesh.calc_loop_triangles()
     triangles = mesh.loop_triangles
     if not triangles:
         raise ValueError(f'{label!r} has no exportable faces')
-    return (_foreach(triangles, 'vertices', np.int64, 3),
-            _foreach(triangles, 'loops', np.int64, 3),
-            _foreach(triangles, 'polygon_index', np.int64),
-            _foreach(triangles, 'normal', np.float32, 3))
+    return triangles
 
 
 def _generated_uvs(positions, vertices, normals):
@@ -162,10 +159,10 @@ def _loop_tangents(mesh, uv, positions, vertices, loops, normals, coords):
 
 def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
             label: str, balance_group: str | None = None, *, rigid_bone: str | None = None,
-            include_tangents=False, include_material_keys=False):
+            include_tangents=False, include_material_keys=False, include_loop_order=False):
     """Evaluate positions, triangles, weights and balance of ``obj``.
 
-    Also returns the loop indices of every triangle, shape (triangles, 3).
+    Also returns the loop indices of every triangle and, if requested, the vertex order of the mesh loops.
     """
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh(preserve_all_data_layers=True,
@@ -173,8 +170,10 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
     if mesh is None:
         raise ValueError(f'{label!r} cannot be evaluated as a mesh')
     try:
-        vertices, loops, polygons, triangle_normals = _triangle_loops(
-            mesh, label)
+        triangles = _triangle_loops(mesh, label)
+        vertices = _foreach(triangles, 'vertices', np.int64, 3)
+        loops = _foreach(triangles, 'loops', np.int64, 3)
+        polygons = _foreach(triangles, 'polygon_index', np.int64)
         coordinates = _foreach(mesh.vertices, 'co', np.float32, 3)
         positions = _frozen(coordinates)
         normals = _foreach(mesh.corner_normals, 'vector', np.float32, 3)
@@ -186,7 +185,7 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
                 tangents = _loop_tangents(mesh, uv, positions, vertices, loops, normals, coords)
         else:
             coords = _generated_uvs(coordinates.astype(np.float64), vertices,
-                                    triangle_normals)
+                                    _foreach(triangles, 'normal', np.float32, 3))
         # Slots past the end (and empty slots) export without a material.
         slots = [slot.material for slot in obj.material_slots]
         slot_names = tuple(material_names.get(material.name, material.name)
@@ -206,15 +205,21 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
             # Every vertex follows the parent bone, whatever the vertex groups say.
             weights = (((rigid_bone, 1.0),),) * len(mesh.vertices)
         elif rig_bones is not None:
-            groups = {group.index: group.name for group in obj.vertex_groups}
-            weights = tuple(
-                tuple(sorted((groups[item.group], item.weight)
-                             for item in vertex.groups
-                             if item.weight > 0
-                             and groups.get(item.group) in rig_bones))
-                for vertex in mesh.vertices)
-            missing = [index for index, assigned in enumerate(weights)
-                       if not assigned]
+            groups = {group.index: group.name for group in obj.vertex_groups if group.name in rig_bones}
+            name_for_group = groups.get
+            rows = []
+            missing = []
+            for vertex in mesh.vertices:
+                row = []
+                for item in vertex.groups:
+                    if (name := name_for_group(item.group)) is not None and (weight := item.weight) > 0:
+                        row.append((name, weight))
+                if row:
+                    row.sort()
+                else:
+                    missing.append(len(rows))
+                rows.append(tuple(row))
+            weights = tuple(rows)
             if (missing and len(missing) == len(weights) and obj.parent_type == 'BONE'
                     and obj.parent_bone in rig_bones):
                 # Rigid bone parenting: every vertex follows the parent bone.
@@ -237,20 +242,29 @@ def _sample(obj, depsgraph, material_names: Mapping[str, str], rig_bones,
             balance = tuple(next((item.weight for item in vertex.groups
                                   if item.group == group.index), 0.0)
                             for vertex in mesh.vertices)
-        return positions, faces, slot_names, weights, loops, balance, tangents, slot_keys
+        order = _loop_vertex_order(mesh) if include_loop_order else None
+        return positions, faces, slot_names, weights, loops, balance, tangents, slot_keys, order
     finally:
         evaluated.to_mesh_clear()
 
 
+def _loop_vertex_order(mesh):
+    # Raw attribute: mesh.loops computes vertex_index one loop at a time.
+    if mesh.loops:
+        return _foreach(mesh.attributes['.corner_vert'].data, 'value', np.int32)
+    return np.empty(0, dtype=np.int32)
+
+
 def _sample_loops(obj, depsgraph, label: str):
-    """Vertex count and loop indices of every triangle, shape (triangles, 3)."""
+    """Vertex count, triangle loop indices and loop vertex order at bind pose."""
     evaluated = obj.evaluated_get(depsgraph)
     mesh = evaluated.to_mesh(preserve_all_data_layers=True,
                              depsgraph=depsgraph)
     if mesh is None:
         raise ValueError(f'{label!r} cannot be evaluated as a mesh')
     try:
-        return len(mesh.vertices), _triangle_loops(mesh, label)[1]
+        return (len(mesh.vertices), _foreach(_triangle_loops(mesh, label), 'loops', np.int64, 3),
+                _loop_vertex_order(mesh))
     finally:
         evaluated.to_mesh_clear()
 
@@ -297,10 +311,7 @@ def _sample_shape(obj, depsgraph, label: str):
     try:
         positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
         mesh.vertices.foreach_get('co', positions)
-        order = np.empty(len(mesh.loops), dtype=np.int32)
-        if len(order):  # A mesh without faces has no such attribute.
-            # Raw attribute: mesh.loops computes vertex_index one loop at a time.
-            mesh.attributes['.corner_vert'].data.foreach_get('value', order)
+        order = _loop_vertex_order(mesh)
         normals = np.empty(len(mesh.corner_normals) * 3, dtype=np.float32)
         mesh.corner_normals.foreach_get('vector', normals)
         return positions.reshape(-1, 3), normals.reshape(-1, 3), order
@@ -400,12 +411,10 @@ def _capture_mesh(obj, depsgraph, material_names, rig_bones,
         parent_bone = obj.parent_bone if parent_type == 'BONE' else None
         if rigid := rigid_parent(obj):
             parent, parent_type, parent_bone = rigid[0].name, 'BONE', rigid[1]
-        positions, faces, materials, weights, base_loops, balance, tangents, slot_keys = _sample(
+        positions, faces, materials, weights, base_loops, balance, tangents, slot_keys, base_order = _sample(
             source, depsgraph, material_names, rig_bones, obj.name,
             balance_group, rigid_bone=parent_bone if rigid else None, include_tangents=include_tangents,
-            include_material_keys=include_material_keys)
-        if shape_names:
-            _, _, base_order = _sample_shape(source, depsgraph, obj.name)
+            include_material_keys=include_material_keys, include_loop_order=bool(shape_names))
         shapes = []
         for name in shape_names:
             key = data.shape_keys.key_blocks[name]
@@ -598,13 +607,11 @@ def capture_vertex_animations(
             baselines = {}
             for mesh in capture.meshes:
                 sample_object = sample_objects[mesh.name]
-                vertex_count, base_loops = _sample_loops(
+                vertex_count, base_loops, base_order = _sample_loops(
                     sample_object, depsgraph, mesh.name)
                 if vertex_count != len(mesh.positions):
                     raise ValueError(f'{mesh.name!r} has an unrepresentable '
                                      'vertex animation bind vertex count')
-                base_order = _sample_shape(sample_object, depsgraph,
-                                           mesh.name)[2]
                 baselines[mesh.name] = base_loops, base_order
             for clip in ranges:
                 frames = {mesh.name: [] for mesh in capture.meshes}
