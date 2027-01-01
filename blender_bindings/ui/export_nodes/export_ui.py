@@ -8,7 +8,7 @@ import bpy
 
 from SourceIO.blender_bindings.source1.export_graph.compile import (
     compile_plan, hlmv_flex_warning, preview_text, write_compile_log)
-from SourceIO.blender_bindings.source1.export_graph.model import bone_table_text, model_outputs, output_rigs
+from SourceIO.blender_bindings.source1.export_graph.model import bone_table_text, output_rigs
 from SourceIO.blender_bindings.source1.export_graph.plan import (
     flex_shape_names, model_cache, plan_model, root, store_direct_issues)
 from SourceIO.blender_bindings.source1.export_graph.progress import export_progress
@@ -255,10 +255,10 @@ class SourceIO_OP_GenerateBoneTable(bpy.types.Operator):
         if getattr(node, 'bl_idname', '') != 'SourceIOBoneRenameNode':
             self.report({'ERROR'}, 'Select a bone rename table node')
             return {'CANCELLED'}
-        outputs = model_outputs(tree, node)
+        outputs = [output for output in tree.nodes
+                   if output.inputs.get('Models') and output.inputs.get('Bone names') and node in upstream_nodes(output)]
         if not outputs:
-            self.report({'ERROR'},
-                        'Connect the table to a Source 1 model output first')
+            self.report({'ERROR'}, 'Connect the table to a model output first')
             return {'CANCELLED'}
         rigs = []
         resolver = GraphResolver()
