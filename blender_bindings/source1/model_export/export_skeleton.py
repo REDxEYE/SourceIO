@@ -60,6 +60,28 @@ def export_parents(bones: Mapping[str, tuple[str | None, Vector, Vector]],
     return parents
 
 
+def driver_bones(objects, rig) -> set[str]:
+    """Bones of ``rig`` that unmuted shape-key drivers of ``objects`` read, with the parent of each bone read
+    in local space, which the driver measures against."""
+    found = set()
+    for obj in objects:
+        keys = obj.data.shape_keys if obj.type == 'MESH' else None
+        if keys is None or keys.animation_data is None:
+            continue
+        for curve in keys.animation_data.drivers:
+            if curve.mute:
+                continue
+            for variable in curve.driver.variables:
+                for target in variable.targets:
+                    bone = rig.data.bones.get(target.bone_target) if target.id == rig else None
+                    if bone is None:
+                        continue
+                    found.add(bone.name)
+                    if variable.type == 'TRANSFORMS' and target.transform_space == 'LOCAL_SPACE' and bone.parent:
+                        found.add(bone.parent.name)
+    return found
+
+
 def create_export_skeleton(rig, keep_bones: Collection[str] = (), *, follow_control_rig=False):
     """New armature object with the deform bones of ``rig`` and ``keep_bones``, in a plain hierarchy.
 

@@ -4,7 +4,7 @@ import bpy
 from SourceIO.blender_bindings.source1.export_graph.model import connected_armature, model_outputs
 from SourceIO.blender_bindings.source1.export_graph.rig_graph import (
     create_heel_attachments, create_pole_targets, detect_rig_bones)
-from SourceIO.blender_bindings.source1.model_export.export_skeleton import create_export_skeleton
+from SourceIO.blender_bindings.source1.model_export.export_skeleton import create_export_skeleton, driver_bones
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig, source_objects
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import SourceIOPropGeometryNode
 from SourceIO.blender_bindings.ui.export_nodes.nodes.sfm_rig_nodes import SourceIOSfmIkRigNode
@@ -68,7 +68,8 @@ class SourceIO_OP_CreateExportSkeleton(ModelTreeOperator):
                         self.report({'ERROR'}, f'{obj.name}: Armature modifier {modifier.name!r} is not editable')
                         return {'CANCELLED'}
                     modifiers.append(modifier)
-        skeleton = create_export_skeleton(rig, parent_bones, follow_control_rig=self.follow_control_rig)
+        skeleton = create_export_skeleton(rig, parent_bones | driver_bones(objects, rig),
+                                          follow_control_rig=self.follow_control_rig)
         for modifier in modifiers:
             modifier.object = skeleton
         for node in nodes:

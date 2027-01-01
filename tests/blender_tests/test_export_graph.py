@@ -170,6 +170,44 @@ class ExportGraphTests(unittest.TestCase):
                     self.assertEqual((body_mod.object, clothes_mod.object), (expected, expected))
                     self.assertEqual((extra_mod.object, unrelated_mod.object), (other, control))
 
+    def test_export_skeleton_keeps_the_bones_that_shape_key_drivers_read(self):
+        control = self._head_rig()
+        bpy.context.view_layer.objects.active = control
+        bpy.ops.object.mode_set(mode='EDIT')
+        head = control.data.edit_bones['Head']
+        for name, parent in (('Lever', head), ('Control', 'Lever'), ('Aim', head), ('Muted', head), ('Unused', head)):
+            bone = control.data.edit_bones.new(name)
+            bone.head, bone.tail, bone.use_deform = (4, 0, 1), (4, 0, 2), False
+            bone.parent = control.data.edit_bones[parent] if isinstance(parent, str) else parent
+        bpy.ops.object.mode_set(mode='OBJECT')
+        body = self.mesh_node('body')
+        body.obj.modifiers.new('Control rig', 'ARMATURE').object = control
+        body.obj.shape_key_add(name='Basis')
+        for shape, bone, space, mute in (('Local', 'Control', 'LOCAL_SPACE', False),
+                                         ('World', 'Aim', 'WORLD_SPACE', False), ('Off', 'Muted', 'LOCAL_SPACE', True)):
+            curve = body.obj.shape_key_add(name=shape).driver_add('value')
+            curve.mute = mute
+            variable = curve.driver.variables.new()
+            variable.type = 'TRANSFORMS'
+            target = variable.targets[0]
+            target.id, target.bone_target, target.transform_space = control, bone, space
+        self.model_entry(body)
+
+        area = bpy.context.screen.areas[0]
+        self.addCleanup(setattr, area, 'type', area.type)
+        area.type = 'NODE_EDITOR'
+        area.ui_type = 'sourceio.model_definition'
+        area.spaces.active.pin = True
+        area.spaces.active.node_tree = self.tree
+        with bpy.context.temp_override(area=area, region=next(r for r in area.regions if r.type == 'WINDOW')):
+            self.assertEqual(bpy.ops.sourceio.create_export_skeleton(geometry_node=body.name), {'FINISHED'})
+        skeleton = body.rig
+        self.addCleanup(bpy.data.armatures.remove, skeleton.data)
+        self.objects.append(skeleton.name)
+        # The local read keeps its parent too; a world read needs no parent, and muted drivers count for nothing.
+        self.assertEqual(set(skeleton.data.bones.keys()), {'Head', 'Lever', 'Control', 'Aim'})
+        self.assertEqual(skeleton.data.bones['Control'].parent.name, 'Lever')
+
     def test_external_recipe_provenance_survives_reroutes_and_saved_graphs(self):
         from uuid import UUID
 

@@ -224,6 +224,9 @@ def draw_driver_toggle(node, layout) -> None:
     layout.prop(node, "driver_object")
     if node.driver_error:
         layout.label(text=node.driver_error, icon='ERROR')
+    if hasattr(bpy.types, 'SOURCEIO_KINORA_OT_generate_drivers'):
+        op = layout.operator('sourceio_kinora.generate_drivers', icon='DRIVER')
+        op.tree_name, op.flex_rules_node = node.id_data.name, node.name
 
 
 class SOURCEIO_OT_refresh_flex_drivers(bpy.types.Operator):
