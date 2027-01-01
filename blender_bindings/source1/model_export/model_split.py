@@ -95,20 +95,23 @@ def _morton(centres: np.ndarray) -> np.ndarray:
 
 
 def _face_order(capture: Capture, faces: _Faces, first_materials: frozenset[str]) -> tuple[np.ndarray, np.ndarray]:
-    """Face order: first-material faces first, then faces grouped by the shapes that move them, in space within a
-    group; and the first-material mask."""
+    """Face order: first-material faces first; then per mesh, faces grouped by the rarest shape that moves them (a
+    local shape's faces end up together, whatever larger shapes also move them), static faces last (they fill the
+    last pieces, which then need no flex keys), in space within a group. Also returns the first-material mask.
+
+    Shapes that move most of the mesh land in every piece whatever the order; on a body with 136 shapes (23 moving
+    over half of it) this order gave 465 flex keys over 9 pieces, grouping by the exact set of shapes 544."""
     first = np.concatenate([
         np.isin(mesh.faces['material'], [index for index, name in enumerate(mesh.materials)
                                          if name in first_materials])
         for mesh in capture.meshes])
-    signatures = np.concatenate([
-        np.array([bytes(row) for row in np.packbits(flags, axis=1)], dtype=object)
-        if flags.shape[1] else np.full(len(flags), b'', dtype=object)
+    rarest = np.concatenate([
+        np.where(flags.any(axis=1), np.where(flags, flags.mean(axis=0), 2.0).argmin(axis=1), flags.shape[1])
+        if flags.shape[1] else np.zeros(len(flags), dtype=np.int64)
         for flags in faces.moves])
-    _, signature_ids = np.unique(signatures.astype(bytes), return_inverse=True)
     centres = np.concatenate([np.asarray(mesh.positions, dtype=np.float64)[mesh.faces['vertices']].mean(axis=1)
                               for mesh in capture.meshes])
-    return np.lexsort((_morton(centres), signature_ids, faces.mesh, ~first)), first
+    return np.lexsort((_morton(centres), rarest, faces.mesh, ~first)), first
 
 
 def _piece_mesh(mesh: Mesh, face_indices: np.ndarray, moves: np.ndarray) -> Mesh:

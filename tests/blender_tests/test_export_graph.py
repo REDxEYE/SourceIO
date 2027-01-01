@@ -5250,17 +5250,14 @@ class ExportGraphTests(unittest.TestCase):
                 log = compile_plan(plan)
                 self.assertNotIn('cutting into multiple models', log)
                 # 25,600 grid vertices, plus the ones on the border of the moving regions
+                # Both moving regions fit the first part; the second holds only static faces, so no flex keys
                 self.assertRegex(log, r'Split: big -> 2 parts \(2[5-6],\d{3} vertices, limit 21,844\); '
-                                      r'flex keys 2 -> 3')
+                                      r'flex keys 2 -> 2')
                 if backend == 'BUILTIN':
                     qc = plan.qc_path.read_text()
                     self.assertIn('$model "studio" "big.dmx"', qc)
                     self.assertIn('$model "studio_2" "big_2.dmx"', qc)
-                flexes = self._mesh_flexes(plan)
-                self.assertEqual(len(flexes), 2)
-                # Each piece carries only the shapes that move it: fewer keys than 2 pieces x 2 shapes
-                self.assertLess(sum(map(len, flexes)), 4)
-                self.assertEqual(set().union(*map(set, flexes)), {'left', 'top'})
+                self.assertEqual([sorted(flexes) for flexes in self._mesh_flexes(plan)], [['left', 'top'], []])
 
     def test_oversized_bodygroup_option_is_refused(self):
         bodygroup = self.tree.nodes.new('SourceIOPropBodygroupNode')
