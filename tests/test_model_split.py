@@ -11,8 +11,8 @@ from SourceIO.blender_bindings.source1.model_export.direct_build import Advanced
 from SourceIO.blender_bindings.source1.model_export.dmx_builder import build_document
 from SourceIO.blender_bindings.source1.model_export.dmx_types import FACE_DTYPE, Capture, Mesh, Shape
 from SourceIO.blender_bindings.source1.model_export.model_split import (
-    MODEL_VERTEX_LIMIT, compiled_vertex_count, explicit_entry, moved_faces, piece_advanced, piece_advanced_text,
-    piece_entry, split_capture)
+    MODEL_VERTEX_LIMIT, compiled_vertex_count, explicit_entry, linked_shapes, moved_faces, piece_advanced,
+    piece_advanced_text, piece_entry, piece_flex, split_capture)
 from SourceIO.blender_bindings.source1.model_export.prop_qc import (
     FlexControllerRecipe, FlexRuleRecipe, FlexRuleSetRecipe, GeometryRecipe, ModelEntryRecipe,
     VirtualControllerRecipe)
@@ -174,6 +174,16 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(eye_count(pieces[0]), eye_faces)
         self.assertTrue(all(eye_count(piece) == 0 for piece in pieces[1:]))
 
+    def test_linked_shapes_stay_together(self):
+        # A two-way slider: 'down' and 'up' move opposite ends; every part with one gets both
+        mesh = grid(40, 100, shapes=(('down', lambda x, y: x < 10), ('up', lambda x, y: x >= 90)))
+        pieces = split_capture(Capture('g', (mesh,), None), limit=1500, linked=(frozenset({'down', 'up'}),))
+        self.assertGreaterEqual(len(pieces), 3)
+        for piece in pieces:
+            names = {shape.name for shape in piece.meshes[0].shapes}
+            self.assertIn(names, (set(), {'down', 'up'}))
+        self.assertTrue(any(not piece.meshes[0].shapes for piece in pieces))
+
     def test_meshes_keep_their_names_and_empty_ones_are_dropped(self):
         small = _with_shapes(grid(3, 3), ())
         small = Mesh('small', *[getattr(small, f) for f in ('matrix_world', 'parent', 'parent_type', 'parent_bone',
@@ -246,6 +256,31 @@ class PieceFlexTests(unittest.TestCase):
         self.assertEqual(targets, {'grid': ['A_B']})
         build_document(piece, encoding_version=5, model_version=18,
                        entry=_entry(flex_controller_source='flex'), advanced_text=restricted)
+
+    def test_piece_flex_restricts_every_part_from_the_whole(self):
+        head = _with_shapes(grid(4, 4, shapes=(('smile', lambda x, y: True),)), ())
+        head = Mesh('head', *[getattr(head, f) for f in ('matrix_world', 'parent', 'parent_type', 'parent_bone',
+                                                         'positions', 'faces', 'materials', 'weights')],
+                    shapes=grid(4, 4, shapes=(('smile', lambda x, y: True),)).shapes)
+        torso = Mesh('torso', *[getattr(head, f) for f in ('matrix_world', 'parent', 'parent_type', 'parent_bone',
+                                                           'positions', 'faces', 'materials', 'weights')],
+                     shapes=grid(4, 4, shapes=(('breathe', lambda x, y: True),)).shapes)
+        advanced = AdvancedFlex(
+            (FlexControl('smile', ('smile',)), FlexControl('breathe', ('breathe',))), (),
+            (('rules', 'head', (('expression', 'smile', 'smile'),)),
+             ('rules', 'torso', (('expression', 'breathe', 'breathe'),))))
+        pieces = (Capture('g', (head,), None), Capture('g', (torso,), None))
+        results = piece_flex(pieces, None, advanced)
+        self.assertEqual([item[1].targets for item in results],
+                         [(('rules', 'head', (('expression', 'smile', 'smile'),)),),
+                          (('rules', 'torso', (('expression', 'breathe', 'breathe'),)),)])
+
+    def test_linked_shapes_come_from_multi_raw_controllers(self):
+        entry = _entry(flex_controllers=(FlexControllerRecipe('brow', ('down', 'up'), wrinkle_scales=(0., 0.)),
+                                         FlexControllerRecipe('a', ('A',))))
+        advanced = AdvancedFlex((FlexControl('lid', ('close', 'open')), FlexControl('b', ('B',))), (), ())
+        self.assertEqual(set(linked_shapes(entry, advanced)), {frozenset({'down', 'up'}), frozenset({'close', 'open'})})
+        self.assertEqual(linked_shapes(None, None), ())
 
     def test_piece_advanced_drops_absent_targets(self):
         advanced = AdvancedFlex(

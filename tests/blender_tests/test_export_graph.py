@@ -5300,8 +5300,40 @@ class ExportGraphTests(unittest.TestCase):
     def test_piece_key_collision_is_an_error(self):
         self.model_entry(self._big_grid('big'))
         self.model_entry(self.mesh_node('big_2'), 'other')
+        plan = plan_model(self.output, encode_textures=False)
         with self.assertRaisesRegex(GraphBuildError, r"'big_2'"):
-            export_plan(plan_model(self.output, encode_textures=False))
+            export_plan(plan)
+        # Refused before any part of 'big' was written (part 2 would overwrite the other geometry's file)
+        self.assertFalse((plan.qc_path.parent / 'big.dmx').exists())
+
+    def test_missing_part_is_written_again_with_a_warm_cache(self):
+        self.model_entry(self._big_grid('big'))
+        cache = model_cache(self.output)
+        plan = plan_model(self.output, encode_textures=False, cache=cache)
+        export_plan(plan, cache)
+        (plan.qc_path.parent / 'big_2.dmx').unlink()
+        plan = plan_model(self.output, encode_textures=False, cache=cache)
+        export_plan(plan, cache)
+        self.assertIn('$model "studio_2" "big_2.dmx"', plan.qc_path.read_text())
+        self.assertTrue((plan.qc_path.parent / 'big_2.dmx').is_file())
+
+    def test_editing_a_geometry_keeps_a_neighbour_named_like_its_part(self):
+        hat, hat_2 = self.mesh_node('hat'), self.mesh_node('hat_2')
+        self.model_entry(hat, 'first')
+        self.model_entry(hat_2, 'second')
+        cache = model_cache(self.output)
+        export_plan(plan_model(self.output, encode_textures=False, cache=cache), cache)
+        hat.obj.data.vertices[0].co.z = 1
+        plan = plan_model(self.output, encode_textures=False, cache=cache)
+        export_plan(plan, cache)
+        self.assertTrue((plan.qc_path.parent / 'hat_2.dmx').is_file())
+
+    def test_body_entry_is_split_like_a_model_entry(self):
+        self.model_entry(self.mesh_node('base'))
+        self.model_entry(self._big_grid('big'), 'extra', 'BODY')
+        plan = plan_model(self.output, encode_textures=False)
+        export_plan(plan)
+        self.assertIn('$body "extra_2" "big_2.dmx"', plan.qc_path.read_text())
 
     def _flex_object(self, name, keys):
         """A 3x3 grid object whose shape keys move vertices: keys maps key -> {vertex: z offset}."""

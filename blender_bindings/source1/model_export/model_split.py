@@ -114,7 +114,7 @@ def _face_order(capture: Capture, faces: _Faces, first_materials: frozenset[str]
     return np.lexsort((_morton(centres), rarest, faces.mesh, ~first)), first
 
 
-def _piece_mesh(mesh: Mesh, face_indices: np.ndarray, moves: np.ndarray) -> Mesh:
+def _piece_mesh(mesh: Mesh, face_indices: np.ndarray, moves: np.ndarray, linked=()) -> Mesh:
     faces = np.array(mesh.faces[face_indices])
     used, inverse = np.unique(faces['vertices'], return_inverse=True)
     faces['vertices'] = inverse.reshape(-1, 3)
@@ -124,10 +124,14 @@ def _piece_mesh(mesh: Mesh, face_indices: np.ndarray, moves: np.ndarray) -> Mesh
         array.setflags(write=False)
         return array
 
+    kept = {shape.name for index, shape in enumerate(mesh.shapes) if moves[face_indices, index].any()}
+    for group in linked:
+        if kept & group:
+            kept |= group
     shapes = tuple(
         Shape(shape.name, frozen(np.asarray(shape.positions)[used]), frozen(np.asarray(shape.normals)[face_indices]),
               tuple((sign, frozen(np.asarray(term)[face_indices])) for sign, term in shape.normal_terms))
-        for index, shape in enumerate(mesh.shapes) if moves[face_indices, index].any())
+        for shape in mesh.shapes if shape.name in kept)
     return replace(
         mesh, positions=frozen(np.asarray(mesh.positions)[used]), faces=frozen(faces),
         weights=tuple(mesh.weights[i] for i in used.tolist()) if mesh.weights else (),
@@ -137,12 +141,14 @@ def _piece_mesh(mesh: Mesh, face_indices: np.ndarray, moves: np.ndarray) -> Mesh
 
 
 def split_capture(capture: Capture, limit: int = MODEL_VERTEX_LIMIT,
-                  first_materials: frozenset[str] = frozenset()) -> tuple[Capture, ...]:
+                  first_materials: frozenset[str] = frozenset(),
+                  linked: tuple[frozenset[str], ...] = ()) -> tuple[Capture, ...]:
     """``(capture,)`` when it compiles to at most ``limit`` vertices, else pieces within it.
 
     Each piece has the capture's rig and name; its meshes keep their names and hold their faces of the piece, with
-    only the shapes that move one of them. Vertices on a seam are in both pieces, with the same data. Faces of
-    ``first_materials`` (eyeball materials) all go in the first piece."""
+    only the shapes that move one of them, plus the rest of any ``linked`` group (``linked_shapes``) one of them is
+    in. Vertices on a seam are in both pieces, with the same data. Faces of ``first_materials`` (eyeball materials)
+    all go in the first piece."""
     faces = _Faces(capture) if capture.meshes else None
     if faces is None or faces.count(slice(None)) <= limit:
         return (capture,)
@@ -171,7 +177,7 @@ def split_capture(capture: Capture, limit: int = MODEL_VERTEX_LIMIT,
         for index, mesh in enumerate(capture.meshes):
             chosen = faces.face[piece[faces.mesh[piece] == index]]
             if len(chosen):
-                meshes.append(_piece_mesh(mesh, chosen, faces.moves[index]))
+                meshes.append(_piece_mesh(mesh, chosen, faces.moves[index], linked))
         result.append(replace(capture, meshes=tuple(meshes)))
     return tuple(result)
 
@@ -217,8 +223,9 @@ def bodygroup_option_keys(model: ModelRecipe) -> set[str]:
 
 def splittable_keys(model: ModelRecipe) -> set[str]:
     """Geometry keys of the always-on ($model / $body) entries that may be written in pieces: not also a bodygroup
-    option, LOD or collision mesh."""
-    keys = {entry.geometry.key for entry in model.models} - bodygroup_option_keys(model)
+    option, LOD or collision mesh, nor with vertex animations (their sequences name one file)."""
+    keys = {entry.geometry.key for entry in model.models
+            if not entry.geometry.vertex_animations} - bodygroup_option_keys(model)
     keys -= {lod.source.key for lod in model.lods} | {lod.geometry.key for lod in model.lods}
     if model.collision is not None:
         keys.discard(model.collision.geometry.key)
@@ -230,20 +237,61 @@ def piece_path(path, index: int):
     return path if index == 1 else path.with_name(f'{path.stem}_{index}{path.suffix}')
 
 
+def whole_entry(entry: ModelEntryRecipe | None, owner: ModelEntryRecipe, capture: Capture) -> ModelEntryRecipe | None:
+    """The flex settings every piece of ``capture`` is restricted from (``piece_entry``): ``entry`` (the flex
+    settings the unsplit geometry is written with; None for a $body, which gets default controllers) with its
+    automatic underscore rules made explicit. Without one, ``owner`` (the geometry's $model/$body entry) stripped of
+    flex settings carries those rules, or None when there are none."""
+    if entry is not None:
+        return explicit_entry(entry, capture)
+    bare = replace(owner, flex_controllers=(), flex_rule_set=None, flex_controller_source=None, eyeballs=())
+    rules = _automatic_underscore_rules(capture, bare)
+    return None if rules is None else replace(bare, flex_rule_set=rules)
+
+
+def linked_shapes(entry: ModelEntryRecipe | None, advanced: AdvancedFlex | None) -> tuple[frozenset[str], ...]:
+    """Shapes one controller drives together (two raw names: a two-way slider), which a piece holds all or none
+    of, so the controller means the same in every piece."""
+    controls = []
+    if entry is not None:
+        controls.extend(entry.flex_controllers)
+        if entry.flex_rule_set is not None:
+            controls.extend(entry.flex_rule_set.controls)
+    raw = [getattr(control, 'raw_names', ()) for control in controls]
+    if advanced is not None:
+        raw.extend(control.raw for control in advanced.controls)
+    return tuple(frozenset(names) for names in raw if len(names) > 1)
+
+
+def piece_flex(pieces: tuple[Capture, ...], entry: ModelEntryRecipe | None,
+               advanced: AdvancedFlex | None) -> list[tuple[ModelEntryRecipe | None, AdvancedFlex | None]]:
+    """Each piece's (entry, parsed advanced flex), both restricted from the whole geometry's."""
+    return [(piece_entry(entry, piece), piece_advanced(advanced, piece) if advanced is not None else None)
+            for piece in pieces]
+
+
+def check_piece_keys(model: ModelRecipe, geometry, count: int) -> None:
+    """Refuse pieces 2..``count`` of ``geometry`` whose file another geometry of ``model`` already uses."""
+    keys = {item.key for item in model.geometries()}
+    for index in range(2, count + 1):
+        key = replace(geometry, basename=f'{geometry.basename}_{index}').key
+        if key in keys:
+            raise ValueError(f'Part {index} of {geometry.key!r} would be written as {key!r}, which another geometry '
+                             'already uses; rename one of them')
+
+
 def expand_model(model: ModelRecipe, pieces: Mapping[str, int]) -> ModelRecipe:
     """``model`` with each entry whose geometry is written in n > 1 pieces followed by its pieces 2..n: geometry
     ``<basename>_<k>``, entry ``<name>_<k>``, no eyeballs (they stay on the first)."""
     if all(count == 1 for count in pieces.values()):
         return model
-    keys = {geometry.key for geometry in model.geometries()}
     models = []
     for entry in model.models:
         models.append(entry)
-        for index in range(2, pieces.get(entry.geometry.key, 1) + 1):
+        count = pieces.get(entry.geometry.key, 1)
+        check_piece_keys(model, entry.geometry, count)
+        for index in range(2, count + 1):
             geometry = replace(entry.geometry, basename=f'{entry.geometry.basename}_{index}')
-            if geometry.key in keys:
-                raise ValueError(f'Part {index} of {entry.geometry.key!r} would be written as {geometry.key!r}, '
-                                 'which another geometry already uses; rename one of them')
             models.append(replace(entry, name=f'{entry.name}_{index}', geometry=geometry, eyeballs=()))
     return replace(model, models=tuple(models))
 

@@ -20,9 +20,10 @@ from SourceIO.blender_bindings.source1.model_export.dmx_merge import merge_colle
 from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rule_shapes
 from SourceIO.blender_bindings.source1.model_export.dmx_transform import transform_capture
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
+from SourceIO.blender_bindings.source1.model_export.direct_build import parse_advanced_flex
 from SourceIO.blender_bindings.source1.model_export.model_split import (
-    MODEL_VERTEX_LIMIT, expand_model, explicit_entry, piece_advanced_text, piece_entry, piece_path, split_capture,
-    split_report, splittable_keys)
+    MODEL_VERTEX_LIMIT, check_piece_keys, expand_model, linked_shapes, piece_advanced_text, piece_entry, piece_path,
+    split_capture, split_report, splittable_keys, whole_entry)
 from SourceIO.blender_bindings.source1.model_export.prop_qc import render_qc
 from SourceIO.blender_bindings.source1.model_export.smd_builder import write_smd
 from SourceIO.blender_bindings.ui.export_nodes.nodes.prop_nodes import SourceIOPropModelNode
@@ -164,6 +165,7 @@ def _write_smd_geometry(plan: BuildPlan, geometry, path: Path, joints: bool, spl
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
         pieces = split_capture(capture, first_materials=_eyeball_materials(plan, geometry)) if split else (capture,)
+        check_piece_keys(plan.model, geometry, len(pieces))
         for index, piece in enumerate(pieces, 1):
             write_smd(piece, piece_path(path, index), joints=joints)
         return len(pieces), split_report(geometry.key, capture, pieces) if len(pieces) > 1 else ''
@@ -197,10 +199,14 @@ def _write_dmx_geometry(plan: BuildPlan, geometry, path: Path, entry, advanced_t
         capture = transform_capture(capture, plan.model.scale,
                                     dict(plan.model.bone_names), plan.model.y_forward_bones)
         capture = orient_capture(capture, plan.up_axis)
-        pieces = split_capture(capture, first_materials=_eyeball_materials(plan, geometry)) if split else (capture,)
+        pieces = (capture,)
+        if split:
+            linked = linked_shapes(entry, parse_advanced_flex(advanced_text) if advanced_text is not None else None)
+            pieces = split_capture(capture, first_materials=_eyeball_materials(plan, geometry), linked=linked)
+        check_piece_keys(plan.model, geometry, len(pieces))
         if len(pieces) > 1:
             owner = next(item for item in plan.model.models if item.geometry.key == geometry.key)
-            whole = explicit_entry(entry if entry is not None else owner, capture)
+            whole = whole_entry(entry, owner, capture)
         for index, piece in enumerate(pieces, 1):
             write_dmx(piece, piece_path(path, index), encoding_version=plan.encoding_version,
                       model_version=plan.model_version,
@@ -242,13 +248,12 @@ def export_geometry(plan: BuildPlan, cache: ExportCache | None = None) -> tuple[
             advanced_flex_text(bpy.data.texts[entry.flex_controller_source].as_string(), geometry)
             if entry and entry.flex_controller_source else None)
         key = None
+        parts = 1  # the part count the last export recorded for this geometry
         if cache is not None:
             key = _geometry_key(plan, geometry, entry, joints, advanced_text, split)
-            if cache.fresh(path, key):
-                count = 1
-                while split and cache.fresh(piece_path(path, count + 1), key):
-                    count += 1
-                counts[geometry.key] = count
+            parts = cache.entries.get(str(path), {}).get('parts', 1)
+            if all(cache.fresh(piece_path(path, index), key) for index in range(1, parts + 1)):
+                counts[geometry.key] = parts
                 continue
         if plan.geometry_format == 'SMD':
             count, report = _write_smd_geometry(plan, geometry, path, joints, split)
@@ -260,17 +265,12 @@ def export_geometry(plan: BuildPlan, cache: ExportCache | None = None) -> tuple[
         if cache is not None:
             for index in range(1, count + 1):
                 cache.record(piece_path(path, index), key)
-            _remove_stale_parts(path, count, cache)
+            if count > 1:
+                cache.entries[str(path)]['parts'] = count
+            for index in range(count + 1, parts + 1):  # parts of an earlier, larger split
+                piece_path(path, index).unlink(missing_ok=True)
+                cache.record(piece_path(path, index), None, written=False)
     return counts, tuple(reports)
-
-
-def _remove_stale_parts(path: Path, count: int, cache: ExportCache) -> None:
-    """Delete the parts past ``count`` that an earlier export of the geometry wrote (the cache knows them)."""
-    index = count + 1
-    while str(stale := piece_path(path, index)) in cache.entries:
-        stale.unlink(missing_ok=True)
-        cache.record(stale, None, written=False)
-        index += 1
 
 
 def export_materials(output: SourceIOPropModelNode,

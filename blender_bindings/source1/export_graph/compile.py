@@ -22,7 +22,7 @@ from SourceIO.blender_bindings.source1.model_export.dmx_stereo import derive_rul
 from SourceIO.blender_bindings.source1.model_export.dmx_transform import transform_capture
 from SourceIO.blender_bindings.source1.model_export.geometry_rig import resolve_geometry_rig
 from SourceIO.blender_bindings.source1.model_export.model_split import (
-    expand_model, explicit_entry, piece_advanced, piece_entry, split_capture, split_report, splittable_keys)
+    expand_model, linked_shapes, piece_flex, split_capture, split_report, splittable_keys, whole_entry)
 from SourceIO.blender_bindings.source1.model_export.procedural_bones import helper_rows
 from SourceIO.blender_bindings.source1.model_export.prop_qc import GeometryRecipe
 from SourceIO.blender_bindings.source1.export_graph.procedural_graph import armature_rest_bones
@@ -109,20 +109,21 @@ def build_direct(plan: BuildPlan):
         capture = captures[key]
         owner = next(item for item in model.models if item.geometry.key == key)
         try:
-            pieces = split_capture(capture, first_materials=frozenset(eye.material for eye in owner.eyeballs))
+            pieces = split_capture(capture, first_materials=frozenset(eye.material for eye in owner.eyeballs),
+                                   linked=linked_shapes(entries.get(key), advanced.get(key)))
         except ValueError as exc:
             raise GraphBuildError(f'Direct export {key!r}: {exc}') from exc
         if len(pieces) == 1:
             continue
         counts[key] = len(pieces)
         reports.append(split_report(key, capture, pieces))
-        whole = explicit_entry(entries.get(key, owner), capture)
-        for index, piece in enumerate(pieces, 1):
+        restricted = piece_flex(pieces, whole_entry(entries.get(key), owner, capture), advanced.get(key))
+        for index, (piece, (entry, parsed)) in enumerate(zip(pieces, restricted), 1):
             piece_key = key if index == 1 else replace(geometry, basename=f'{geometry.basename}_{index}').key
             captures[piece_key] = piece
-            entries[piece_key] = piece_entry(whole, piece)
-            if key in advanced:
-                advanced[piece_key] = piece_advanced(advanced[key], piece)
+            entries[piece_key] = entry
+            if parsed is not None:
+                advanced[piece_key] = parsed
     try:
         model = expand_model(model, counts)
     except ValueError as exc:
